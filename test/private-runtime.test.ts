@@ -23,6 +23,7 @@ import {
 import {
 	createWatchdogRuntime,
 	type WatchdogForkInput,
+	type WatchdogRuntime,
 } from "private-inquiry-subagents-runtime/watchdog-runtime";
 import { Type } from "typebox";
 import { BUILT_IN_CONFIG, capThinkingLevel } from "../src/config.js";
@@ -43,9 +44,14 @@ function usage() {
 	};
 }
 
+type FixtureReply =
+	| AssistantMessage["content"]
+	| { readonly providerError: string };
+
 async function createFixture(
 	t: TestContext,
-	reply?: (request: number, resultFile: string) => AssistantMessage["content"],
+	reply?: (request: number, resultFile: string) => FixtureReply,
+	{ inheritToolState = true } = {},
 ) {
 	const root = await mkdtemp(
 		join(
@@ -78,19 +84,26 @@ async function createFixture(
 					reasoning.push(options?.reasoning);
 					requests.push(JSON.parse(JSON.stringify(context.messages)));
 					contexts.push(JSON.parse(JSON.stringify(context)));
-					const content = reply(requests.length, resultFile);
-					const stopReason = content.some((block) => block.type === "toolCall")
+					const outcome = reply(requests.length, resultFile);
+					const providerError = Array.isArray(outcome)
+						? undefined
+						: outcome.providerError;
+					const content = Array.isArray(outcome) ? outcome : [];
+					const finish = content.some((block) => block.type === "toolCall")
 						? "toolUse"
 						: "stop";
 					const message: AssistantMessage = {
 						role: "assistant",
 						content,
-						stopReason,
+						stopReason: providerError === undefined ? finish : "error",
 						provider: model.provider,
 						api: model.api,
 						model: model.id,
 						timestamp: Date.now(),
 						usage: { ...usage(), input: 8000, totalTokens: 8001 },
+						...(providerError === undefined
+							? {}
+							: { errorMessage: providerError }),
 					};
 					const stream = createAssistantMessageEventStream();
 					queueMicrotask(() => {
@@ -98,7 +111,15 @@ async function createFixture(
 							type: "start",
 							partial: { ...message, content: [] },
 						});
-						stream.push({ type: "done", reason: stopReason, message });
+						if (providerError === undefined) {
+							stream.push({
+								type: "done",
+								reason: finish,
+								message,
+							});
+						} else {
+							stream.push({ type: "error", reason: "error", error: message });
+						}
 					});
 					return stream;
 				}
@@ -166,7 +187,7 @@ async function createFixture(
 	manager.appendMessage({
 		role: "system",
 		content: "Parent instructions",
-		toolsAdded: [createWriteTool(root)],
+		toolsAdded: inheritToolState ? [createWriteTool(root)] : [],
 		timestamp,
 	});
 	manager.appendMessage({
@@ -549,6 +570,218 @@ test("a result write failure stops without an automatic response", {
 	assert.equal(fixture.requests.length, 1);
 });
 
+const GATEWAY_FAILURE = {
+	providerError: "openai-api-extension API error (502): auth_unavailable",
+};
+
+for (const {
+	name,
+	retryPolicy,
+	replies,
+	attempts,
+	requests,
+	retries,
+	resultKind,
+} of [
+	{
+		name: "recovery",
+		retryPolicy: "native",
+		replies: [GATEWAY_FAILURE, "valid"],
+		attempts: [[1, "valid"]],
+		requests: 2,
+		retries: 1,
+		resultKind: "decision",
+	},
+	{
+		name: "disabled retry",
+		retryPolicy: "disabled",
+		replies: [GATEWAY_FAILURE],
+		attempts: [],
+		requests: 1,
+		retries: 0,
+		resultKind: "execution-error",
+	},
+	{
+		name: "retry exhaustion",
+		retryPolicy: "native",
+		replies: [GATEWAY_FAILURE, GATEWAY_FAILURE],
+		attempts: [],
+		requests: 2,
+		retries: 1,
+		resultKind: "execution-error",
+	},
+	{
+		name: "non-retryable error",
+		retryPolicy: "native",
+		replies: [{ providerError: "API error (401): unauthorized" }],
+		attempts: [],
+		requests: 1,
+		retries: 0,
+		resultKind: "execution-error",
+	},
+	{
+		name: "recovery during format correction",
+		retryPolicy: "native",
+		replies: ["invalid", GATEWAY_FAILURE, "valid"],
+		attempts: [
+			[1, "invalid"],
+			[2, "valid"],
+		],
+		requests: 3,
+		retries: 1,
+		resultKind: "decision",
+	},
+] as const) {
+	test(`real private decision: ${name}`, { timeout: 15_000 }, async (t) => {
+		let ownedResultFile: string;
+		const fixture = await createFixture(t, (request) => {
+			const reply = replies[request - 1];
+			if (reply === undefined)
+				return [{ type: "text", text: "Unexpected request." }];
+			if (typeof reply !== "string") return reply;
+			return [
+				{
+					type: "toolCall",
+					id: `decision-${request}`,
+					name: "write",
+					arguments: {
+						path: ownedResultFile,
+						content:
+							reply === "valid"
+								? '{"action":"unlock","reason_type":"JOB_DONE","reason_content":"Done."}'
+								: "{}",
+					},
+				},
+			];
+		});
+		let promptCalls = 0;
+		let writes = 0;
+		const retryOrdinals: unknown[] = [];
+		const observations: Array<[number, string]> = [];
+		const runtime: WatchdogRuntime = {
+			async fork(input) {
+				ownedResultFile = input.resultFile;
+				await writeFile(
+					join(input.agentDir, "settings.json"),
+					JSON.stringify({ retry: { maxRetries: 1, baseDelayMs: 1 } }),
+				);
+				const child = await fixture.runtime.fork(input);
+				const prompt = child.prompt.bind(child);
+				child.prompt = async (text) => {
+					promptCalls += 1;
+					await prompt(text);
+				};
+				child.subscribe((event) => {
+					if (event.type === "auto_retry_start")
+						retryOrdinals.push(event.attempt);
+					if (
+						event.type === "tool_execution_start" &&
+						event.toolName === "write"
+					)
+						writes += 1;
+				});
+				return child;
+			},
+			dispose: () => fixture.runtime.dispose(),
+		};
+		const result = await runPrivateDecision({
+			runtime,
+			fork: {
+				parent: fixture.manager,
+				parentProviderRegistry: fixture.modelRuntime,
+				cwd: fixture.root,
+				model: `${fixture.model.provider}/${fixture.model.id}:${fixture.parent.thinkingLevel}`,
+				projectContext: foldDecisionContext,
+				retryPolicy,
+			},
+			reasonTypes: ["JOB_DONE"],
+			continueReasonTypes: ["WORK_REMAINS"],
+			isCurrent: () => true,
+			prompt: () => "Write the decision result file.",
+			correction: (error) => `Correct the result: ${error}`,
+			onResponse: ({ attempt, outcome }) =>
+				observations.push([attempt, outcome.kind]),
+		});
+		assert.equal(result.kind, resultKind);
+		assert.deepEqual(retryOrdinals, retries ? [1] : []);
+		assert.equal(promptCalls, Math.max(1, attempts.length));
+		assert.equal(writes, attempts.length);
+		assert.equal(fixture.requests.length, requests);
+		assert.deepEqual(observations, attempts);
+		if (result.kind === "execution-error") {
+			assert.equal(result.session?.kind, "available");
+			assert.equal(result.session.sessionId, result.sessionId);
+			assert.match(await readFile(result.session.path, "utf8"), /API error \(/);
+		}
+	});
+}
+
+test("a real private retry cancels during backoff without aborting main", {
+	timeout: 15_000,
+}, async (t) => {
+	const fixture = await createFixture(
+		t,
+		(request) =>
+			request === 1
+				? GATEWAY_FAILURE
+				: [{ type: "text", text: "Main work succeeded." }],
+		{ inheritToolState: false },
+	);
+	const abort = new AbortController();
+	let cancelledDuringBackoff = false;
+	const runtime: WatchdogRuntime = {
+		async fork(input) {
+			await writeFile(
+				join(input.agentDir, "settings.json"),
+				JSON.stringify({
+					retry: { maxRetries: 1, baseDelayMs: 10_000 },
+				}),
+			);
+			const child = await fixture.runtime.fork(input);
+			child.subscribe((event) => {
+				if (event.type === "auto_retry_start") {
+					// Pi installs its retry abort controller after emitting this event.
+					setImmediate(() => abort.abort());
+				}
+				if (
+					event.type === "auto_retry_end" &&
+					event.finalError === "Retry cancelled"
+				) {
+					cancelledDuringBackoff = true;
+				}
+			});
+			return child;
+		},
+		dispose: () => fixture.runtime.dispose(),
+	};
+	const result = await runPrivateDecision({
+		runtime,
+		fork: {
+			parent: fixture.manager,
+			parentProviderRegistry: fixture.modelRuntime,
+			cwd: fixture.root,
+			model: `${fixture.model.provider}/${fixture.model.id}:${fixture.parent.thinkingLevel}`,
+			retryPolicy: "native",
+			signal: abort.signal,
+		},
+		signal: abort.signal,
+		reasonTypes: ["JOB_DONE"],
+		continueReasonTypes: ["WORK_REMAINS"],
+		isCurrent: () => !abort.signal.aborted,
+		prompt: () => "Write a result.",
+		correction: (error) => `Correct the result: ${error}`,
+	});
+	assert.equal(result.kind, "cancelled");
+	assert.equal(cancelledDuringBackoff, true);
+	assert.equal(fixture.requests.length, 1);
+	await fixture.parent.prompt("New user work.");
+	assert.match(
+		JSON.stringify(fixture.parent.messages.at(-1)),
+		/Main work succeeded/,
+	);
+	assert.equal(fixture.requests.length, 2);
+});
+
 test("a failed real private inquiry retains the exact child JSONL shown to the user", {
 	timeout: 15_000,
 }, async (t) => {
@@ -564,6 +797,7 @@ test("a failed real private inquiry retains the exact child JSONL shown to the u
 			parentProviderRegistry: fixture.modelRuntime,
 			cwd: fixture.root,
 			model: `${fixture.model.provider}/${fixture.model.id}:${fixture.parent.thinkingLevel}`,
+			retryPolicy: "disabled",
 			projectContext: foldDecisionContext,
 		},
 		reasonTypes: ["JOB_DONE"],

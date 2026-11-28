@@ -10,6 +10,7 @@ import {
 	getAgentDir,
 	type InputEvent,
 	type MessageEndEvent,
+	SettingsManager,
 	sessionEntryToContextMessages,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -2076,6 +2077,11 @@ export function createDecisionRuntime(
 		try {
 			if (!ctx.model)
 				throw new Error("The main session has no selected model.");
+			const retryEnabled = SettingsManager.create(
+				ctx.cwd,
+				options.agentDir ?? getAgentDir(),
+				{ projectTrusted: ctx.isProjectTrusted() },
+			).getRetryEnabled();
 			privateRuntime ??= createWatchdogRuntime();
 			const result = await (
 				options.executePrivateDecision ?? runPrivateDecision
@@ -2085,6 +2091,7 @@ export function createDecisionRuntime(
 					parent: ctx.sessionManager,
 					parentProviderRegistry: ctx.modelRegistry,
 					cwd: ctx.cwd,
+					retryPolicy: retryEnabled ? "native" : "disabled",
 					// Only the child is capped; sourceCurrent() keeps the main level.
 					// Cache-sensitive models inherit: lowering would re-bill the prefix.
 					model: `${ctx.model.provider}/${ctx.model.id}:${capThinkingLevel(

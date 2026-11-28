@@ -186,6 +186,7 @@ function baseOptions(
 			parentProviderRegistry: undefined as never,
 			cwd: "/var/tmp",
 			model: "fake/local",
+			retryPolicy: "disabled",
 		},
 		reasonTypes: REASON_TYPES,
 		continueReasonTypes: CONTINUE_REASON_TYPES,

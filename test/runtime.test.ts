@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
@@ -356,6 +357,9 @@ test.afterEach(async () => {
 });
 
 function createHarness(options?: {
+	readonly cwd?: string;
+	readonly agentDir?: string;
+	readonly projectTrusted?: boolean;
 	readonly hub?: ReturnType<typeof createObservableAgentHub>;
 	readonly clock?: FakeClock;
 	readonly sessionId?: string;
@@ -567,7 +571,7 @@ function createHarness(options?: {
 	const ctx = {
 		mode: options?.mode ?? "tui",
 		hasUI: options?.hasUI ?? true,
-		cwd: process.cwd(),
+		cwd: options?.cwd ?? process.cwd(),
 		model: { provider: "fake", id: "local" },
 		modelRegistry: {},
 		isIdle: () => options?.isIdle?.() ?? !harness.streaming,
@@ -578,7 +582,7 @@ function createHarness(options?: {
 			onComplete?: () => void;
 			onError?: (error: Error) => void;
 		}) => options?.onCompact?.(compactOptions),
-		isProjectTrusted: () => true,
+		isProjectTrusted: () => options?.projectTrusted ?? true,
 		sessionManager: {
 			getSessionId: () => options?.sessionId ?? "main",
 			getSessionFile: () => undefined,
@@ -630,6 +634,7 @@ function createHarness(options?: {
 		controllerHolder: holder,
 		injectedController: true,
 		initialConfig: config,
+		agentDir: options?.agentDir,
 		clock,
 		createExchangeId: () => "exchange-1",
 		reviewService: options?.reviewService,
@@ -1430,6 +1435,50 @@ test("idle arms one unref timer and opens one isolated private decision", async 
 	assert.equal(harness.triggeredTurns, 0);
 	assert.equal(harness.sent.length, 0);
 	assert.deepEqual(harness.registeredTools, []);
+});
+
+test("private decisions use the effective Pi retry switch without writing settings", async (t) => {
+	for (const [global, project, projectTrusted, policy] of [
+		[undefined, undefined, true, "native"],
+		[false, undefined, true, "disabled"],
+		[true, false, true, "disabled"],
+		[false, true, true, "native"],
+		[false, true, false, "disabled"],
+	] as const) {
+		const root = await mkdtemp(
+			join(
+				process.platform === "win32" ? tmpdir() : "/var/tmp",
+				"watchdog-retry-settings-",
+			),
+		);
+		t.after(() => rm(root, { recursive: true, force: true }));
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		await mkdir(agentDir);
+		await mkdir(join(cwd, ".pi"), { recursive: true });
+		const settings = [
+			[join(agentDir, "settings.json"), global],
+			[join(cwd, ".pi", "settings.json"), project],
+		] as const;
+		for (const [file, enabled] of settings) {
+			if (enabled !== undefined)
+				await writeFile(file, JSON.stringify({ retry: { enabled } }));
+		}
+		const harness = createHarness({ cwd, agentDir, projectTrusted });
+		await startIdle(harness);
+		await harness.openDecision();
+		assert.equal(harness.privateDriver.forkInputs[0]?.retryPolicy, policy);
+		await settleResponse(harness, harness.answerUnlock());
+		for (const [file, enabled] of settings) {
+			if (enabled === undefined)
+				await assert.rejects(readFile(file), { code: "ENOENT" });
+			else
+				assert.equal(
+					await readFile(file, "utf8"),
+					JSON.stringify({ retry: { enabled } }),
+				);
+		}
+	}
 });
 
 test("private decision child thinking is capped while the main level stays", async () => {
@@ -3407,24 +3456,92 @@ test("each invalid JSON file response records safe private diagnostic and update
 	assert.equal(harness.sent.length, 0);
 });
 
-test("private in-flight provider work consumes neither format nor continuation budget", async () => {
-	const harness = createHarness({ nativeAbortGate: true });
-	await startIdle(harness);
-	await harness.openDecision();
-	const before = harness.controller.snapshot;
-	const entries = harness.entries.length;
-	for (let turn = 0; turn < 3; turn += 1) {
-		await new Promise<void>((resolve) => setImmediate(resolve));
-		assert.deepEqual(harness.controller.snapshot, before);
-		assert.equal(harness.entries.length, entries);
-		assert.equal(harness.sent.length, 0);
-		assert.deepEqual(harness.notifications, []);
-		assert.equal(harness.streaming, false);
+async function pauseAtPrivateRetry(harness: Harness, terminal: DriverReply) {
+	let release = () => {};
+	const backoff = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	let started = () => {};
+	const retryStarted = new Promise<void>((resolve) => {
+		started = resolve;
+	});
+	harness.privateDriver.respond(({ child }) => ({
+		...terminal,
+		async effect(file) {
+			child.emit({ type: "auto_retry_start", attempt: 1, maxAttempts: 1 });
+			started();
+			await backoff;
+			// Allow a provider result to arrive even after abort to exercise ownership.
+			if (child.aborted && terminal.write !== undefined)
+				await writeFile(file, terminal.write);
+		},
+	}));
+	await retryStarted;
+	return release;
+}
+
+test("private provider retry stays provisional until the watchdog handoff", async (t) => {
+	const dir = await mkdtemp(
+		join(
+			process.platform === "win32" ? tmpdir() : "/var/tmp",
+			"watchdog-retry-handoff-",
+		),
+	);
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const sessionFile = join(dir, "child-session.jsonl");
+	await writeFile(sessionFile, "{}", { mode: 0o600 });
+	for (const recovers of [true, false]) {
+		const harness = createHarness({ privateSessionFile: sessionFile });
+		await startIdle(harness);
+		await harness.openDecision();
+		const before = harness.controller.snapshot;
+		const initialEntries = harness.entries.length;
+		const release = await pauseAtPrivateRetry(
+			harness,
+			recovers
+				? harness.answerContinue()
+				: {
+						stopReason: "error",
+						errorMessage: "API error (502): auth_unavailable",
+					},
+		);
+		try {
+			assert.deepEqual(harness.controller.snapshot, before);
+			assert.equal(harness.entries.length, initialEntries);
+			assert.deepEqual(harness.sent, []);
+			assert.equal(harness.notifications.length, 0);
+		} finally {
+			release();
+		}
+		await settlePrivateDecision(harness.privateDriver);
+		const audits = harness.entries.filter(
+			({ type }) => type === "pi-continue-watchdog:private-response",
+		);
+		const failures = harness.entries.filter(({ data }) =>
+			JSON.stringify(data).includes("Private decision execution failed"),
+		);
+		assert.equal(harness.privateDriver.operations.length, 1);
+		assert.equal(harness.privateDriver.children[0]?.prompts.length, 1);
+		assert.equal(harness.controller.snapshot.invalidDecisionAttempts, 0);
+		if (recovers) {
+			assert.equal(audits.length, 1);
+			assert.equal(failures.length, 0);
+			assert.deepEqual(harness.notifications, []);
+			assert.equal(harness.controller.snapshot.attempt, 1);
+			assert.equal(harness.triggeredTurns, 1);
+		} else {
+			assert.equal(audits.length, 0);
+			assert.equal(failures.length, 1);
+			assert.equal(harness.notifications.length, 1);
+			assert.ok(
+				harness.notifications[0]?.message.endsWith(
+					`Private session JSONL retained: ${sessionFile}`,
+				),
+			);
+			assert.equal(harness.controller.snapshot.attempt, 0);
+			assert.equal(harness.triggeredTurns, 0);
+		}
 	}
-	await settleResponse(harness, harness.answerUnlock("Done.", "JOB_DONE"));
-	assert.equal(harness.controller.snapshot.locked, false);
-	assert.equal(harness.controller.snapshot.attempt, 0);
-	assert.equal(harness.controller.snapshot.invalidDecisionAttempts, 0);
 });
 
 test("private terminal provider error unlocks without format correction or continuation", async () => {
@@ -5860,6 +5977,52 @@ test("real user input cancels private decision without parent replay", async () 
 		await settleOnly(harness);
 		await settleOnly(harness);
 		assert.deepEqual(harness.sentUserMessages, []);
+	}
+});
+
+test("takeover revokes a private retry before late success or failure can commit", async () => {
+	for (const recovers of [true, false]) {
+		const harness = createHarness();
+		await startIdle(harness);
+		await harness.openDecision();
+		const release = await pauseAtPrivateRetry(
+			harness,
+			recovers
+				? harness.answerContinue()
+				: {
+						stopReason: "error",
+						errorMessage: "API error (502): auth_unavailable",
+					},
+		);
+		try {
+			assert.deepEqual(
+				await harness.fireInput("interactive", "take over during retry"),
+				{ action: "continue" },
+			);
+			assert.equal(harness.privateDriver.children[0]?.aborted, true);
+			await harness.startUnrelatedRun();
+		} finally {
+			release();
+		}
+		await settlePrivateDecision(harness.privateDriver);
+		assert.equal(
+			(await harness.privateDriver.current?.result)?.kind,
+			"cancelled",
+		);
+		assert.equal(harness.aborts, 0);
+		assert.equal(harness.streaming, true);
+		assert.equal(harness.controller.snapshot.attempt, 0);
+		assert.equal(harness.controller.snapshot.invalidDecisionAttempts, 0);
+		assert.equal(harness.triggeredTurns, 0);
+		assert.deepEqual(harness.notifications, []);
+		assert.equal(
+			harness.entries.some(
+				({ type }) =>
+					type === "pi-continue-watchdog:private-response" ||
+					type === "pi-continue-watchdog:status",
+			),
+			false,
+		);
 	}
 });
 

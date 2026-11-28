@@ -22,6 +22,7 @@ function options(
 			},
 			cwd: "/var/tmp",
 			model: "fake/local",
+			retryPolicy: "disabled",
 		},
 		reasonTypes: ["JOB_DONE"],
 		continueReasonTypes: ["WORK_REMAINS"],

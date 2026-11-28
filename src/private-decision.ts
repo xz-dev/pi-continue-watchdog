@@ -30,8 +30,8 @@ import {
  *
  * This adapter supplies only Continue policy: the continue/unlock decision
  * validator, the unlock-only semantic review gate, Continue's published
- * <watchdog_result_file> / decision.json naming, and its disabled child
- * auto-retry. No cw/structured_output instructions are involved; the file is
+ * <watchdog_result_file> / decision.json naming, and the parent-selected child
+ * retry policy. No cw/structured_output instructions are involved; the file is
  * the only result transport.
  */
 
@@ -80,11 +80,8 @@ export type { PrivateSessionEvidence };
 
 export interface PrivateDecisionOptions {
 	readonly runtime: PrivateRuntime;
-	/** Fork input minus host-owned agentDir/resultFile/retry policy. */
-	readonly fork: Omit<
-		PrivateForkInput,
-		"agentDir" | "resultFile" | "retryPolicy"
-	>;
+	/** The caller supplies the retry policy; the core owns agentDir and resultFile. */
+	readonly fork: Omit<PrivateForkInput, "agentDir" | "resultFile">;
 	readonly reasonTypes: readonly string[];
 	readonly continueReasonTypes: readonly string[];
 	/** Cancellation signal for the whole logical decision. */
@@ -310,9 +307,7 @@ export function runPrivateDecision(
 			observe("correcting");
 			return text;
 		},
-		// Continue disables the child's native auto-retry: a provider error is
-		// one typed execution failure, never a silent retry.
-		fork: { ...fork, retryPolicy: "disabled" },
+		fork,
 		invalidAttemptLimit: DECISION_INVALID_ATTEMPT_LIMIT,
 		naming: {
 			tag: WATCHDOG_RESULT_FILE_TAG,

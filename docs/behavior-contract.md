@@ -103,7 +103,11 @@ Preflight the **entire** assistant tool batch before effects. Admit at most one 
 
 One attempt permits one completed assistant response plus its admitted result write. Let that write finish, then stop **before** the agent loop requests a tool-follow-up, acknowledgement or error-repair response. Rejected batches stop normally without dispatching suppressed calls; no per-call result is required. Admitted writes terminate on success/failure. A counter, prompt instruction, deprecated turn budget or racing abort alone is insufficient enforcement. Normal completion must not be labelled aborted.
 
+At logical decision launch, resolve Pi's configured `retry.enabled` with the owning cwd, agent directory and project trust. Pass only that switch to the isolated child; do not copy settings, inherit parent-only classification/backoff rules or load ambient extensions. If enabled, Pi may retry eligible provider failures within the same pending prompt. Native retries neither start another attempt nor reset its result file, consume no correction or continuation budget, and produce no intermediate failure notice. This also applies to correction and reconsideration prompts. Read the result only after a current prompt settles successfully; a provider error that reaches terminal settlement is an execution failure. Existing child cancellation must interrupt retry backoff without aborting the main session or accepting a late result.
+
 Provider transport recovery retains its own policy; one completed model response is not a guarantee of one network request. An inherited assistant reply or absent own terminal response cannot authorize reading an old file.
+
+The [settled-attempt model](programming-thinking/official-pi-idle-inquiry.idea.lean) starts at the prompt boundary: `AttemptSafe` bounds logical requests and completed responses and requires a joined result before reading. Pi's internal retries occur before the modeled terminal boundary. The [takeover model](programming-thinking/watchdog-user-takeover.idea.lean) applies `revoked_for_every_interleaving` to callbacks after ownership is revoked, including any response that arrives after backoff was cancelled. Neither model claims to verify Pi's retry scheduler.
 
 ### Payload validation
 
@@ -114,7 +118,7 @@ Retain existing pure validation and normalization:
 - `reason_content`: string, trimmed, nonblank, at most **1000 Unicode code points**. The prompt's 500-code-point guidance is not a stricter acceptance limit.
 - Accept either property order and existing extra fields. Do not coerce missing/non-string fields, truncate invalid reasons, impose new object policy, or parse XML/prose as a result. Membership in the other action's type list grants no authority.
 
-Untouched `{}`, missing submission, malformed JSON and invalid decision fields count once as model-format errors. Concrete runner format diagnostics may replace generic missing-field errors. Host allocation/reset/read/write failure, provider error, cancellation, stale ownership and absence of an own completed response are typed failures, not invented format attempts. An unreadable/non-regular file is an execution failure, never repaired by accepting prose or stale data.
+Untouched `{}`, missing submission, malformed JSON and invalid decision fields count once as model-format errors. Concrete runner format diagnostics may replace generic missing-field errors. Host allocation/reset/read/write failure, terminal provider error, cancellation, stale ownership and absence of an own completed response are typed failures, not invented format attempts. An unreadable/non-regular file is an execution failure, never repaired by accepting prose or stale data.
 
 ### Same-child correction and terminal handoff
 
