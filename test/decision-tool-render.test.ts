@@ -37,7 +37,7 @@ function renderResult(
 	definition: ReturnType<typeof tool>,
 	result: RenderedResult,
 	context: RenderContext,
-): string[] {
+): readonly string[] {
 	const renderer = definition.renderResult;
 	if (renderer === undefined) throw new Error("renderResult is required");
 	const component = renderer(
@@ -55,7 +55,7 @@ const unauthorizedHost: DecisionToolHost = {
 	submitDecisionResult: () => ({ outcome: "unauthorized" }),
 };
 
-function textOf(lines: string[]): string {
+function textOf(lines: readonly string[]): string {
 	return lines.join("\n").replace(/\s+$/, "");
 }
 

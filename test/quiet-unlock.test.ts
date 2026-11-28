@@ -10,6 +10,7 @@ import {
 } from "../src/commands.js";
 
 const theme = { fg: (_color: string, text: string) => text };
+const renderOptions = { expanded: false, keyText: () => "", keyHint: () => "" };
 
 function aiUnlockEntry(data: Partial<AiUnlockEntry>): {
 	id: string;
@@ -35,7 +36,7 @@ test("A2: one quiet AI-unlock status shows source/status/type/reason only", () =
 			exchangeId: "exA",
 			cycleId: 1,
 		}) as never,
-		{ expanded: false },
+		renderOptions,
 		theme as never,
 	);
 	assert.ok(component);
@@ -52,7 +53,7 @@ test("A2: no timestamp, box, or disclaimer in the quiet status", () => {
 			exchangeId: "exA",
 			cycleId: 1,
 		}) as never,
-		{ expanded: false },
+		renderOptions,
 		theme as never,
 	);
 	const text = (component?.render(200) ?? []).join("\n");
@@ -69,7 +70,7 @@ test("A2: malformed metadata renders nothing", () => {
 	assert.equal(
 		createAiUnlockEntryRenderer()(
 			aiUnlockEntry({ reasonType: "", reason: "" }) as never,
-			{ expanded: false },
+			renderOptions,
 			theme as never,
 		),
 		undefined,
@@ -84,7 +85,7 @@ test("A2: control characters sanitized and narrow width wraps safely", () => {
 			exchangeId: "exA",
 			cycleId: 1,
 		}) as never,
-		{ expanded: false },
+		renderOptions,
 		theme as never,
 	);
 	const lines = component?.render(20) ?? [];
@@ -103,7 +104,7 @@ test("A2: human unlock presentation stays unchanged", () => {
 			customType: "pi-continue-watchdog:unlock",
 			data: { reason: "Taking over manually." },
 		} as never,
-		{ expanded: false },
+		renderOptions,
 		theme as never,
 	);
 	assert.deepEqual(human?.render(80), [
@@ -135,7 +136,7 @@ test("callback suspension renders one retained-lock status, never 'unlocked'", (
 			cycleId: 1,
 			effect: "callback-suspended",
 		}) as never,
-		{ expanded: false },
+		renderOptions,
 		theme as never,
 	);
 	const text = (component?.render(200) ?? []).join("\n");
@@ -165,7 +166,7 @@ test("legacy WAIT_CALLBACK unlock records keep their unlock meaning", () => {
 			exchangeId: "exA",
 			cycleId: 1,
 		}) as never,
-		{ expanded: false },
+		renderOptions,
 		theme as never,
 	);
 	assert.deepEqual(component?.render(80), [

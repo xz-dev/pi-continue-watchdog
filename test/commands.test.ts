@@ -193,7 +193,10 @@ const ENTRY_THEME = {
 	},
 };
 
-function renderHumanUnlockEntry(data: unknown, width: number): string[] {
+function renderHumanUnlockEntry(
+	data: unknown,
+	width: number,
+): readonly string[] {
 	const component = createHumanUnlockEntryRenderer()(
 		{ data } as never,
 		{ expanded: false } as never,
@@ -568,7 +571,7 @@ test("Example 3 RED: human reason preserves internal multiline content", async (
 	assert.equal(
 		renderer(
 			{ data: { reason } } as never,
-			{ expanded: false },
+			{ expanded: false, keyText: () => "", keyHint: () => "" },
 			ENTRY_THEME as never,
 		)
 			?.render(10_000)

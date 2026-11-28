@@ -346,11 +346,15 @@ test("full effective fork keeps native compaction, exclusions, legacy folds and 
 	assert.notEqual(child.sessionId, parent.sessionId);
 	const childFile = child.sessionFile;
 	assert.ok(childFile);
-	// The fork JSONL keeps the inherited level entry; the provider request carries the capped one.
-	assert.equal(
-		SessionManager.open(childFile).buildSessionProjection().thinkingLevel,
-		"high",
-	);
+	// Preserve the inherited checkpoint and record the child override separately.
+	const childManager = SessionManager.open(childFile);
+	const childThinkingLevels = childManager
+		.getBranch()
+		.flatMap((entry) =>
+			entry.type === "thinking_level_change" ? [entry.thinkingLevel] : [],
+		);
+	assert.deepEqual(childThinkingLevels.slice(-2), ["high", "medium"]);
+	assert.equal(childManager.buildSessionProjection().thinkingLevel, "medium");
 	assert.deepEqual(
 		fixture.reasoning,
 		["medium"],

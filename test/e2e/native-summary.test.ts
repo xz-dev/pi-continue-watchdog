@@ -605,7 +605,14 @@ test("native summary seam records serialized provider requests", {
 }, async (t) => {
 	const fixture = await makePackedFixture(t);
 	const { baseUrl, requests } = await startMockServer(t);
-	assert.equal(HOST_VERSION, "1.3.0", "pinned host version recorded");
+	const manifest = JSON.parse(
+		await readFile(join(repoRoot, "package.json"), "utf8"),
+	);
+	assert.equal(
+		HOST_VERSION,
+		manifest.devDependencies[HOST_PACKAGE],
+		"installed host matches the declared pin",
+	);
 
 	const sm = SessionManager.inMemory(fixture.cwd);
 	userEntry(sm, "Implement the widget task.", 1);

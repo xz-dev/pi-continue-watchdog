@@ -2,7 +2,7 @@
 
 Keep Pi working until work is complete or a real boundary requires stopping. After a locked cycle settles and remains idle for ten seconds, the watchdog asks the current model for a decision in a private full-fork session. Ordinary continuation work still runs in the main session.
 
-Requires Pi **1.3.0 or later** and Node.js **22.19.0 or later**. Development and verification target Pi SDK/TUI `1.3.0`; Pi `0.85.1` is not supported.
+Requires Pi **1.3.0 or later** and Node.js **22.19.0 or later**. Development and automated SDK tests target Pi `1.7.0`; CI also exercises installation on the standalone Pi `1.3.0` minimum. Pi `0.85.1` is not supported.
 
 ## Private decision transport
 
@@ -118,7 +118,7 @@ Other APIs stay capped unless excluded. Known gap: OpenAI ChatGPT sign-in reject
 
 ## Packaging and verification
 
-The private fork runtime comes from the shared `pi-extension-utils/private-inquiry` entry (pinned to `412c95793335c655031040f058b55d543ae7117e`). That package owns the pi-subagents `0.79.0` pin (`1008e5993e90fcf13b815c97c15a0c54f7f6f116`, private name `private-inquiry-subagents-runtime`) and its reviewed patch; its install script verifies the version and source hashes, refuses a linked/shared runtime target and atomically replaces individual package-local files rather than modifying shared hardlink inodes. This package also declares the same runtime spec as a direct dependency, so a Git install under this repository's `allow-git=root` policy fetches it as a root dependency and the shared preparation patches that single hoisted copy. The private export omits public extension registration. It does not patch a globally installed plugin. Rollback means a deliberate package-version rollback, never resuming old private files or switching transports at runtime.
+The private fork runtime comes from the shared `pi-extension-utils/private-inquiry` entry (pinned to `113337fbad6d816522fd032f416dc7d011d55170`). That package owns the pi-subagents `0.83.1` pin (`312082429bda07714fe0fe7729fe8d4935de4c5a`, private name `private-inquiry-subagents-runtime`) and its reviewed patch; its install script verifies the version and source hashes, refuses a linked/shared runtime target and atomically replaces individual package-local files rather than modifying shared hardlink inodes. This package also declares the same runtime spec as a direct dependency, so a Git install under this repository's `allow-git=root` policy fetches it as a root dependency and the shared preparation patches that single hoisted copy. The private export omits public extension registration. It does not patch a globally installed plugin. Rollback means a deliberate package-version rollback, never resuming old private files or switching transports at runtime.
 
 For development in a writable checkout:
 

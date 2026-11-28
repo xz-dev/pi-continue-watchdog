@@ -1035,7 +1035,9 @@ test("packed continuation handoff clears private progress while main stays busy"
 		{ kind: "cw", action: "continue", reasonType: "WORK_REMAINS" },
 		{ kind: "delayed", text: "Main continuation is still running." },
 	]);
-	let widget: { render(width: number): string[]; dispose?(): void } | undefined;
+	let widget:
+		| { render(width: number): readonly string[]; dispose?(): void }
+		| undefined;
 	const renderRow = () => widget?.render(200).join("").trimEnd() ?? "";
 	let sawPrivateProgress = false;
 	const uiContext = createRpcUiContext();
@@ -1397,6 +1399,7 @@ test("packed independent public pi-subagents keeps its surface and cannot select
 		withSemanticProbe: true,
 		watchdogConfig: { unlockReviewEnabled: false },
 	});
+	const publicVersion = "0.90.0";
 	await execFileAsync(
 		"npm",
 		[
@@ -1406,7 +1409,7 @@ test("packed independent public pi-subagents keeps its surface and cannot select
 			"--no-fund",
 			"--allow-git=all",
 			"--save-exact",
-			"pi-subagents@0.79.0",
+			`pi-subagents@${publicVersion}`,
 		],
 		{ cwd: fixture.installRoot, timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
 	);
@@ -1414,7 +1417,7 @@ test("packed independent public pi-subagents keeps its surface and cannot select
 	const publicManifest = JSON.parse(
 		await readFile(join(publicDir, "package.json"), "utf8"),
 	);
-	assert.equal(publicManifest.version, "0.79.0");
+	assert.equal(publicManifest.version, publicVersion);
 	assert.ok(publicManifest.pi?.extensions?.length > 0);
 	const agentDir = join(fixture.agentDir, "agents");
 	await mkdir(agentDir, { recursive: true });
