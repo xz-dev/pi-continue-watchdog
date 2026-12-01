@@ -1,4 +1,5 @@
 import type {
+	CustomEntry,
 	EntryRenderer,
 	ExtensionAPI,
 	ExtensionCommandContext,
@@ -6,6 +7,8 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
 	Box,
+	MouseRegion,
+	stripTerminalSequences,
 	Text,
 	type TUI,
 	truncateToWidth,
@@ -374,14 +377,39 @@ export function createHumanUnlockEntryRenderer(): EntryRenderer<HumanUnlockEntry
 
 /** Render the quiet AI-unlock status from trusted typed metadata only. */
 export function createAiUnlockEntryRenderer(): EntryRenderer<AiUnlockEntry> {
-	return (entry, _options, theme) => {
+	const views = new WeakMap<
+		CustomEntry<AiUnlockEntry>,
+		{ globalExpanded: boolean; expanded: boolean }
+	>();
+	return (entry, { expanded }, theme) => {
 		const fields = getAiUnlockFields(entry);
 		if (fields === null) return undefined;
-		return createStaticTextComponent(
-			fields.callback
-				? formatCallbackSuspensionEntryText(fields.reason, fields.reasonType)
-				: formatUnlockEntryText(fields.reason, fields.reasonType),
-			theme,
+		const text = fields.callback
+			? formatCallbackSuspensionEntryText(fields.reason, fields.reasonType)
+			: formatUnlockEntryText(fields.reason, fields.reasonType);
+		const preview = sanitizeTuiText(text).replace(/\n+/g, " ");
+		const previous = views.get(entry);
+		// Pi also rebuilds entries without changing the global setting.
+		const view =
+			previous?.globalExpanded === expanded
+				? previous
+				: { globalExpanded: expanded, expanded };
+		views.set(entry, view);
+		return new MouseRegion(
+			{
+				render(width): string[] {
+					const lines = view.expanded
+						? wrapTuiText(text, width)
+						: [stripTerminalSequences(truncateToWidth(preview, width, "…"))];
+					return lines.map((line) => theme.fg("toolOutput", line));
+				},
+				invalidate(): void {},
+			},
+			(event) => {
+				if (event.type !== "click" || event.button !== "left") return undefined;
+				view.expanded = !view.expanded;
+				return { handled: true, render: true };
+			},
 		);
 	};
 }

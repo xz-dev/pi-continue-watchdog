@@ -583,14 +583,16 @@ async function createSession(
 	const previousHome = process.env.HOME;
 	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 	const previousProbeOut = process.env.PI_SEMANTIC_PROBE_OUT;
-	const domainNames = [
+	// Model a fresh root session even when the test runner is a Pi subagent.
+	const inheritedSessionEnv = [
 		"PI_EXTENSION_UTILS_PROCESS_DOMAIN",
 		"PI_CONTINUE_WATCHDOG_ROOT_PID",
+		"PI_SUBAGENT_CHILD",
 	] as const;
-	const previousDomain = Object.fromEntries(
-		domainNames.map((name) => [name, process.env[name]]),
-	) as Record<(typeof domainNames)[number], string | undefined>;
-	for (const name of domainNames) delete process.env[name];
+	const previousSessionEnv = inheritedSessionEnv.map(
+		(name) => [name, process.env[name]] as const,
+	);
+	for (const name of inheritedSessionEnv) delete process.env[name];
 	process.env.HOME = fixture.home;
 	process.env.PI_CODING_AGENT_DIR = fixture.agentDir;
 	if (fixture.probeOut !== undefined) {
@@ -670,8 +672,7 @@ async function createSession(
 		if (previousProbeOut === undefined)
 			delete process.env.PI_SEMANTIC_PROBE_OUT;
 		else process.env.PI_SEMANTIC_PROBE_OUT = previousProbeOut;
-		for (const name of domainNames) {
-			const value = previousDomain[name];
+		for (const [name, value] of previousSessionEnv) {
 			if (value === undefined) delete process.env[name];
 			else process.env[name] = value;
 		}
@@ -2183,6 +2184,20 @@ test("packed next ordinary request after AI unlock has no unlock text or control
 				entry.customType === "pi-continue-watchdog:ai-unlock",
 		);
 		assert.equal(statuses.length, 1);
+		const [status] = statuses;
+		assert.ok(status?.type === "custom");
+		assert.equal(
+			(status.data as { reason?: string } | undefined)?.reason,
+			"Requested analysis delivered.",
+		);
+		const ready = (await readProbeEnvelopes(fixture.probeOut ?? "")).find(
+			(entry) => entry.name === "user-ready",
+		);
+		assert.deepEqual(ready?.values, {
+			STOP_KIND: "AI_UNLOCK",
+			REASON_TYPE: "JOB_DONE",
+			REASON: "Requested analysis delivered.",
+		});
 		// New user work after the unlock: its actual provider request excludes
 		// the unlock reason and all decision protocol traffic.
 		await session.prompt("Start unrelated work.");
@@ -3245,15 +3260,15 @@ for (const callback of [false, true]) {
 			watchdogConfig: { unlockReviewEnabled: false, maxContinue: 1 },
 			piSettings: { compaction: { enabled: false }, retry: { enabled: false } },
 		});
+		const callbackReason =
+			"Waiting for the known callback.\nEvidence will arrive from its owner.";
 		const { baseUrl, requests } = await startMockServer(t, [
 			{ kind: "text", text: "Work status assessed." },
 			{
 				kind: "write",
 				action: callback ? "unlock" : "continue",
 				reasonType: callback ? "WAIT_CALLBACK" : "VERIFYING",
-				reason: callback
-					? "Waiting for the known callback."
-					: "Complete the requested check.",
+				reason: callback ? callbackReason : "Complete the requested check.",
 			},
 			{ kind: "text", text: "Final ordinary work completed." },
 		]);
@@ -3311,10 +3326,31 @@ for (const callback of [false, true]) {
 				envelopes.filter((entry) => entry.name === "watchdog-continued").length,
 				callback ? 0 : 1,
 			);
-			assert.equal(
-				envelopes.filter((entry) => entry.name === "user-ready").length,
-				callback ? 2 : 1,
-			);
+			const ready = envelopes.filter((entry) => entry.name === "user-ready");
+			assert.equal(ready.length, callback ? 2 : 1);
+			if (callback) {
+				assert.deepEqual(ready[0].values, {
+					STOP_KIND: "WAIT_CALLBACK",
+					REASON_TYPE: "WAIT_CALLBACK",
+					REASON: callbackReason,
+				});
+				const status = manager
+					.getBranch()
+					.find(
+						(entry) =>
+							entry.type === "custom" &&
+							entry.customType === "pi-continue-watchdog:ai-unlock",
+					);
+				assert.ok(status?.type === "custom");
+				assert.equal(
+					(status.data as { reason?: string } | undefined)?.reason,
+					callbackReason,
+				);
+				assert.doesNotMatch(
+					JSON.stringify(requests[2].messages),
+					/Continue watchdog waiting for callback|pi-continue-watchdog:ai-unlock|Waiting for the known callback|Evidence will arrive from its owner/,
+				);
+			}
 			assert.doesNotMatch(
 				JSON.stringify(requests[2].messages),
 				/<watchdog_result_file>|<subagent_instructions>/,

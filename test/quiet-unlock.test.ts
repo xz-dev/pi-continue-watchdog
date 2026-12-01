@@ -77,7 +77,7 @@ test("A2: malformed metadata renders nothing", () => {
 	);
 });
 
-test("A2: control characters sanitized and narrow width wraps safely", () => {
+test("A2: control characters sanitized and expanded status wraps safely", () => {
 	const component = createAiUnlockEntryRenderer()(
 		aiUnlockEntry({
 			reasonType: "JOB_DONE",
@@ -85,7 +85,7 @@ test("A2: control characters sanitized and narrow width wraps safely", () => {
 			exchangeId: "exA",
 			cycleId: 1,
 		}) as never,
-		renderOptions,
+		{ ...renderOptions, expanded: true },
 		theme as never,
 	);
 	const lines = component?.render(20) ?? [];

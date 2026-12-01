@@ -2,16 +2,20 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type {
+	CustomEntry,
 	ExtensionAPI,
 	ExtensionCommandContext,
 	ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { type TuiMouseEvent, visibleWidth } from "@earendil-works/pi-tui";
 
 import {
+	AI_UNLOCK_ENTRY_TYPE,
+	type AiUnlockEntry,
 	CONTINUE_ENTRY_TEXT,
 	CONTINUE_ENTRY_TYPE,
 	type CommandRuntimeEffect,
+	createAiUnlockEntryRenderer,
 	createContinueEntryRenderer,
 	createHumanUnlockEntryRenderer,
 	createMainCommands,
@@ -670,6 +674,140 @@ test("Example 7: AI typed unlock entry renders TYPE · reason; human stays untyp
 		["Continue watchdog unlocked · Waiting for input"],
 	);
 	assert.ok(!formatUnlockEntryText("Waiting for input").includes(" · · "));
+});
+
+function quietStopEntry(
+	reason: string,
+	callback: boolean,
+): CustomEntry<AiUnlockEntry> {
+	return {
+		type: "custom",
+		id: callback ? "callback" : "unlock",
+		parentId: null,
+		timestamp: new Date(0).toISOString(),
+		customType: AI_UNLOCK_ENTRY_TYPE,
+		data: {
+			reason,
+			reasonType: callback ? "WAIT_CALLBACK" : "JOB_DONE",
+			exchangeId: "exchange",
+			cycleId: 1,
+			...(callback ? { effect: "callback-suspended" } : {}),
+		},
+	};
+}
+
+function quietStopRenderOptions(expanded: boolean) {
+	return { expanded, keyText: () => "", keyHint: () => "" };
+}
+
+test("quiet AI unlock and callback wait fit one line until expanded", () => {
+	const renderer = createAiUnlockEntryRenderer();
+	const reason = "界e\u0301界\n\nnext\u001b[31m\u0007";
+	for (const [callback, prefix] of [
+		[false, "Continue watchdog unlocked · JOB_DONE · "],
+		[
+			true,
+			"Continue watchdog waiting for callback (lock retained) · WAIT_CALLBACK · ",
+		],
+	] as const) {
+		const theme = ENTRY_THEME as never;
+		const short = renderer(
+			quietStopEntry("Done.", callback),
+			quietStopRenderOptions(false),
+			theme,
+		);
+		assert.deepEqual(short?.render(100), [`${prefix}Done.`]);
+
+		const entry = quietStopEntry(reason, callback);
+		const collapsed = renderer(entry, quietStopRenderOptions(false), theme);
+		assert.ok(collapsed);
+		const width = visibleWidth(prefix) + 5;
+		assert.deepEqual(collapsed.render(width), [`${prefix}界e\u0301…`]);
+		assert.deepEqual(collapsed.render(120), [
+			`${prefix}界e\u0301界 next?[31m?`,
+		]);
+		for (const tinyWidth of [1, 2, 8]) {
+			const preview = collapsed.render(tinyWidth);
+			assert.equal(preview.length, 1);
+			assert.ok(visibleWidth(preview[0]) <= tinyWidth);
+		}
+
+		const expanded = renderer(entry, quietStopRenderOptions(true), theme);
+		assert.ok(expanded);
+		assert.deepEqual(expanded.render(width), [
+			`${prefix}界e\u0301界`,
+			"",
+			"next?[31m?",
+		]);
+		for (const tinyWidth of [1, 2, 8]) {
+			for (const line of expanded.render(tinyWidth)) {
+				assert.ok(visibleWidth(line) <= tinyWidth);
+				assert.ok(!/^\p{Mark}/u.test(line));
+			}
+		}
+		assert.equal(entry.data?.reason, reason);
+	}
+});
+
+test("quiet stop clicks override only their entry until the next global toggle", () => {
+	const render = createAiUnlockEntryRenderer();
+	const unlock = quietStopEntry("First line\nSecond line", false);
+	const callback = quietStopEntry("Wait here\nUntil the callback", true);
+	const mount = (entry: CustomEntry<AiUnlockEntry>, expanded: boolean) => {
+		const component = render(
+			entry,
+			quietStopRenderOptions(expanded),
+			ENTRY_THEME as never,
+		);
+		assert.ok(component);
+		return component;
+	};
+	const click: TuiMouseEvent = {
+		type: "click",
+		button: "left",
+		x: 0,
+		y: 0,
+		screenX: 0,
+		screenY: 0,
+		width: 100,
+		height: 1,
+		shift: false,
+		alt: false,
+		ctrl: false,
+	};
+
+	let first = mount(unlock, false);
+	let second = mount(callback, false);
+	assert.equal(first.render(100).length, 1);
+	for (const type of ["press", "release", "drag", "wheel"] as const) {
+		assert.equal(first.handleMouse?.({ ...click, type }), undefined);
+	}
+	assert.equal(first.handleMouse?.({ ...click, button: "right" }), undefined);
+	assert.equal(first.render(100).length, 1);
+	assert.equal(first.handleMouse?.(click)?.handled, true);
+	assert.equal(first.render(100).length, 2);
+	assert.equal(second.render(100).length, 1);
+
+	first = mount(unlock, false);
+	assert.equal(first.render(100).length, 2);
+	assert.equal(first.handleMouse?.(click)?.handled, true);
+	assert.equal(first.render(100).length, 1);
+
+	first = mount(unlock, true);
+	second = mount(callback, true);
+	assert.equal(first.render(100).length, 2);
+	assert.equal(second.render(100).length, 2);
+	assert.equal(first.handleMouse?.(click)?.handled, true);
+	first = mount(unlock, true);
+	assert.equal(first.render(100).length, 1);
+	assert.equal(second.render(100).length, 2);
+	assert.equal(first.handleMouse?.(click)?.handled, true);
+	assert.equal(first.render(100).length, 2);
+
+	assert.equal(first.handleMouse?.(click)?.handled, true);
+	assert.equal(mount(unlock, false).render(100).length, 1);
+	assert.equal(mount(callback, false).render(100).length, 1);
+	assert.equal(mount(unlock, true).render(100).length, 2);
 });
 
 test("continue timeline includes the six default key event kinds from the branch", () => {
