@@ -1,3 +1,7 @@
+import {
+	buildInquiryCorrection,
+	type InquiryRejection,
+} from "pi-extension-utils/private-inquiry-feedback";
 import { hasAtMostUnicodeCodePoints } from "./config.js";
 import type {
 	ControllerTransition,
@@ -102,7 +106,11 @@ export type ValidDecision =
 
 export type DecisionValidation =
 	| { readonly valid: true; readonly decision: ValidDecision }
-	| { readonly valid: false; readonly error: string };
+	| {
+			readonly valid: false;
+			readonly error: string;
+			readonly rejection?: Extract<InquiryRejection, { kind: "schema" }>;
+	  };
 
 export type DecisionProtocolOutcome =
 	| "continue"
@@ -317,29 +325,47 @@ export function validateDecisionArguments(
 	args: unknown,
 	reasonTypes: readonly string[],
 	continueReasonTypes: readonly string[],
+	withRejection = false,
 ): DecisionValidation {
+	const reject = (
+		error: string,
+		field: string,
+		issue: "missing" | "invalid" = "invalid",
+	): DecisionValidation => ({
+		valid: false,
+		error,
+		...(withRejection && { rejection: { kind: "schema", issue, field } }),
+	});
 	if (!isOrdinaryObject(args)) {
-		return { valid: false, error: MISSING_DECISION_FIELDS_ERROR };
+		return reject(MISSING_DECISION_FIELDS_ERROR, "action", "missing");
 	}
 	const action = args.action;
 	if (typeof action !== "string") {
-		return { valid: false, error: INVALID_DECISION_ACTION_ERROR };
+		return reject(
+			INVALID_DECISION_ACTION_ERROR,
+			"action",
+			action === undefined ? "missing" : "invalid",
+		);
 	}
 	const normalizedAction = action.trim().toLowerCase();
 	if (normalizedAction === "continue") {
 		if (args.reason_type === undefined || args.reason_content === undefined) {
-			return { valid: false, error: MISSING_CONTINUE_FIELDS_ERROR };
+			return reject(
+				MISSING_CONTINUE_FIELDS_ERROR,
+				args.reason_type === undefined ? "reason_type" : "reason_content",
+				"missing",
+			);
 		}
 		const matchedReasonType = matchDecisionReasonType(
 			args.reason_type,
 			continueReasonTypes,
 		);
 		if (matchedReasonType === null) {
-			return { valid: false, error: INVALID_CONTINUE_REASON_TYPE_ERROR };
+			return reject(INVALID_CONTINUE_REASON_TYPE_ERROR, "reason_type");
 		}
 		const reason = normalizeDecisionReason(args.reason_content);
 		if (reason === null) {
-			return { valid: false, error: INVALID_CONTINUE_REASON_ERROR };
+			return reject(INVALID_CONTINUE_REASON_ERROR, "reason_content");
 		}
 		return {
 			valid: true,
@@ -354,22 +380,26 @@ export function validateDecisionArguments(
 	if (normalizedAction === "wait") {
 		// The timed-wait outcome is retired: any wait submission is one invalid
 		// response under the existing correction bound, never a timing effect.
-		return { valid: false, error: RETIRED_WAIT_ACTION_ERROR };
+		return reject(RETIRED_WAIT_ACTION_ERROR, "action");
 	}
 	if (normalizedAction === "unlock") {
 		if (args.reason_type === undefined || args.reason_content === undefined) {
-			return { valid: false, error: MISSING_UNLOCK_FIELDS_ERROR };
+			return reject(
+				MISSING_UNLOCK_FIELDS_ERROR,
+				args.reason_type === undefined ? "reason_type" : "reason_content",
+				"missing",
+			);
 		}
 		const matchedReasonType = matchDecisionReasonType(
 			args.reason_type,
 			reasonTypes,
 		);
 		if (matchedReasonType === null) {
-			return { valid: false, error: INVALID_UNLOCK_REASON_TYPE_ERROR };
+			return reject(INVALID_UNLOCK_REASON_TYPE_ERROR, "reason_type");
 		}
 		const reason = normalizeDecisionReason(args.reason_content);
 		if (reason === null) {
-			return { valid: false, error: INVALID_UNLOCK_REASON_ERROR };
+			return reject(INVALID_UNLOCK_REASON_ERROR, "reason_content");
 		}
 		return {
 			valid: true,
@@ -381,7 +411,7 @@ export function validateDecisionArguments(
 			},
 		};
 	}
-	return { valid: false, error: INVALID_DECISION_ACTION_ERROR };
+	return reject(INVALID_DECISION_ACTION_ERROR, "action");
 }
 
 /**
@@ -422,8 +452,17 @@ export function buildDecisionFileReaskPrompt(
 	continueReasonTypes: readonly string[],
 	resultFile: string,
 	error: string,
+	rejection?: InquiryRejection,
 ): string {
-	return `The previous decision result failed validation: ${error}\n\n${buildDecisionFilePrompt(decisionPrompt, reasonTypes, continueReasonTypes, resultFile)}`;
+	if (rejection === undefined)
+		return `The previous decision result failed validation: ${error}\n\n${buildDecisionFilePrompt(decisionPrompt, reasonTypes, continueReasonTypes, resultFile)}`;
+	return `The previous decision result failed validation:\n${buildInquiryCorrection(
+		rejection,
+		{
+			kind: "file",
+			schemaReminder: `Use action (continue or unlock), reason_type and a non-empty reason_content (at most ${MAX_REASON_CHARACTERS} Unicode code points). Valid continue types: ${continueReasonTypes.join(", ")}. Valid unlock types: ${reasonTypes.join(", ")}. The built-in unlock/WAIT_CALLBACK pair suspends the current lock when enabled.`,
+		},
+	)}`;
 }
 
 function buildDecisionPromptContent(

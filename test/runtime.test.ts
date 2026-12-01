@@ -1617,8 +1617,12 @@ test("maximum configured decision prompt opens and corrects inside same private 
 	assert.doesNotMatch(firstPrompt, /cw function call/);
 	await settleResponse(harness, harness.answerInvalid());
 	const reask = child.prompts[1];
-	assert.equal(reask.includes(configuredPrompt), true);
-	assert.equal(reask.length > firstPrompt.length, true);
+	assert.equal(reask.includes(configuredPrompt), false);
+	assert.ok(
+		reask.length < firstPrompt.length,
+		"correction does not repeat the full policy prompt",
+	);
+	assert.match(reask, /Call write alone/);
 	assert.match(reask, /previous decision result failed validation/);
 	assert.equal(harness.controller.snapshot.invalidDecisionAttempts, 1);
 	assert.equal(harness.privateDriver.children.length, 1);
@@ -2466,6 +2470,7 @@ test("private progress row replaces model waiting with content-free streaming ac
 
 	emit({
 		type: "message_update",
+		message: assistant,
 		assistantMessageEvent: { type: "thinking_delta", delta: secret },
 	});
 	// 41 chars so far (secret length) → "41" suffix, frame ⠙ (floor(41/24)=1).
@@ -2475,6 +2480,7 @@ test("private progress row replaces model waiting with content-free streaming ac
 
 	emit({
 		type: "message_update",
+		message: assistant,
 		assistantMessageEvent: { type: "text_delta", delta: "x".repeat(1200) },
 	});
 	const writing = widget.render(200).join("");
@@ -2483,7 +2489,7 @@ test("private progress row replaces model waiting with content-free streaming ac
 	assert.doesNotMatch(writing, /waiting for model/);
 	assert.doesNotMatch(writing, new RegExp(secret));
 
-	emit({ type: "message_end" });
+	emit({ type: "message_end", message: assistant });
 	assert.match(widget.render(200).join(""), /waiting for model/);
 
 	await settleResponse(harness, harness.answerInvalid());
@@ -2492,6 +2498,7 @@ test("private progress row replaces model waiting with content-free streaming ac
 	emit({ type: "message_start", message: assistant });
 	emit({
 		type: "message_update",
+		message: assistant,
 		assistantMessageEvent: { type: "text_delta", delta: "y".repeat(30) },
 	});
 	const correctingStream = widget.render(200).join("");
@@ -3619,7 +3626,7 @@ test("private execution error before any session reports no retained evidence", 
 	assert.equal(harness.notifications.length, 1);
 	assert.match(
 		harness.notifications[0]?.message ?? "",
-		/No private session was created; nothing was retained\./,
+		/No private session was created\./,
 	);
 });
 
@@ -7217,7 +7224,7 @@ test("valid private correction after invalid payload executes once in same child
 	);
 	assert.match(
 		harness.privateDriver.children[0]?.prompts[1] ?? "",
-		/action must be one of continue or unlock/,
+		/Invalid action\.[\s\S]*action \(continue or unlock\)/,
 	);
 	await settleResponse(harness, harness.answerUnlock());
 	assert.equal(

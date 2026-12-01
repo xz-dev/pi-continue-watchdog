@@ -1565,9 +1565,7 @@ test("packed private mixed tools and reply-only JSON require file correction wit
 				assert.match(correction, /failed validation/);
 				assert.match(
 					correction,
-					kind === "reply-only"
-						? /action/
-						: /Expected exactly one write call to the designated decision result file/,
+					kind === "reply-only" ? /action/ : /mixed with another tool call/,
 				);
 				const branch = session.sessionManager.getBranch();
 				const responses = branch.filter(
@@ -2249,8 +2247,8 @@ test("packed retired wait action is rejected as invalid without waiting effects"
 		assert.ok(isDecisionRequest(correction), "request 3 is the correction");
 		assert.match(
 			JSON.stringify(correction.messages),
-			/wait is no longer an accepted action\./,
-			"correction carries RETIRED_WAIT_ACTION_ERROR",
+			/Invalid action\.[\s\S]*action \(continue or unlock\)/,
+			"correction identifies the invalid action and lists the accepted actions",
 		);
 		await waitForReady(fixture, "AI_UNLOCK");
 		const envelopes = await readProbeEnvelopes(fixture.probeOut ?? "");
@@ -2368,7 +2366,7 @@ test("packed singleton retired wait files stop without native follow-up", {
 		for (const correction of decisionRequests.slice(1)) {
 			assert.match(
 				JSON.stringify(correction.messages),
-				/wait is no longer an accepted action\./,
+				/Invalid action\.[\s\S]*action \(continue or unlock\)/,
 			);
 		}
 		await waitForReady(fixture, "DECISION_FAILED");

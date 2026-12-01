@@ -31,6 +31,7 @@ import {
 	DECISION_MESSAGE_TYPE,
 	foldDecisionContext,
 } from "../src/context-fold.js";
+import { buildDecisionFileReaskPrompt } from "../src/decision-protocol.js";
 import { runPrivateDecision } from "../src/private-decision.js";
 
 function usage() {
@@ -482,10 +483,14 @@ test("a missing result ends after one response without automatic compaction", {
 
 const invalidResponses: Array<{
 	name: string;
+	rejection: string;
+	feedback: RegExp;
 	reply: (resultFile: string) => AssistantMessage["content"];
 }> = [
 	{
 		name: "native schema-invalid write",
+		rejection: "invalid-arguments",
+		feedback: /invalid tool arguments/,
 		reply: (path) => [
 			{
 				type: "toolCall",
@@ -497,6 +502,8 @@ const invalidResponses: Array<{
 	},
 	{
 		name: "mixed write and ordinary tool",
+		rejection: "mixed-submission",
+		feedback: /mixed with another tool call/,
 		reply: (path): AssistantMessage["content"] => [
 			{
 				type: "toolCall",
@@ -514,6 +521,8 @@ const invalidResponses: Array<{
 	},
 	{
 		name: "different result path",
+		rejection: "wrong-destination",
+		feedback: /did not target the designated result file/,
 		reply: (path) => [
 			{
 				type: "toolCall",
@@ -539,6 +548,26 @@ for (const scenario of invalidResponses) {
 		assert.equal(fixture.requests.length, 1);
 		assert.equal(await readFile(fixture.resultFile, "utf8"), "{}");
 		assert.match(child.attemptError ?? "", /designated decision result file/);
+		assert.equal(child.attemptRejection, scenario.rejection);
+		assert.ok(child.attemptRejection);
+		const prompt = buildDecisionFileReaskPrompt(
+			"full policy",
+			["JOB_DONE"],
+			["VERIFYING"],
+			fixture.resultFile,
+			"discarded legacy error",
+			{ kind: child.attemptRejection },
+		);
+		assert.match(prompt, scenario.feedback);
+		assert.match(prompt, /Call write alone/);
+		assert.doesNotMatch(
+			prompt,
+			/other\.json|discarded legacy error|full policy/,
+		);
+		assert.equal(
+			existsSync(join(dirname(fixture.resultFile), "other.json")),
+			false,
+		);
 	});
 }
 

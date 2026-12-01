@@ -219,7 +219,6 @@ test("private progress observes validation and authorized correction without raw
 		{ stage: "waiting for model", inquiry: "initial", attempt: 1, limit: 3 },
 		{ stage: "validating", inquiry: "initial", attempt: 1, limit: 3 },
 		{ stage: "correcting", inquiry: "initial", attempt: 2, limit: 3 },
-		{ stage: "waiting for model", inquiry: "initial", attempt: 2, limit: 3 },
 		{ stage: "validating", inquiry: "initial", attempt: 2, limit: 3 },
 	]);
 	assert.equal(children[0].prompts.length, 2);
@@ -251,7 +250,10 @@ test("private progress keeps reconsideration allowance independent and observers
 	assert.equal(result.kind, "decision");
 	assert.deepEqual(
 		stages
-			.filter((event) => event.stage === "waiting for model")
+			.filter(
+				(event) =>
+					event.stage === "waiting for model" || event.stage === "correcting",
+			)
 			.map((event) => [event.inquiry, event.attempt]),
 		[
 			["initial", 1],
@@ -271,10 +273,12 @@ test("private progress streams content-free output activity per response", async
 			if (responseIndex === 1) {
 				emit?.({
 					type: "message_update",
+					message: { role: "assistant" },
 					assistantMessageEvent: { type: "thinking_delta", delta: "hmm" },
 				});
 				emit?.({
 					type: "message_update",
+					message: { role: "assistant" },
 					assistantMessageEvent: {
 						type: "toolcall_delta",
 						delta: "tool-arg-secret",
@@ -282,19 +286,22 @@ test("private progress streams content-free output activity per response", async
 				});
 				emit?.({
 					type: "message_update",
+					message: { role: "assistant" },
 					assistantMessageEvent: { type: "text_delta", delta: secret },
 				});
 				emit?.({
 					type: "message_update",
+					message: { role: "assistant" },
 					assistantMessageEvent: { type: "text_delta", delta: "x" },
 				});
 			} else {
 				emit?.({
 					type: "message_update",
+					message: { role: "assistant" },
 					assistantMessageEvent: { type: "text_delta", delta: "abcde" },
 				});
 			}
-			emit?.({ type: "message_end" });
+			emit?.({ type: "message_end", message: { role: "assistant" } });
 		});
 		return { write: responseIndex === 1 ? "{}" : VALID_CONTINUE };
 	});
@@ -318,12 +325,12 @@ test("private progress streams content-free output activity per response", async
 		(stage) => stream(stage)?.kind === "thinking" && stage.attempt === 1,
 	);
 	assert.ok(firstWaiting >= 0 && firstStream > firstWaiting);
-	// thinking_delta(3) + toolcall_delta("tool-arg-secret"=15) + text_delta(secret) + text_delta("x")
+	// The shared observer does not repaint a small delta within the same frame.
 	assert.ok(
 		stages.some(
 			(stage) =>
 				stream(stage)?.kind === "writing" &&
-				stream(stage)?.count === 3 + 15 + secret.length + 1 &&
+				stream(stage)?.count === 3 + 15 + secret.length &&
 				stage.attempt === 1,
 		),
 	);
@@ -349,9 +356,9 @@ test("private progress streams content-free output activity per response", async
 				stage.attempt === 1,
 		),
 	);
-	// Second response resets the count and returns to waiting first.
+	// The second authorized answer resets the count and starts in correction.
 	const secondWaiting = stages.findIndex(
-		(stage) => stage.stage === "waiting for model" && stage.attempt === 2,
+		(stage) => stage.stage === "correcting" && stage.attempt === 2,
 	);
 	assert.ok(secondWaiting > backToWaiting);
 	assert.ok(

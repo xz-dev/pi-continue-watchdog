@@ -9,6 +9,7 @@ import {
 	type PrivateSessionEvidence,
 	runPrivateInquiry,
 } from "pi-extension-utils/private-inquiry";
+import type { InquiryRejection } from "pi-extension-utils/private-inquiry-feedback";
 
 import {
 	DECISION_INVALID_ATTEMPT_LIMIT,
@@ -106,7 +107,11 @@ export interface PrivateDecisionOptions {
 	 * response; receives the safe validator diagnostic and result path. The
 	 * result-file marker is appended to the returned text as for `prompt`.
 	 */
-	readonly correction: (error: string, resultFile: string) => string;
+	readonly correction: (
+		error: string,
+		resultFile: string,
+		rejection?: InquiryRejection,
+	) => string;
 	/**
 	 * Optional semantic review, invoked at most once and only for a valid
 	 * initial `unlock` candidate — never continue or a replacement. Receives
@@ -143,171 +148,31 @@ export interface PrivateDecisionOptions {
 export function runPrivateDecision(
 	options: PrivateDecisionOptions,
 ): Promise<PrivateDecisionResult> {
-	const {
-		reasonTypes,
-		continueReasonTypes,
-		review,
-		fork,
-		runtime,
-		onProgress,
-		onStarted,
-		correction,
-		...rest
-	} = options;
-	let inquiry: PrivateDecisionProgress["inquiry"] = "initial";
-	let attempt = 1;
-	const observe = (
-		stage: PrivateDecisionProgress["stage"],
-		stream?: PrivateDecisionStream,
-	): void => {
-		try {
-			onProgress?.({
-				stage,
-				inquiry,
-				attempt,
-				limit: DECISION_INVALID_ATTEMPT_LIMIT,
-				...(stream === undefined ? {} : { stream }),
-			});
-		} catch {
-			// Display failure never changes validation, requests or accounting.
-		}
-	};
-	/**
-	 * Content-free streaming activity for the current private response.
-	 * Only delta kinds and lengths are read; delta text, partial content and
-	 * tool-call arguments are never observed or retained.
-	 */
-	const streamKindOf = (type: string): PrivateDecisionStreamKind | undefined =>
-		type === "thinking_delta"
-			? "thinking"
-			: type === "text_delta"
-				? "writing"
-				: type === "toolcall_delta"
-					? "tool call"
-					: undefined;
-	const observedRuntime: PrivateRuntime =
-		onProgress === undefined
-			? runtime
-			: {
-					async fork(input) {
-						const child = await runtime.fork(input);
-						let streaming: PrivateDecisionStream | null = null;
-						let observing = true;
-						// Display-only: a subscription fault leaves the child unobserved, never failed.
-						let unsubscribe: (() => void) | undefined;
-						try {
-							unsubscribe = child.subscribe((event) => {
-								try {
-									if (!observing) return;
-									if (event.type === "message_start") {
-										streaming = null;
-										observe("waiting for model");
-										return;
-									}
-									if (event.type === "message_end") {
-										if (streaming !== null) {
-											streaming = null;
-											observe("waiting for model");
-										}
-										return;
-									}
-									if (event.type !== "message_update") return;
-									const assistantEvent = event.assistantMessageEvent as
-										| { type?: unknown; delta?: unknown }
-										| undefined;
-									const kind =
-										typeof assistantEvent?.type === "string"
-											? streamKindOf(assistantEvent.type)
-											: undefined;
-									if (kind === undefined) return;
-									const deltaLength =
-										typeof assistantEvent?.delta === "string"
-											? assistantEvent.delta.length
-											: 0;
-									streaming = {
-										kind,
-										count: (streaming?.count ?? 0) + deltaLength,
-									};
-									observe("waiting for model", streaming);
-								} catch {
-									// A malformed display event never affects execution.
-								}
-							});
-						} catch {
-							unsubscribe = undefined;
-						}
-						return {
-							get sessionId() {
-								return child.sessionId;
-							},
-							get sessionFile() {
-								return child.sessionFile;
-							},
-							get modelId() {
-								return child.modelId;
-							},
-							get messages() {
-								return child.messages;
-							},
-							get inheritedProvider() {
-								return child.inheritedProvider;
-							},
-							get attemptError() {
-								return child.attemptError;
-							},
-							get helperCalls() {
-								return child.helperCalls;
-							},
-							async prompt(text) {
-								observe("waiting for model");
-								const startIndex = child.messages.length;
-								await child.prompt(text);
-								try {
-									const response = child.messages
-										.slice(startIndex)
-										.findLast((message) => message.role === "assistant");
-									if (
-										response?.role === "assistant" &&
-										response.stopReason !== "error" &&
-										response.stopReason !== "aborted"
-									) {
-										observe("validating");
-									}
-								} catch {
-									// The shared core remains the only authority on terminal outcomes.
-								}
-							},
-							abort: () => child.abort(),
-							dispose: async () => {
-								observing = false;
-								try {
-									unsubscribe?.();
-								} catch {
-									// Observer teardown cannot skip child disposal.
-								}
-								await child.dispose();
-							},
-							subscribe: (listener) => child.subscribe(listener),
-						};
-					},
-					dispose: () => runtime.dispose(),
-				};
+	const { reasonTypes, continueReasonTypes, review, onProgress, ...rest } =
+		options;
 	return runPrivateInquiry<ValidDecision>({
 		...rest,
-		runtime: observedRuntime,
-		onStarted: (event) => {
-			inquiry = event.inquiry;
-			attempt = 1;
-			// Unlike progress, a throwing onStarted must still prevent the prompt.
-			onStarted?.(event);
-		},
-		correction: (error, file) => {
-			const text = correction(error, file);
-			attempt += 1;
-			observe("correcting");
-			return text;
-		},
-		fork,
+		...(onProgress === undefined
+			? {}
+			: {
+					onProgress: ({ phase, inquiry, answer, answerLimit, stream }) => {
+						if (
+							inquiry === undefined ||
+							answer === undefined ||
+							answerLimit === undefined ||
+							phase === "preparing" ||
+							phase === "tools"
+						)
+							return;
+						onProgress({
+							stage: phase,
+							inquiry,
+							attempt: answer,
+							limit: answerLimit,
+							...(stream === undefined ? {} : { stream }),
+						});
+					},
+				}),
 		invalidAttemptLimit: DECISION_INVALID_ATTEMPT_LIMIT,
 		naming: {
 			tag: WATCHDOG_RESULT_FILE_TAG,
@@ -319,10 +184,11 @@ export function runPrivateDecision(
 				payload,
 				reasonTypes,
 				continueReasonTypes,
+				true,
 			);
 			return validation.valid
 				? { valid: true, value: validation.decision }
-				: { valid: false, error: validation.error };
+				: validation;
 		},
 		// Review is unlock-only Continue policy; continue is never reviewed.
 		...(review === undefined

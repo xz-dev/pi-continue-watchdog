@@ -16,8 +16,10 @@ import {
 import {
 	Key,
 	matchesKey,
+	stripTerminalSequences,
 	truncateToWidth,
 	visibleWidth,
+	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { probePiAgentState } from "pi-extension-utils/pi-agent-state";
 import {
@@ -26,6 +28,7 @@ import {
 	type InquiryFoldMessage,
 } from "pi-extension-utils/pi-inquiry";
 import { PreemptTakeover } from "pi-extension-utils/preempt-takeover";
+import { formatInquiryFailure } from "pi-extension-utils/private-inquiry-feedback";
 import { createWatchdogRuntime } from "private-inquiry-subagents-runtime/watchdog-runtime";
 
 import {
@@ -566,10 +569,17 @@ function notifyPrivateFailureEvidence(
 	session: PrivateSessionEvidence | undefined,
 ): void {
 	try {
-		ctx.ui.notify(
-			`Continue watchdog ${summary}\n${privateSessionNoticeLine(session)}`,
-			"warning",
-		);
+		// Continue deliberately does not release provider text into this warning.
+		const notice = formatInquiryFailure({
+			summary: `Continue watchdog ${summary}`,
+			...(session === undefined ? {} : { session }),
+			text: {
+				strip: stripTerminalSequences,
+				wrap: wrapTextWithAnsi,
+				truncate: truncateToWidth,
+			},
+		});
+		ctx.ui.notify(notice, "warning");
 	} catch {
 		// Non-TUI hosts may reject notify; the failure path is already final.
 	}
@@ -787,14 +797,15 @@ export function createDecisionRuntime(
 		if (progress === undefined) return null;
 		const reconsidering =
 			progress.inquiry === "reconsideration" && progress.stage !== "cancelling";
+		const waiting =
+			progress.stage === "waiting for model" || progress.stage === "correcting";
 		const correcting =
-			progress.attempt !== undefined &&
-			progress.attempt > 1 &&
-			progress.stage === "waiting for model";
-		const stageText =
-			progress.stage === "waiting for model" && progress.stream !== undefined
-				? privateStreamLabel(progress.stream)
-				: progress.stage;
+			waiting && progress.attempt !== undefined && progress.attempt > 1;
+		const stageText = waiting
+			? progress.stream === undefined
+				? "waiting for model"
+				: privateStreamLabel(progress.stream)
+			: progress.stage;
 		return {
 			stage: `${reconsidering ? "reconsidering · " : ""}${correcting ? "correcting · " : ""}${stageText}`,
 			elapsedSeconds: Math.floor(
@@ -2116,13 +2127,14 @@ export function createDecisionRuntime(
 					) +
 					(supplement ? `\n\n${supplement}` : "") +
 					(feedback ? `\n\n${feedback}` : ""),
-				correction: (error, file) =>
+				correction: (error, file, rejection) =>
 					buildDecisionFileReaskPrompt(
 						config.decisionPrompt,
 						config.reasonTypes,
 						config.continueReasonTypes,
 						file,
 						error,
+						rejection,
 					),
 				onProgress: (progress) => {
 					if (current()) observePrivateProgress(active, progress);
