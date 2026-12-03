@@ -57,7 +57,8 @@ A terminal ordinary main error unlocks immediately; an actual main abort keeps i
 | `src/decision-protocol.ts` | Shared payload validation, file-result prompt/correction policy and retained legacy protocol helpers |
 | `src/decision-tool.ts` | Retained legacy declarations/helpers; not registered as the current transport |
 | `src/review-context.ts` | Bounded source view and ancestry-aware historical associations |
-| `src/unlock-review.ts` | Complete effective-conversation review projection and optional service adapter |
+| `src/unlock-review.ts` | Decision evidence packet, local admission and v2 judgment adapter |
+| `src/github-run-watcher.ts` | Exact run identity normalization, verification and managed wait registration |
 | `src/watchdog-event.ts` | Versioned events, immutable bodies and local-offset RFC 3339 timestamps |
 | `src/context-fold.ts`, `src/summary-projection.ts` | Read-only legacy exchange isolation for ordinary requests and native summaries |
 | `src/abort-outcome.ts`, `src/auto-lock.ts` | Canonical main abort/error handling and genuine main-user cycle reset |

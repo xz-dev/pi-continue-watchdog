@@ -15,7 +15,7 @@ import { pathToFileURL } from "node:url";
 
 import type { JudgeRequest, JudgeResult } from "../src/judgment-client.js";
 import {
-	buildUnlockReviewRequest,
+	buildReviewPacket,
 	runUnlockReview,
 	UNLOCK_REVIEW_PROJECTION_VERSION,
 	UNLOCK_REVIEW_QUESTION_ID,
@@ -52,7 +52,7 @@ async function loadCandidate(): Promise<LoadedCandidate> {
 }
 
 function request(): JudgeRequest {
-	return buildUnlockReviewRequest(
+	const packet = buildReviewPacket(
 		{
 			projectionVersion: UNLOCK_REVIEW_PROJECTION_VERSION,
 			rows: [
@@ -75,6 +75,8 @@ function request(): JudgeRequest {
 		},
 		{ action: "unlock", reasonType: "JOB_DONE", reason: "report delivered" },
 	);
+	assert.equal(packet.kind, "ready");
+	return packet.request;
 }
 
 function chatModel() {

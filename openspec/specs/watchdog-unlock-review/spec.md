@@ -6,79 +6,80 @@ Provide an independent review of AI unlock reasons, on by default, using the own
 ## Requirements
 
 ### Requirement: Unlock review is enabled by default and limited to AI stopping decisions
-The watchdog SHALL expose a boolean `unlockReviewEnabled` with default `true`, following existing trusted configuration layering and validation behavior. Disabled operation SHALL perform no review-service lookup or request. When enabled but the review service is absent, unconfigured, incompatible or otherwise unavailable, the watchdog SHALL show a warning notification and release the unlock normally without interrupting the session. Enabled operation SHALL review only a current, protocol-valid initial AI `unlock` candidate, before its effect is committed. All configured AI unlock reasons SHALL be eligible; `unlock` SHALL NOT be treated as synonymous with completed work. `continue`, invalid responses, ordinary reserved-function calls, manual unlock, abort, and terminal-error unlock SHALL NOT invoke this review. Enabling it SHALL NOT install a dependency or restore the removed `jevWaitCheck` setting.
+The watchdog SHALL retain `unlockReviewEnabled`, default `true`, with existing trusted configuration and validation. Only a current protocol-valid initial AI `unlock` candidate is reviewable, including callback, blocker and custom reasons. Disabled review SHALL perform no discovery or request. Enabled but unavailable review SHALL disclose unavailability and use the bounded incomplete-review policy, not install a dependency or accept the stop by default. A continue, invalid response, ordinary reserved-function call, manual unlock, abort or ordinary main-run terminal error SHALL NOT invoke Jev or restore `jevWaitCheck`.
 
 #### Scenario: Disabled operation and continuations
-- **WHEN** the setting is false, or the candidate is `continue`
-- **THEN** the existing decision path runs without third-party discovery or review
+- **WHEN** review is disabled or the candidate is a continuation
+- **THEN** no Jev lookup or call occurs and absence by design does not count as failure
 
 #### Scenario: Enabled without an available service
-- **WHEN** the setting is absent or true and no compatible review service is loaded
-- **THEN** a warning is shown and the AI unlock proceeds through the normal path
-- **AND** the session is not interrupted and no installation is attempted
+- **WHEN** review is enabled but the required service is unavailable
+- **THEN** the user can distinguish an unsubmitted review from a review verdict; the candidate is not automatically approved
 
 #### Scenario: A non-completion unlock
-- **WHEN** a valid initial AI unlock gives a waiting, callback, or blocker reason
-- **THEN** the review assesses whether that stated stopping basis is supported rather than requiring all work to be completed
-- **AND** custom reason labels receive no invented meanings
+- **WHEN** the candidate gives a waiting, blocker or custom reason
+- **THEN** review assesses that reason, not an invented claim that all work is finished
 
 #### Scenario: Human cancellation bypasses review
-- **WHEN** the user manually unlocks or aborts, or a terminal error triggers existing unlock behavior
-- **THEN** that behavior does not wait for third-party approval
+- **WHEN** manual unlock, abort or ordinary main-run terminal error occurs
+- **THEN** the existing stop path does not wait for third-party approval or trigger failure continuation
 
 ### Requirement: Macro evidence preserves effective conversation and source roles
-Review input SHALL pair the candidate action, reason type, and reason content with a frozen permitted macro-level snapshot of the owning main session's effective conversation at the private decision's qualified source boundary. The candidate SHALL be labelled as a claim to assess, not as delivery evidence or user permission. Public user instructions, ordinary assistant reports, eligible public custom messages, and applicable native summaries SHALL retain chronology and source provenance. Assistant reports SHALL remain reported facts rather than independently verified execution; summaries SHALL remain derived material. The projection SHALL respect the host-selected active ancestry and compaction boundary, without restoring excluded old raw material or using sibling records. Private child tasks, format corrections, result-file bodies and paths, result-write tools, and reviewer opinions SHALL NOT become new user requests, ordinary delivery, or authorization, and SHALL NOT replace the parent evidence snapshot.
+The watchdog SHALL freeze review facts at the qualified parent boundary and select evidence by the candidate's stopping claim and governing user scope. The packet SHALL distinguish the candidate, applicable user authority and subsequent changes, outstanding obligations, ordinary delivery claims, attributable observations, known contrary evidence and, for a wait, verified wake status and remaining authorized actions. It SHALL preserve source identity, relative order and uncertainty for relevant permitted facts. It SHALL NOT export unrelated conversation simply because it is recent, rely solely on the candidate's citations, promote assistant reports or native summaries to proof, or mistake injected instructions for new user permission. Selection SHALL respect active ancestry, compaction and context exclusions.
+
+#### Scenario: Long workflow, small stopping question
+- **WHEN** unrelated or repeated OpenSpec workflow text and many unrelated tool envelopes surround a decision to wait on one CI run
+- **THEN** the reviewer receives the governing authorization, remaining acceptance checks, observed CI state, and actual wake status, not verbatim unrelated templates or a last-N suffix
 
 #### Scenario: An older delivery is absent from the latest reply
-- **WHEN** an earlier relevant delivery remains in effective parent context but the latest reply does not repeat it
-- **THEN** the permitted report remains available to review rather than being removed by a recent-message cutoff
+- **WHEN** a relevant earlier delivery remains in effective context but the latest reply omits it
+- **THEN** the labelled earlier report is still visible to the reviewer rather than mistaken for missing work
 
 #### Scenario: A later restriction changes the scope
-- **WHEN** a later user instruction revokes or narrows earlier permission
-- **THEN** both the prior evidence and later restriction retain their order and original roles
-- **AND** the old permission is not promoted over the later restriction
+- **WHEN** a candidate omits an earlier relevant delivery or relies on permission later narrowed by the user
+- **THEN** the reviewer can distinguish the earlier delivery, the earlier permission and the later restriction in order even when the candidate did not cite them
 
 #### Scenario: Compaction and a sibling verdict
-- **WHEN** the host has summarized earlier material and a sibling branch contains a later verdict
-- **THEN** review uses the current retained summary and eligible branch material, not summarized-away raw text or the sibling verdict
+- **WHEN** compaction summarized earlier work and a sibling has a later verdict
+- **THEN** use only eligible retained summary and current branch facts, not discarded raw history or sibling judgments
 
 #### Scenario: A private retry wrote a candidate
-- **WHEN** a locally corrected file result becomes an eligible initial unlock candidate
-- **THEN** review receives the labelled candidate plus permitted parent evidence
-- **AND** the private correction and file-write exchange is not reclassified as ordinary work or evidence of completion
+- **WHEN** the child corrects a malformed result and submits a valid candidate
+- **THEN** only its labelled claim accompanies permitted parent evidence; the private correction and file exchanges are not treated as delivery or permission
 
 ### Requirement: Tool reduction does not erase questionnaire answers
-Ordinary tool and shell activity SHALL be represented by tool identity, call/result association, and available execution status, not commands, arguments, file contents, or result/log bodies. A returned call SHALL NOT establish task completion or user approval. A successful `ask_user_question` result SHALL instead keep its public question and answer text, attributed to the tool with its call/result provenance. Cancelled or error questionnaire results SHALL keep only their status. Ordinary text questions and answers between user and assistant SHALL remain in full as user/assistant rows.
+The watchdog SHALL preserve relevant public question/answer text in order and distinguish tool-reported answers from ordinary conversation. It SHALL represent material tool findings through minimal allowlisted observations attributable to eligible results (e.g. run identity/status and a background handle), not solely a successful call envelope. It SHALL NOT export arbitrary commands, arguments, raw logs or file contents. A successful call, background handle and assistant promise SHALL NOT be represented as proof of task completion, consent or registered wake. Unknown or unavailable facts SHALL remain unknown.
+
+#### Scenario: Independent check of the waiting claim
+- **WHEN** the tool reports CI in progress with eight of thirteen checks passed and a second tool returns a background handle with no verified wake registration
+- **THEN** review can distinguish both tool observations, the assistant's claim of automatic resumption, and the lack of confirmed registration without reading the raw tool bodies
 
 #### Scenario: Ordinary text Q&A
-- **WHEN** the assistant asks a question in text and the user answers in a normal message
-- **THEN** both remain in full and in order in the review input
+- **WHEN** the assistant asks a relevant scope question in ordinary conversation and the user answers it
+- **THEN** both remain in order with their original meaning and source
 
 #### Scenario: Questionnaire answer is kept
-- **WHEN** a successful `ask_user_question` result is on the effective context
-- **THEN** review receives its question and answer text, not merely a successful tool event
-- **AND** later user restrictions can still supersede that answer
+- **WHEN** a relevant public questionnaire succeeded
+- **THEN** the reviewer receives its question and answer attributed to the tool; later restrictions still govern
 
 #### Scenario: Cancelled questionnaire
-- **WHEN** a questionnaire was cancelled or failed
-- **THEN** it supplies no answer, only its status
+- **WHEN** a relevant questionnaire failed or was cancelled
+- **THEN** only its status is available, never an invented user answer
 
 ### Requirement: Review privacy and factual completeness are explicit
-The external macro snapshot SHALL exclude private thinking, hidden extension/control state, system prompts, skill catalogs, raw images/binary data, and context-excluded shell material. Excluded material and its source identities SHALL NOT leak through auxiliary evidence metadata. Known provider secrets SHALL be redacted by the shared service's existing mechanism; the watchdog SHALL NOT add a separate sanitizer. Public content that cannot be exported SHALL be labelled as an unsupported-content gap, and a known gap SHALL make the review incomplete without calling the service. The watchdog SHALL NOT substitute its bounded 8,000-code-point supplemental view, a last-N suffix, arbitrary character cropping, prior classifications, or processing checkpoints for the complete necessary permitted facts. If the required snapshot cannot be represented or admitted within the selected backend's capacity, review SHALL be incomplete; it SHALL NOT shorten facts until an apparently successful answer becomes possible.
+The external review packet SHALL exclude private thinking, raw hidden controls, system prompts, skill catalogs, raw binary material, private locators and host-excluded shell content, including identifying metadata of excluded sources. A minimal permitted domain observation is not permission to export its raw source. The shared service retains its existing secret redaction; no separate generic redactor is required. When a necessary permitted fact cannot be represented or the complete relevant packet exceeds the local admission bound, watchdog SHALL report a **not submitted** reason and make zero `judge` calls. It SHALL NOT silently crop facts, increase the cap to fit the procward replay, substitute a prior judgment or add a summarization call to manufacture admission. Backend rejection of an already submitted request SHALL remain distinguishable from local rejection.
 
 #### Scenario: Input exceeds capacity
-- **WHEN** the complete necessary macro snapshot does not fit the selected backend
-- **THEN** the review is reported incomplete without an application-level suffix crop, extra summarizer, or guessed factual summary
-- **AND** the still-current original unlock follows the incomplete-review policy
+- **WHEN** the complete relevant packet exceeds the local admission limit even after unrelated history is excluded
+- **THEN** the diagnostic identifies the local size limit (with sizes), no review request or model verdict is recorded, and the incomplete-review policy applies
 
 #### Scenario: Excluded and unsupported content
-- **WHEN** the session contains excluded shell content, hidden control records, and an unsupported public attachment
-- **THEN** excluded bodies and identities remain outside the request and its metadata
-- **AND** unsupported necessary public content is disclosed as a gap, not invented as text
+- **WHEN** context includes excluded material and an unsupported public attachment necessary for the decision
+- **THEN** no excluded body or source identifier leaks and watchdog reports a missing representable fact rather than guessing, even if a prior review exists
 
 #### Scenario: A prior opinion exists without the necessary facts
-- **WHEN** a stored judgment or processing checkpoint remains available but its needed source facts are unavailable
-- **THEN** the old judgment does not certify a complete current review
+- **WHEN** an old judgment survives but a required source fact is unavailable
+- **THEN** the opinion does not fill the gap or justify accepting the current stop
 
 ### Requirement: The shared service owns inference and exact-input reuse
 The watchdog SHALL use the already-loaded shared judgment service's version-two `judge()` entry rather than a direct provider client, alternative model fallback, or a competing cache/recovery engine. Discovery SHALL occur only at an eligible review boundary and SHALL be retried on a later eligible decision if the dependency was previously absent. Review SHALL be bounded by the shared service's own backend-specific timeout policy and SHALL be cancellable through lifecycle-linked abort; the watchdog SHALL NOT add a competing outer timer. Required final accepted answers SHALL distinguish support, a definite challenge, and insufficient evidence; missing, dropped, malformed or wrongly typed answers, errors, and unsupported/incompatible service versions SHALL NOT authorize a challenge. Review output SHALL NOT create user authorization or bypass local outcome validation.
@@ -100,27 +101,6 @@ The watchdog SHALL use the already-loaded shared judgment service's version-two 
 #### Scenario: Reuse versus changed facts
 - **WHEN** identical public input is judged again, or a user decision or candidate reason changes
 - **THEN** the stateless service performs independent inference per call and the old judgment is not presented as evaluation of changed meaning
-
-### Requirement: Incomplete review preserves the current original unlock
-A supported review SHALL release the original candidate to existing commit and publication checks, including implicit-task acceptance checks where applicable. Missing or incompatible service, exception, timeout, malformed, dropped or missing required answer, insufficient evidence, or inadmissible necessary context SHALL be recorded as incomplete review. Outside implicit-task completion, incomplete review SHALL release an otherwise eligible still-current original candidate to its existing checks. A current implicit-task `JOB_DONE` candidate with incomplete review when review is enabled SHALL NOT record completion; after the existing bounded review path settles, the task SHALL explicitly pause as unverified with its remaining work intact. These conditions SHALL NOT cause an additional decision-model response in either session, an automatic review retry loop, or a false review-approval claim. This fallback SHALL NOT resurrect a candidate invalidated by user takeover, manual unlock, abort, branch or session replacement, ownership loss, shutdown, or other existing currentness guards. A valid candidate awaiting review SHALL remain owned by the same pending private operation rather than being returned to and re-entered from the main model. Where secondary review is disabled or has passed the retirement gate and been removed, no service discovery or call SHALL occur; absence by design is not a failed review, and local scope, evidence and wake checks still apply.
-
-#### Scenario: Service timeout while the candidate is current
-- **WHEN** the service reports a timeout or inactivity error and the original candidate still qualifies outside implicit-task completion
-- **THEN** the original unlock proceeds through the normal publication path with review marked incomplete
-- **AND** neither a new child nor an extra main or child model response is requested merely because review failed
-
-#### Scenario: User takeover and a late service response
-- **WHEN** user takeover invalidates the candidate before a supported answer or timeout callback arrives
-- **THEN** neither approval nor incomplete-review fallback publishes the old unlock, re-locks the session, or changes the new work's accounting
-
-#### Scenario: Dropped or malformed required answer
-- **WHEN** a `stop` result omits the required question or returns a wrongly typed or illegal answer
-- **THEN** the review is incomplete, never a challenge or approval
-- **AND** a dropped required id is recorded as insufficient evidence; either way the still-current original candidate follows the incomplete-review policy
-
-#### Scenario: Completion review fails after bounded attempts
-- **WHEN** an enabled review cannot substantiate a current `JOB_DONE` candidate for an implicit task
-- **THEN** the task is paused as unverified without recording completion or starting another watchdog-only review cycle
 
 ### Requirement: A definite challenge allows one semantic reconsideration
 A complete accepted challenge SHALL withhold the initial candidate's effect and request at most one separately owned reconsideration inquiry in the same private child session, using the same decision model. The feedback SHALL identify the challenged candidate and review classification, distinguish opinion from evidence, and ask the decision model to recheck the original permitted facts without inventing reviewer-authored explanations or new user permission. The reviewer SHALL NOT choose the replacement watchdog action. The result file SHALL be reset before the reconsideration's first response. A valid reconsidered `continue` or `unlock` SHALL follow the existing outcome path without another third-party review in that logical decision. Repeated callbacks, format corrections, or delivery deferrals SHALL NOT reset the reconsideration bound or cause a new fork. Each reconsideration response attempt SHALL use the same hard one-response boundary and its own existing maximum of three consumed responses. Inquiry-format failure SHALL retain the bounded decision-failed behavior rather than masquerading as third-party unavailability. No reconsideration prompt or intermediate candidate SHALL enter the main model conversation.
@@ -205,3 +185,18 @@ Before removing or changing the default use of Jev on the implicit-task path, th
 - **WHEN** the task replay passes but a non-task unlock path still benefits from secondary review or lacks compatibility evidence
 - **THEN** only the proven task path may stop using Jev; review remains available on the unproven paths
 - **AND** whole-integration retirement requires independent coverage of their stop/continue decisions, configured reason types, callback accounting, manual stop/abort, stale decisions, existing configurations and readable history
+
+### Requirement: Review outcomes identify the stage and do not grant stopping authority on failure
+A supported current result SHALL release the candidate only to existing local acceptance checks; a definite challenge SHALL retain at most one reconsideration. Watchdog SHALL distinguish local non-submission, a submitted request with no usable answer (including a dropped/malformed answer, service timeout or backend overflow), and a valid reviewer verdict including explicit `insufficient_evidence`. No inconclusive result SHALL be reported as support, a definite challenge or an accepted completion. If review was required and no stopping basis was established, the watchdog SHALL use bounded ordinary recovery when eligible, otherwise preserve the remaining work and identify the applicable boundary. It SHALL NOT retry Jev solely to obtain a different answer. It SHALL NOT resurrect an invalidated candidate or override a human stop, a genuine authorization boundary or a separately verified wait.
+
+#### Scenario: Local rejection, backend failure and actual abstention
+- **WHEN** the packet is locally over limit, the backend returns an error after submission, or the judge returns the valid `insufficient_evidence` choice
+- **THEN** these produce three distinguishable stage/cause records, respectively with zero, one and one business calls, without claiming the proposed stop was approved
+
+#### Scenario: Implicit completion proposal with unverified deliverables
+- **WHEN** review cannot substantiate `JOB_DONE` and an eligible authorized verification step remains
+- **THEN** ordinary recovery can verify those deliverables within its limits; the task is not completed and no new private review is started for the failed check
+
+#### Scenario: Late service result
+- **WHEN** takeover or stale ownership invalidates the pending candidate
+- **THEN** no verdict, fallback turn, budget charge or stopping effect reaches the replacement work

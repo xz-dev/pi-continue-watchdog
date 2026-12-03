@@ -23,6 +23,9 @@ structure Candidate where
   reasonContent : String
   deriving DecidableEq, Repr
 
+-- Only selected, permitted parent facts enter the fixed state packet below.
+-- It is captured independently of the candidate so an omitted citation cannot
+-- remove material contrary evidence. `permitted` includes local admission.
 structure ParentMacro where
   projectionVersion : Nat
   rubric : String
@@ -77,7 +80,9 @@ inductive IncompleteReason where
   deriving DecidableEq, Repr
 
 inductive Disposition where
-  | supported | challenged | incomplete (reason : IncompleteReason)
+  | supported | challenged | abstained
+  | notSubmitted (reason : IncompleteReason)
+  | incomplete (reason : IncompleteReason) -- submitted without a usable answer
   deriving DecidableEq, Repr
 
 structure ServiceResult where
@@ -100,7 +105,7 @@ def classify (result : ServiceResult) : Disposition :=
       | none => .incomplete .malformed
       | some .supported => .supported
       | some .challenged => .challenged
-      | some .insufficient => .incomplete .insufficient
+      | some .insufficient => .abstained
 
 -- Review sees only captured parent evidence and the initial candidate claim, with exact ownership association. Unavailable, inadmissible or foreign-parent snapshots fall back locally.
 structure ReviewRequest where
@@ -124,12 +129,12 @@ structure ReviewRun where
 def review (owner : Ownership) (macroSnapshot : Option ParentMacro) (candidate : Candidate)
     (observation : ReviewObservation) : ReviewRun :=
   match macroSnapshot with
-  | none => ⟨none, 0, some (.incomplete .error)⟩
+  | none => ⟨none, 0, some (.notSubmitted .error)⟩
   | some snapshot =>
     if !snapshot.permitted || snapshot.gaps != [] || snapshot.parentSession != owner.parentSession then
-      ⟨none, 0, some (.incomplete .insufficient)⟩
+      ⟨none, 0, some (.notSubmitted .insufficient)⟩
     else match observation with
-      | .unavailable => ⟨none, 0, some (.incomplete .error)⟩
+      | .unavailable => ⟨none, 0, some (.notSubmitted .error)⟩
       | .waiting => ⟨some ⟨owner, snapshot, candidate⟩, 1, none⟩
       | .settled result => ⟨some ⟨owner, snapshot, candidate⟩, 1, some (classify result)⟩
 
@@ -238,7 +243,9 @@ def localRun (operation : Operation) (observations : Observations) : PrivateRun 
           | some .challenged =>
             let replacement := inquire operation.owner.child 3 observations.replacement
             ⟨initial, some report, some replacement, terminalOf replacement.outcome⟩
-          | some .supported | some (.incomplete _) =>
+          | some .supported | some .abstained | some (.notSubmitted _) | some (.incomplete _) =>
+            -- Release the claim from the private operation, not necessarily its
+            -- unlock effect. The live parent gate may route tracked recovery.
             ⟨initial, some report, none, some (.decision candidate)⟩
       else ⟨initial, none, none, some (.decision candidate)⟩
     | other => ⟨initial, none, none, terminalOf other⟩
@@ -634,7 +641,7 @@ theorem supported_preserves_current_original (operation : Operation) (observatio
 theorem necessary_gaps_never_dispatch (owner : Ownership) (snapshot : ParentMacro)
     (candidate : Candidate) (observation : ReviewObservation) (gaps : snapshot.gaps ≠ []) :
     (review owner (some snapshot) candidate observation).businessCalls = 0 ∧
-    (review owner (some snapshot) candidate observation).disposition = some (.incomplete .insufficient) := by
+    (review owner (some snapshot) candidate observation).disposition = some (.notSubmitted .insufficient) := by
   simp [review, gaps]
 
 theorem disabled_review_never_reconsiders (operation : Operation) (observations : Observations)

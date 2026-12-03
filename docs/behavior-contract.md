@@ -130,19 +130,27 @@ The outer private operation remains pending through corrections and optional rev
 
 ## Optional AI-unlock review
 
-`unlockReviewEnabled` defaults to `true`. Discover an already-loaded `pi-llm-as-jev` review-v1 service at call time (`version: 1`, `reviewVersion: 1`, callable `review`). Never install it, invoke direct HTTP, choose a fallback provider or resolve credentials. `false` disables lookup. Review only a valid **initial** AI unlock, including `WAIT_CALLBACK`; do not review continue, invalid results, manual unlock, main abort/error unlock or a replacement candidate.
+`unlockReviewEnabled` defaults to `true`. Discover an already-loaded `pi-llm-as-jev` v2 service at call time and use its callable `judge` method. Never install it, invoke direct HTTP, choose a fallback provider or resolve credentials. `false` disables lookup. Review only a valid **initial** AI unlock, including `WAIT_CALLBACK`; do not review continue, invalid results, manual unlock, main abort/error unlock or a replacement candidate.
 
-Freeze the owning main session's complete effective-conversation macro evidence, not private child prompts/retries. Include full public user/assistant/custom text in order, labelled summaries, tool name/call/status only (no arguments/output), and `ask_user_question` question/answer text. Exclude owned controls, thinking and context-excluded bash. This is not the 8,000-code-point source supplement. Known provider secrets are redacted by the service; unsupported content is a known gap. Known gaps skip the service call and yield incomplete review. Do not add a consumer timeout/timer or extra summarizer; service-owned transport limits remain.
+Freeze permitted sources from the owning main branch, not private child prompts or retries. Submit the candidate's stopping claim alongside attributable user scope, outstanding work, delivery claims, summaries and typed observations as fixed `state` with one choice question. Ordinary tool bodies and arguments never leave as text; allowlisted fields describe CI and task handles. A handle does not verify a wake. Unsupported evidence and packet state above 96 KiB are rejected before the service call. Service-owned transport limits remain; there is no consumer timer.
 
 | Review result | Required effect |
 | --- | --- |
 | Supported | Release the still-current original candidate to normal publication |
-| Missing/incompatible service, known gap, error/deadline/inactivity, abort, malformed/missing answer, unobserved result, overflow or insufficient evidence | Warn; release only the still-current original candidate as **unreviewed/incomplete**, never approved |
+| Not submitted: local admission or missing service | Record the local reason without implying that a reviewer saw the packet |
+| Submitted, no usable answer: failure, overflow, dropped or malformed answer | Record the service/answer failure, not a reviewer verdict |
+| Explicit `insufficient_evidence` | Record answered-but-insufficient separately from submission or service failure |
 | Definite observed challenge | Keep the outer operation pending; append opinion-not-evidence feedback to the same child and open one reconsideration inquiry |
 
 Missing/incompatible service warns once per runtime; other incomplete reviews warn each time. A reconsideration has its own three-response allowance, uses the same file contract/child and may return either action. Apply its terminal result without another review or reconsideration. Thus at most two inquiries/six consumed decision responses belong to one logical decision, excluding independent service transport attempts. The superseded candidate never commits. Review/reconsideration spends no continuation units.
 
 Manual unlock, takeover, abort, branch/session replacement, shutdown and currentness loss cancel review immediately; late answers cannot publish, relock or charge. Append versioned review outcome/backend/model/attempt/known-usage diagnostics to native JSONL best-effort; optional append failure is bounded diagnostic-only and never changes accepted effects. Reopen reads history and resumes no review. Review is a second opinion, not proof of completion or a fix for false continuations.
+
+## Ordinary recovery from a watchdog failure
+
+A settled private execution or format failure, or a required review with no usable stopping basis, can hand off tracked, unfinished authorized work to the main session. This is an extension-attributed ordinary continuation, not an invented child verdict or another request in the failed child. Its receipt spends one `maxContinue` unit. Three consecutive confirmed recovery turns are the ceiling; a smaller budget can stop sooner. A valid ordinary decision resets the streak, not the budget. Native retries, duplicate settlement and task-record revision do not reset it. User stop, permission boundaries and independently verified waits still take priority.
+
+For a pending GitHub Actions dependency, bind the exact run and any known revision from attributable CLI or REST JSON before verifying or registering a managed watch. A matching terminal result prompts verification of remaining work; a matching live watch can suspend. If the run cannot be identified safely or the authorized check is unavailable, keep the task incomplete and state the missing prerequisite.
 
 ## Cancellation and foreground responsiveness
 

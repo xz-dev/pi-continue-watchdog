@@ -72,7 +72,9 @@ export function validGitHubRunIdentity(run: GitHubRunIdentity): boolean {
 	return (
 		/^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}$/i.test(run.repository) &&
 		![".", ".."].includes(run.repository.split("/")[1]) &&
-		/^[1-9][0-9]{0,17}$/.test(run.runId)
+		/^[1-9][0-9]{0,17}$/.test(run.runId) &&
+		(run.expectedHeadSha === undefined ||
+			/^[a-f0-9]{40}$/i.test(run.expectedHeadSha))
 	);
 }
 
@@ -101,6 +103,52 @@ function matchesRunUrl(raw: string, run: GitHubRunIdentity): boolean {
 	}
 }
 
+type ObservedGitHubRun = GitHubRunIdentity & {
+	readonly url: string;
+	readonly status: string;
+	readonly conclusion?: GitHubRunTerminal["conclusion"];
+};
+
+/** Normalize the allowlisted fields shared by gh run JSON and REST run JSON. */
+export function parseObservedGitHubRun(
+	value: unknown,
+): ObservedGitHubRun | null {
+	if (typeof value !== "object" || value === null || Array.isArray(value))
+		return null;
+	const row = value as Record<string, unknown>;
+	const id = row.databaseId ?? row.id;
+	const url = row.html_url ?? row.url;
+	const sha = row.headSha ?? row.head_sha;
+	const status = row.status;
+	if (
+		(typeof id !== "string" &&
+			(typeof id !== "number" || !Number.isSafeInteger(id))) ||
+		typeof url !== "string" ||
+		typeof status !== "string" ||
+		(!PENDING.has(status) && status !== "completed") ||
+		(sha !== undefined &&
+			(typeof sha !== "string" || !/^[a-f0-9]{40}$/i.test(sha)))
+	)
+		return null;
+	const match =
+		/^https:\/\/github\.com\/([^/]+\/[^/]+)\/actions\/runs\/([1-9][0-9]{0,17})$/i.exec(
+			url,
+		);
+	if (match === null || String(id) !== match[2]) return null;
+	const run = { repository: match[1], runId: match[2] };
+	if (!validGitHubRunIdentity(run)) return null;
+	const conclusion = CONCLUSIONS.find(
+		(candidate) => candidate === row.conclusion,
+	);
+	return {
+		...run,
+		url,
+		status,
+		...(sha === undefined ? {} : { expectedHeadSha: sha.toLowerCase() }),
+		...(conclusion === undefined ? {} : { conclusion }),
+	};
+}
+
 /** Model hints become watch targets only after an attributable observation in the task's scope. */
 export async function bindObservedGitHubRun(
 	pi: Pick<ExtensionAPI, "exec">,
@@ -113,13 +161,13 @@ export async function bindObservedGitHubRun(
 	signal: AbortSignal,
 ): Promise<GitHubRunIdentity | null> {
 	if (signal.aborted || !validGitHubRunIdentity(run)) return null;
-	for (const text of evidence.trustedUserText) {
-		for (const link of text.match(
-			/https:\/\/github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+\/actions\/runs\/[1-9][0-9]*/gi,
-		) ?? []) {
-			if (matchesRunUrl(link, run)) return run;
-		}
-	}
+	const explicitlyIdentified = evidence.trustedUserText.some((text) =>
+		(
+			text.match(
+				/https:\/\/github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+\/actions\/runs\/[1-9][0-9]*(?![a-z0-9_/-])/gi,
+			) ?? []
+		).some((link) => matchesRunUrl(link, run)),
+	);
 	let sawMatchingRun = false;
 	const observed = new Set<string>();
 	for (const text of evidence.toolText) {
@@ -128,32 +176,24 @@ export async function bindObservedGitHubRun(
 			try {
 				const parsed: unknown = JSON.parse(line);
 				for (const row of Array.isArray(parsed) ? parsed : [parsed]) {
-					if (
-						typeof row !== "object" ||
-						row === null ||
-						String(row.databaseId) !== run.runId ||
-						typeof row.url !== "string" ||
-						!matchesRunUrl(row.url, run) ||
-						(row.headSha !== undefined &&
-							(typeof row.headSha !== "string" ||
-								!/^[a-f0-9]{40}$/i.test(row.headSha))) ||
-						typeof row.status !== "string" ||
-						(!PENDING.has(row.status) && row.status !== "completed")
-					)
+					const observation = parseObservedGitHubRun(row);
+					if (observation === null || !sameGitHubRun(observation, run))
 						continue;
 					sawMatchingRun = true;
-					if (typeof row.headSha === "string")
-						observed.add(row.headSha.toLowerCase());
+					if (observation.expectedHeadSha !== undefined)
+						observed.add(observation.expectedHeadSha);
 				}
 			} catch {
 				/* Text or a partial JSON row is not a run observation. */
 			}
 		}
 	}
+	if (run.expectedHeadSha !== undefined)
+		observed.add(run.expectedHeadSha.toLowerCase());
 	if (
-		!sawMatchingRun ||
 		observed.size > 1 ||
-		!(await matchesGitHubOrigin(pi, run, cwd, signal))
+		(!explicitlyIdentified &&
+			(!sawMatchingRun || !(await matchesGitHubOrigin(pi, run, cwd, signal))))
 	)
 		return null;
 	const expectedHeadSha = [...observed][0];

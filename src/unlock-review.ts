@@ -1,17 +1,7 @@
 /**
- * Optional AI-unlock review projection and shared-service adapter (pure half).
- *
- * Two independent pieces live here; runtime orchestration stays in
- * `src/runtime.ts`:
- *
- * - `buildUnlockReviewProjection` projects the session's compaction-aware
- *   effective entries into the complete permitted macro snapshot of D2/D3:
- *   public user/assistant/summary/custom text in full, tool activity as
- *   name/call/status envelopes and ask_user_question public reply text. No
- *   excerpt bound, last-N suffix, cropping, or prior-opinion substitution.
- * - `buildUnlockReviewRequest` / `runUnlockReview` wrap the vendored
- *   version-two client: one stable Choice question through `judge()`, no
- *   consumer outer timer, no auto-install or fallback.
+ * Optional unlock review: derive permitted sources from the effective branch,
+ * select the facts relevant to the stopping claim, and submit them as fixed
+ * state with one choice question. Runtime owns review orchestration.
  */
 
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -27,6 +17,7 @@ import {
 	foldDecisionContext,
 	parseDecisionFoldDetails,
 } from "./context-fold.js";
+import { parseObservedGitHubRun } from "./github-run-watcher.js";
 import {
 	getJudgmentService,
 	type JsonObject,
@@ -34,8 +25,8 @@ import {
 	type JudgmentService,
 } from "./judgment-client.js";
 
-/** Bump when the macro projection layout or rubric identity changes. */
-export const UNLOCK_REVIEW_PROJECTION_VERSION = 3;
+/** Bump when the review packet layout or rubric identity changes. */
+export const UNLOCK_REVIEW_PROJECTION_VERSION = 4;
 /** Stable id of the single accepted review question. */
 export const UNLOCK_REVIEW_QUESTION_ID = "unlock_supported";
 
@@ -61,6 +52,8 @@ export interface UnlockReviewRow {
 	/** Native entry id of the row's source (provenance only). */
 	readonly entryId: string;
 	readonly text: string;
+	/** Invocation name; its expanded template is not governing user text. */
+	readonly workflow?: string;
 	/** Tool rows: associated tool name. */
 	readonly toolName?: string;
 	/** Tool rows: associated call identity when the host retained it. */
@@ -73,11 +66,114 @@ export interface UnlockReviewRow {
 	readonly summaryType?: "compaction" | "branch";
 	/** Tool rows: observed status; `unknown` when the host kept no verdict. */
 	readonly status?: "returned" | "error" | "cancelled" | "pending" | "unknown";
+	/** Tool rows: allowlisted typed facts extracted from the result body. */
+	readonly observations?: readonly UnlockReviewObservation[];
 }
 
 export interface UnlockReviewGap {
 	readonly entryId: string;
 	readonly reason: "unsupported-content";
+}
+
+/**
+ * Allowlisted typed facts extracted inside the privacy boundary. Only these
+ * fields ever leave a tool result; raw commands, arguments, logs and file
+ * contents never do. An observation is evidence of its own fields only — a
+ * pending run is not a failure, a handle is not a registered wake, and a
+ * successful command is not a verified outcome.
+ */
+export type UnlockReviewObservation =
+	| {
+			readonly type: "github-actions-run";
+			readonly runId: string;
+			readonly repository: string;
+			readonly url: string;
+			readonly status: string;
+			readonly conclusion?: string;
+			readonly headSha?: string;
+			readonly jobCount?: number;
+	  }
+	| {
+			readonly type: "github-actions-check-counts";
+			readonly passCount?: number;
+			readonly failCount?: number;
+			readonly pendingCount?: number;
+	  }
+	| {
+			readonly type: "background-task";
+			readonly taskId: string;
+	  };
+
+const BACKGROUND_TASK =
+	/Tool execution continues in background as task\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=[\s.]|$)/i;
+
+function countField(value: unknown): number | undefined {
+	if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0)
+		return value;
+	if (Array.isArray(value)) return value.length;
+	return undefined;
+}
+
+/** Extract only whitelisted fields from one parsed JSON row; never the row itself. */
+function observeJsonRow(
+	row: Record<string, unknown>,
+): UnlockReviewObservation | null {
+	const run = parseObservedGitHubRun(row);
+	if (run !== null) {
+		const { expectedHeadSha, ...identity } = run;
+		const jobs = countField(row.jobs);
+		return {
+			type: "github-actions-run",
+			...identity,
+			...(expectedHeadSha === undefined ? {} : { headSha: expectedHeadSha }),
+			...(jobs === undefined ? {} : { jobCount: jobs }),
+		};
+	}
+	const pass = countField(row.pass);
+	const fail = countField(row.fail);
+	const pending = countField(row.pending);
+	if (pass !== undefined || fail !== undefined || pending !== undefined) {
+		return {
+			type: "github-actions-check-counts",
+			...(pass === undefined ? {} : { passCount: pass }),
+			...(fail === undefined ? {} : { failCount: fail }),
+			...(pending === undefined ? {} : { pendingCount: pending }),
+		};
+	}
+	return null;
+}
+
+/**
+ * Parse at most the allowlisted observations out of one tool result body.
+ * Extraction happens here — inside the privacy boundary — so downstream
+ * packets can carry typed facts without ever exporting the raw body.
+ */
+export function extractToolObservations(
+	text: string,
+): readonly UnlockReviewObservation[] {
+	if (text.length === 0 || text.length > 131_072) return [];
+	const observations: UnlockReviewObservation[] = [];
+	const background = text.match(BACKGROUND_TASK);
+	if (background !== null)
+		observations.push({ type: "background-task", taskId: background[1] });
+	for (const line of text.split("\n")) {
+		const trimmed = line.trim();
+		if (trimmed.length === 0 || trimmed.length > 65_536) continue;
+		if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) continue;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(trimmed);
+		} catch {
+			continue;
+		}
+		for (const row of Array.isArray(parsed) ? parsed : [parsed]) {
+			if (!isObject(row)) continue;
+			const observation = observeJsonRow(row);
+			if (observation !== null) observations.push(observation);
+			if (observations.length >= 8) return observations;
+		}
+	}
+	return observations;
 }
 
 export interface UnlockReviewProjection {
@@ -121,6 +217,20 @@ function textOfContent(content: unknown): string {
 				: [],
 		)
 		.join("\n");
+}
+
+type ReviewUserText = { readonly text: string; readonly workflow?: string };
+
+/** Keep a Pi skill invocation and direct arguments, not the expanded file or location. */
+function reviewUserText(content: unknown): ReviewUserText {
+	const text = textOfContent(content);
+	const skill =
+		/^<skill name="([a-z0-9_-]+)" location="[^"\n]+">\n[\s\S]*\n<\/skill>(?:\n\n([\s\S]*))?$/i.exec(
+			text,
+		);
+	return skill === null
+		? { text }
+		: { text: skill[2] ?? "", workflow: skill[1] };
 }
 
 /** True when the content carries non-text blocks (e.g. images) we cannot export. */
@@ -227,8 +337,9 @@ export function buildUnlockReviewProjection(
 		const entryId = pair.entry.id;
 		switch (wire.role) {
 			case "user": {
-				const text = textOfContent(wire.content);
-				if (text.length > 0) push({ kind: "user", entryId, text });
+				const input = reviewUserText(wire.content);
+				if (input.text.length > 0 || input.workflow !== undefined)
+					push({ kind: "user", entryId, ...input });
 				if (hasUnsupportedContent(wire.content))
 					gaps.push({ entryId, reason: "unsupported-content" });
 				break;
@@ -326,14 +437,20 @@ export function buildUnlockReviewProjection(
 									: [],
 							)
 						: [];
+				const bodyText = textOfContent(wire.content);
+				const observations =
+					questionnaire || wire.isError === true
+						? []
+						: extractToolObservations(bodyText);
 				push({
 					kind: "tool",
 					entryId,
 					toolName,
 					text:
 						questionnaire && wire.isError !== true && !cancelled
-							? answers.join("\n\n") || textOfContent(wire.content)
+							? answers.join("\n\n") || bodyText
 							: "",
+					...(observations.length === 0 ? {} : { observations }),
 					...(callId === undefined ? {} : { callId }),
 					...(associated === undefined
 						? {}
@@ -365,137 +482,290 @@ export function buildUnlockReviewProjection(
 	};
 }
 
-/** Keep every projected fact in indivisible fixed state, never splittable evidence. */
-export function buildUnlockReviewRequest(
-	projection: UnlockReviewProjection,
-	candidate: UnlockReviewCandidate,
-): JudgeRequest {
-	const state: JsonObject = {
-		projectionVersion: projection.projectionVersion,
-		rubric:
-			"Decide whether the labelled candidate decision to stop automatic " +
-			"work on the stated basis is supported by the supplied macro " +
-			"snapshot. The candidate is a claim, not delivery evidence or user " +
-			"permission. Assistant reports are reported facts, not verified " +
-			"execution; summaries are derived material; tool envelopes report " +
-			"status only, not completion or approval; ask_user_question replies " +
-			"are public question/answer text from that extension tool. supported: the stated " +
-			"stopping basis is affirmatively supported. challenged: an " +
-			"affirmative basis for questioning it exists, not merely missing " +
-			"detail. insufficient_evidence: the supplied evidence cannot settle " +
-			"the question.",
-		candidate: {
-			action: candidate.action,
-			reasonType: candidate.reasonType,
-			reason: candidate.reason,
-		},
-		gaps: projection.gaps.map((gap) => ({
-			entryId: gap.entryId,
-			reason: gap.reason,
-		})),
-		macroSnapshot: {
-			sourceHeadId: projection.sourceHeadId,
-			compactionBoundaryId: projection.compactionBoundaryId,
-			rows: projection.rows.map((row) => ({
-				index: row.index,
-				kind: row.kind,
-				entryId: row.entryId,
-				text: row.text,
-				...(row.toolName === undefined ? {} : { toolName: row.toolName }),
-				...(row.callId === undefined ? {} : { callId: row.callId }),
-				...(row.callEntryId === undefined
-					? {}
-					: { callEntryId: row.callEntryId }),
-				...(row.customType === undefined ? {} : { customType: row.customType }),
-				...(row.summaryType === undefined
-					? {}
-					: { summaryType: row.summaryType }),
-				...(row.status === undefined ? {} : { status: row.status }),
-			})),
-		},
-	};
-	return {
-		state,
-		questions: {
-			[UNLOCK_REVIEW_QUESTION_ID]: {
-				type: "choice",
-				instructions:
-					"Assess the candidate unlock decision against the complete fixed " +
-					"macroSnapshot and gaps. Answer supported only when the stated " +
-					"stopping basis is affirmatively supported; challenged only " +
-					"with an affirmative basis for questioning it; otherwise " +
-					"insufficient_evidence. Do not treat absence from a partial " +
-					"input as absence in the session.",
-				criteria: {
-					supported:
-						"The candidate's stated stopping basis is affirmatively supported by the evidence.",
-					challenged:
-						"There is an affirmative basis for questioning the candidate's stated stopping basis.",
-					insufficient_evidence:
-						"The supplied evidence cannot settle whether the stopping basis holds.",
-				},
-			},
-		},
-	};
-}
-
+/**
+ * Facts the runtime knows about the tracked task at the review boundary.
+ * Assessments are claims, not proof: the packet carries them labelled as such.
+ */
 export interface UnlockTaskReview {
 	readonly authorityEntryIds: readonly string[];
+	/** User entries after the latest task record: not-yet-folded scope. */
+	readonly inputEntryIds?: readonly string[];
 	readonly outstandingBefore: readonly string[];
 	readonly remainingClaim: readonly string[];
+	readonly constraints?: readonly string[];
 	readonly evidenceEntryIds: readonly string[];
 	readonly proposedCoverage: readonly {
 		deliverable: string;
 		entryId: string;
 	}[];
+	readonly dependency?: {
+		readonly repository: string;
+		readonly runId: string;
+	};
+	/** What the host verified about the wake at review time — never the promise. */
+	readonly wake?: {
+		readonly registered: boolean;
+		readonly detail: string;
+	};
 }
 
-const MAX_TASK_REVIEW_BYTES = 96 * 1024;
+export const REVIEW_PACKET_ADMISSION_BYTES = 96 * 1024;
 
-/** Keep all in-scope effective rows. Missing references and oversize state do not earn approval. */
-export function buildTaskUnlockReviewRequest(
+export type ReviewPacketResult =
+	| {
+			readonly kind: "ready";
+			readonly request: JudgeRequest;
+			readonly bytes: number;
+	  }
+	| {
+			readonly kind: "inadmissible";
+			readonly reason:
+				| "missing-authority"
+				| "missing-evidence"
+				| "oversize"
+				| "unsupported-content";
+			readonly bytes?: number;
+	  };
+
+/**
+ * Build the decision-specific review packet: evidence selected by the
+ * stopping claim and governing user scope, grouped so the reviewer can
+ * distinguish user authority, assistant claims, typed observations and derived
+ * summaries. Oversize or missing necessary facts make the packet inadmissible.
+ */
+export function buildReviewPacket(
 	projection: UnlockReviewProjection,
 	candidate: UnlockReviewCandidate,
-	task: UnlockTaskReview,
-): JudgeRequest | null {
-	const authorities = new Set(task.authorityEntryIds);
-	const userRows = projection.rows.filter(
-		(row) => row.kind === "user" && authorities.has(row.entryId),
-	);
-	if (authorities.size === 0 || userRows.length !== authorities.size)
-		return null;
-	const start = userRows[0].index;
-	const rows = projection.rows.filter(
-		(row) =>
-			row.index >= start ||
-			row.kind === "user" ||
-			row.kind === "summary" ||
-			row.toolName === HUMAN_QUESTIONNAIRE_TOOL,
-	);
-	const included = new Set(rows.map((row) => row.entryId));
+	task?: UnlockTaskReview,
+): ReviewPacketResult {
+	const authorities = new Set(task?.authorityEntryIds ?? []);
+	const inputs = new Set(task?.inputEntryIds ?? []);
+	const authorityRows =
+		task === undefined
+			? []
+			: projection.rows.filter(
+					(row) => row.kind === "user" && authorities.has(row.entryId),
+				);
 	if (
-		task.evidenceEntryIds.some((id) => !included.has(id)) ||
-		task.proposedCoverage.some(({ entryId }) => !included.has(entryId))
+		task !== undefined &&
+		(authorities.size === 0 || authorityRows.length !== authorities.size)
 	)
-		return null;
-	const request = buildUnlockReviewRequest({ ...projection, rows }, candidate);
+		return { kind: "inadmissible", reason: "missing-authority" };
+	const start = task === undefined ? 0 : (authorityRows[0]?.index ?? 0);
+	const inScope = (row: UnlockReviewRow): boolean =>
+		row.index >= start ||
+		row.kind === "user" ||
+		row.kind === "summary" ||
+		row.toolName === HUMAN_QUESTIONNAIRE_TOOL;
+	const scoped = projection.rows.filter(inScope);
+	const scopedIds = new Set(scoped.map((row) => row.entryId));
+	if (
+		task !== undefined &&
+		(task.evidenceEntryIds.some((id) => !scopedIds.has(id)) ||
+			task.proposedCoverage.some(({ entryId }) => !scopedIds.has(entryId)))
+	)
+		return { kind: "inadmissible", reason: "missing-evidence" };
+	const gaps = projection.gaps.filter(
+		(gap) =>
+			task === undefined ||
+			scopedIds.has(gap.entryId) ||
+			authorities.has(gap.entryId) ||
+			inputs.has(gap.entryId),
+	);
+
+	// Tracked scope has attributable input IDs. For untracked decisions there
+	// is no task scope to narrow safely: do not discard an older restriction
+	// merely because a newer user message exists.
+	const userMessages: JsonObject[] = scoped.flatMap((row) => {
+		if (
+			row.kind !== "user" ||
+			(task !== undefined &&
+				!authorities.has(row.entryId) &&
+				!inputs.has(row.entryId))
+		)
+			return [];
+		return [
+			{
+				entryId: row.entryId,
+				index: row.index,
+				authority:
+					authorities.has(row.entryId) &&
+					(row.workflow === undefined || row.text.length > 0),
+				input: inputs.has(row.entryId),
+				...(row.workflow === undefined
+					? {}
+					: { workflowInvocation: row.workflow }),
+				text: row.text,
+			},
+		];
+	});
+
+	const cited = new Set([
+		...(task?.evidenceEntryIds ?? []),
+		...(task?.proposedCoverage.map(({ entryId }) => entryId) ?? []),
+	]);
+	const observations: JsonObject[] = scoped.flatMap((row) => {
+		if (row.kind !== "tool") return [];
+		const relevant =
+			row.observations?.filter(
+				(fact) =>
+					fact.type !== "github-actions-run" ||
+					task?.dependency === undefined ||
+					(fact.repository.toLowerCase() ===
+						task.dependency.repository.toLowerCase() &&
+						fact.runId === task.dependency.runId) ||
+					cited.has(row.entryId),
+			) ?? [];
+		const isQuestionnaire = row.toolName === HUMAN_QUESTIONNAIRE_TOOL;
+		if (relevant.length === 0 && !cited.has(row.entryId) && !isQuestionnaire)
+			return [];
+		return [
+			{
+				entryId: row.entryId,
+				index: row.index,
+				...(row.toolName === undefined ? {} : { toolName: row.toolName }),
+				...(row.callEntryId === undefined
+					? {}
+					: { callEntryId: row.callEntryId }),
+				...(row.status === undefined ? {} : { status: row.status }),
+				cited: cited.has(row.entryId),
+				...(row.text.length > 0 ? { text: row.text } : {}),
+				...(relevant.length === 0 ? {} : { observations: relevant }),
+			},
+		];
+	});
+	const deliveries: JsonObject[] = scoped.flatMap((row) =>
+		row.kind === "assistant"
+			? [{ entryId: row.entryId, index: row.index, text: row.text }]
+			: [],
+	);
+	const summaries: JsonObject[] = scoped.flatMap((row) =>
+		row.kind === "summary"
+			? [
+					{
+						entryId: row.entryId,
+						index: row.index,
+						...(row.summaryType === undefined
+							? {}
+							: { summaryType: row.summaryType }),
+						text: row.text,
+					},
+				]
+			: [],
+	);
+	const custom: JsonObject[] = scoped.flatMap((row) =>
+		row.kind === "custom"
+			? [
+					{
+						entryId: row.entryId,
+						index: row.index,
+						...(row.customType === undefined
+							? {}
+							: { customType: row.customType }),
+						text: row.text,
+					},
+				]
+			: [],
+	);
+
+	const stoppingQuestion =
+		candidate.reasonType === "JOB_DONE"
+			? "Does the evidence cover each remaining authorized deliverable and its acceptance checks?"
+			: candidate.reasonType === "WAIT_CALLBACK"
+				? "Is this an actual recoverable wait, or is another authorized check available now?"
+				: "Does the stated prerequisite or blocker prevent continuing the authorized work now?";
 	const state: JsonObject = {
-		...request.state,
-		task: {
-			authorityEntryIds: [...authorities],
-			outstandingBefore: [...task.outstandingBefore],
-			remainingClaim: [...task.remainingClaim],
-			evidenceEntryIds: [...task.evidenceEntryIds],
-			proposedCoverage: task.proposedCoverage.map(
-				({ deliverable, entryId }) => ({ deliverable, entryId }),
-			),
-			instruction:
-				"Assess whether the stated outcome fits all authorized deliverables and the available next actions. The task lists are assessments, not user instructions or proof. Verify each claimed completion against its cited evidence; a successful tool envelope alone does not show its result. Only the listed user-entry IDs establish task input authority; other user-role text is context only. A passing CI run does not verify the main branch or authorize publishing. For a pending dependency, distinguish an actually recoverable wait, an authorized action available now, and an incomplete pause.",
+		projectionVersion: projection.projectionVersion,
+		stoppingQuestion,
+		rubric:
+			"Decide whether the labelled candidate decision to stop automatic " +
+			"work on the stated basis is supported by the evidence packet. " +
+			"Evidence is grouped by kind: userMessages are the only authority " +
+			"channel (flagged authority/input entries carry governing scope and " +
+			"later restrictions, in order; a workflow invocation is not new task " +
+			"permission and its expanded instructions are not included); deliveries are assistant claims, " +
+			"never verified execution; observations are typed facts extracted " +
+			"from tool results — a returned command is not a verified outcome, " +
+			"a background handle is not a registered wake, and a pending run is " +
+			"not a failure; summaries are derived material. Missing facts stay missing: " +
+			"absence from the packet is not absence from the session. " +
+			"supported: the stated stopping basis is affirmatively supported. " +
+			"challenged: an affirmative basis for questioning it exists, not " +
+			"merely missing detail. insufficient_evidence: the supplied evidence " +
+			"cannot settle the question.",
+		candidate: {
+			action: candidate.action,
+			reasonType: candidate.reasonType,
+			reason: candidate.reason,
+		},
+		...(task === undefined
+			? {}
+			: {
+					task: {
+						outstandingBefore: [...task.outstandingBefore],
+						remainingClaim: [...task.remainingClaim],
+						constraints: [...(task.constraints ?? [])],
+						evidenceEntryIds: [...task.evidenceEntryIds],
+						proposedCoverage: task.proposedCoverage.map(
+							({ deliverable, entryId }) => ({ deliverable, entryId }),
+						),
+						...(task.dependency === undefined
+							? {}
+							: { dependency: { ...task.dependency } }),
+						...(task.wake === undefined ? {} : { wake: { ...task.wake } }),
+						instruction:
+							"Assess whether the stated outcome fits all authorized " +
+							"deliverables and the available next actions. The task lists " +
+							"are assessments, not user instructions or proof. Verify each " +
+							"claimed completion against its cited evidence. Only flagged " +
+							"authority entries establish task input authority. A passing " +
+							"CI run does not verify the main branch or authorize " +
+							"publishing. For a pending dependency, distinguish an actually " +
+							"recoverable wait, an authorized action available now, and an " +
+							"incomplete pause.",
+					},
+				}),
+		evidence: {
+			userMessages,
+			deliveries,
+			observations,
+			summaries,
+			custom,
+		},
+		gaps: gaps.map((gap) => ({ entryId: gap.entryId, reason: gap.reason })),
+		sourceHeadId: projection.sourceHeadId,
+		compactionBoundaryId: projection.compactionBoundaryId,
+	};
+	const bytes = Buffer.byteLength(JSON.stringify(state), "utf8");
+	if (bytes > REVIEW_PACKET_ADMISSION_BYTES)
+		return { kind: "inadmissible", reason: "oversize", bytes };
+	return {
+		kind: "ready",
+		bytes,
+		request: {
+			state,
+			questions: {
+				[UNLOCK_REVIEW_QUESTION_ID]: {
+					type: "choice",
+					instructions:
+						"Assess the candidate unlock decision against the evidence " +
+						"packet and gaps. Answer supported only when the stated " +
+						"stopping basis is affirmatively supported; challenged only " +
+						"with an affirmative basis for questioning it; otherwise " +
+						"insufficient_evidence. Do not treat absence from a partial " +
+						"input as absence in the session.",
+					criteria: {
+						supported:
+							"The candidate's stated stopping basis is affirmatively supported by the evidence.",
+						challenged:
+							"There is an affirmative basis for questioning the candidate's stated stopping basis.",
+						insufficient_evidence:
+							"The supplied evidence cannot settle whether the stopping basis holds.",
+					},
+				},
+			},
 		},
 	};
-	return Buffer.byteLength(JSON.stringify(state)) <= MAX_TASK_REVIEW_BYTES
-		? { ...request, state }
-		: null;
 }
 
 export type UnlockReviewIncompleteReason =
@@ -504,14 +774,26 @@ export type UnlockReviewIncompleteReason =
 	| "error"
 	| "aborted"
 	| "insufficient-evidence"
-	| "malformed";
+	| "malformed"
+	| Extract<ReviewPacketResult, { kind: "inadmissible" }>["reason"];
 
 export type UnlockReviewOutcome =
 	| { readonly kind: "supported" }
 	| { readonly kind: "challenged" }
+	/**
+	 * A valid verdict that explicitly cannot settle the question. Distinct
+	 * from an incomplete review: the model answered and abstained.
+	 */
+	| { readonly kind: "abstained" }
 	| {
 			readonly kind: "incomplete";
 			readonly reason: UnlockReviewIncompleteReason;
+			/**
+			 * not-submitted: local gates refused before any business call
+			 * (gaps, unavailable service, local admission). submitted: the
+			 * judge was called but no usable answer came back.
+			 */
+			readonly stage: "not-submitted" | "submitted";
 	  };
 
 export interface UnlockReviewReport {
@@ -604,10 +886,11 @@ function diagnosticsOf(
 
 function incomplete(
 	reason: UnlockReviewIncompleteReason,
+	stage: "not-submitted" | "submitted",
 	result?: unknown,
 ): UnlockReviewReport {
 	return {
-		outcome: { kind: "incomplete", reason },
+		outcome: { kind: "incomplete", reason, stage },
 		...(isObject(result) ? diagnosticsOf(result) : {}),
 	};
 }
@@ -619,36 +902,41 @@ export async function runUnlockReview(
 	signal: AbortSignal,
 ): Promise<UnlockReviewReport> {
 	try {
+		if (signal.aborted) return incomplete("aborted", "not-submitted");
 		if (Array.isArray(request.state.gaps) && request.state.gaps.length > 0)
-			return incomplete(signal.aborted ? "aborted" : "insufficient-evidence");
+			return incomplete("unsupported-content", "not-submitted");
 		const result: unknown = await service.judge(request, { signal });
-		if (signal.aborted) return incomplete("aborted", result);
-		if (!isObject(result)) return incomplete("malformed");
-		if (result.stopReason === "aborted") return incomplete("aborted", result);
+		if (signal.aborted) return incomplete("aborted", "submitted", result);
+		if (!isObject(result)) return incomplete("malformed", "submitted");
+		if (result.stopReason === "aborted")
+			return incomplete("aborted", "submitted", result);
 		if (result.stopReason === "error" || result.contextOverflow === true)
-			return incomplete("error", result);
-		if (result.stopReason !== "stop") return incomplete("malformed", result);
+			return incomplete("error", "submitted", result);
+		if (result.stopReason !== "stop")
+			return incomplete("malformed", "submitted", result);
 		// A dropped required id is an explicit decline, never a challenge.
-		if (!Array.isArray(result.dropped)) return incomplete("malformed", result);
+		if (!Array.isArray(result.dropped))
+			return incomplete("malformed", "submitted", result);
 		for (const id of result.dropped) {
-			if (typeof id !== "string") return incomplete("malformed", result);
+			if (typeof id !== "string")
+				return incomplete("malformed", "submitted", result);
 		}
 		if (result.dropped.includes(UNLOCK_REVIEW_QUESTION_ID))
-			return incomplete("insufficient-evidence", result);
+			return incomplete("insufficient-evidence", "submitted", result);
 		if (
 			!isObject(result.answers) ||
 			!Object.hasOwn(result.answers, UNLOCK_REVIEW_QUESTION_ID)
 		)
-			return incomplete("malformed", result);
+			return incomplete("malformed", "submitted", result);
 		const answer = result.answers[UNLOCK_REVIEW_QUESTION_ID];
 		if (!isObject(answer) || answer.type !== "choice")
-			return incomplete("malformed", result);
+			return incomplete("malformed", "submitted", result);
 		if (answer.choice === "supported" || answer.choice === "challenged") {
 			return { outcome: { kind: answer.choice }, ...diagnosticsOf(result) };
 		}
 		if (answer.choice === "insufficient_evidence")
-			return incomplete("insufficient-evidence", result);
-		return incomplete("malformed", result);
+			return { outcome: { kind: "abstained" }, ...diagnosticsOf(result) };
+		return incomplete("malformed", "submitted", result);
 	} catch (error) {
 		let errorMessage = "Unlock review failed.";
 		try {
@@ -657,6 +945,9 @@ export async function runUnlockReview(
 		} catch {
 			/* Malformed thrown values cannot escape this boundary. */
 		}
-		return { outcome: { kind: "incomplete", reason: "error" }, errorMessage };
+		return {
+			outcome: { kind: "incomplete", reason: "error", stage: "submitted" },
+			errorMessage,
+		};
 	}
 }

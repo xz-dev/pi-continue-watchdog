@@ -838,7 +838,7 @@ test("service error and abort map to incomplete, never approval", async () => {
 	}
 });
 
-test("insufficient_evidence and missing answers settle incomplete", async () => {
+test("explicit abstention and a missing answer have different dispositions", async () => {
 	for (const choice of ["insufficient_evidence"] as const) {
 		const harness = createHarness({
 			config: ENABLED,
@@ -854,10 +854,16 @@ test("insufficient_evidence and missing answers settle incomplete", async () => 
 			(e) => e.type === UNLOCK_REVIEW_ENTRY_TYPE,
 		);
 		assert.ok(record);
-		assert.equal((record.data as { outcome?: string }).outcome, "incomplete");
+		assert.equal((record.data as { outcome?: string }).outcome, "abstained");
+		assert.equal(harness.reviewCalls.length, 1);
+		assert.ok(
+			harness.notifications.some(({ message }) =>
+				message.includes("reviewer answered: insufficient evidence"),
+			),
+		);
 		assert.equal(
 			(record.data as { incompleteReason?: string }).incompleteReason,
-			"insufficient-evidence",
+			undefined,
 		);
 	}
 	const missing = createHarness({
@@ -877,6 +883,52 @@ test("insufficient_evidence and missing answers settle incomplete", async () => 
 	assert.equal(
 		(record.data as { incompleteReason?: string }).incompleteReason,
 		"malformed",
+	);
+	assert.equal(missing.reviewCalls.length, 1);
+	assert.ok(
+		missing.notifications.some(({ message }) =>
+			message.includes("returned no usable answer"),
+		),
+	);
+});
+
+test("local packet overflow reports its measured size without calling Jev", async () => {
+	const harness = createHarness({
+		reviewResult: async () => reviewResult("supported"),
+	});
+	harness.branch.push({
+		id: "large-relevant-report",
+		type: "message",
+		message: {
+			role: "assistant",
+			content: [{ type: "text", text: "x".repeat(100_000) }],
+			timestamp: 1,
+		},
+	});
+	await harness.openDecision();
+	await harness.settle(harness.answer());
+	await flush(harness);
+	const audit = harness.entries.find(
+		({ type }) => type === UNLOCK_REVIEW_ENTRY_TYPE,
+	)?.data as {
+		outcome: string;
+		incompleteReason: string;
+		incompleteStage: string;
+		packetBytes: number;
+		packetLimitBytes: number;
+	};
+	assert.equal(harness.reviewCalls.length, 0);
+	assert.equal(audit.outcome, "incomplete");
+	assert.equal(audit.incompleteStage, "not-submitted");
+	assert.equal(audit.incompleteReason, "oversize");
+	assert.equal(audit.packetLimitBytes, 96 * 1024);
+	assert.ok(audit.packetBytes > audit.packetLimitBytes);
+	assert.ok(
+		harness.notifications.some(
+			({ message }) =>
+				message.includes(`${audit.packetBytes} bytes`) &&
+				message.includes("no packet submitted"),
+		),
 	);
 });
 
@@ -1947,12 +1999,14 @@ test("F5 runtime: unsupported content skips legal challenge and publishes curren
 	const data = record.data as {
 		outcome?: string;
 		incompleteReason?: string;
+		incompleteStage?: string;
 		attemptCount?: number;
 		usage?: unknown;
 		observationCoverage?: string;
 	};
 	assert.equal(data.outcome, "incomplete");
-	assert.equal(data.incompleteReason, "insufficient-evidence");
+	assert.equal(data.incompleteReason, "unsupported-content");
+	assert.equal(data.incompleteStage, "not-submitted");
 	assert.equal(data.attemptCount, undefined);
 	assert.equal(data.usage, undefined);
 	assert.equal(data.observationCoverage, undefined);
@@ -2006,7 +2060,17 @@ test("F5/F6 runtime: reentrant replacement during zero-call incomplete admission
 	);
 });
 
-test("F4 runtime: captured whole ordered fixed snapshot survives overflow fallback", async () => {
+function orderedEvidenceText(request: JudgeRequest): string[] {
+	const { userMessages, deliveries } = request.state.evidence as {
+		userMessages: { index: number; text: string }[];
+		deliveries: { index: number; text: string }[];
+	};
+	return [...userMessages, ...deliveries]
+		.sort((left, right) => left.index - right.index)
+		.map(({ text }) => text);
+}
+
+test("F4 runtime: ordered packet evidence survives backend overflow", async () => {
 	const harness = createHarness({
 		reviewResult: async () =>
 			reviewResult("supported", {
@@ -2036,11 +2100,7 @@ test("F4 runtime: captured whole ordered fixed snapshot survives overflow fallba
 	const actual = harness.reviewCalls[0];
 	assert.ok(actual);
 	assert.equal(actual.evidence, undefined);
-	const snapshot = actual.state.macroSnapshot as { rows: { text: string }[] };
-	assert.deepEqual(
-		snapshot.rows.map((row) => row.text),
-		texts,
-	);
+	assert.deepEqual(orderedEvidenceText(actual), texts);
 	assert.equal(harness.controller.snapshot.locked, false);
 	assert.equal(
 		harness.entries.filter(
@@ -2227,13 +2287,8 @@ test("review freezes parent macro evidence before private correction/reconsidera
 	await harness.settle(harness.answer("CANDIDATE_CLAIM_ONLY"));
 	const request = harness.reviewCalls[0];
 	assert.ok(request);
-	const macro = request.state.macroSnapshot as {
-		rows: Array<{ text: string }>;
-	};
-	assert.deepEqual(
-		macro.rows.map((row) => row.text),
-		texts,
-	);
+	const evidence = orderedEvidenceText(request);
+	assert.deepEqual(evidence, texts);
 	const json = JSON.stringify(request);
 	for (const privateValue of [
 		"MUTATED_AFTER_CAPTURE",
@@ -2243,7 +2298,7 @@ test("review freezes parent macro evidence before private correction/reconsidera
 	])
 		assert.equal(json.includes(privateValue), false, privateValue);
 	assert.equal(
-		macro.rows.some((row) => row.text.includes("CANDIDATE_CLAIM_ONLY")),
+		evidence.some((text) => text.includes("CANDIDATE_CLAIM_ONLY")),
 		false,
 	);
 	assert.ok(json.includes("CANDIDATE_CLAIM_ONLY"));

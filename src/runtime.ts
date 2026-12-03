@@ -138,11 +138,11 @@ import {
 	type UserReadyValues,
 } from "./semantic-hook.js";
 import {
-	buildTaskUnlockReviewRequest,
+	buildReviewPacket,
 	buildUnlockReviewProjection,
-	buildUnlockReviewRequest,
 	discoverUnlockReviewService,
 	type JudgeUsage,
+	REVIEW_PACKET_ADMISSION_BYTES,
 	type ReviewServiceLike,
 	runUnlockReview,
 	UNLOCK_REVIEW_PROJECTION_VERSION,
@@ -287,7 +287,18 @@ interface ActiveDecision {
 	readonly reconsiderationFeedback?: string;
 }
 
+type WatchdogFailure = {
+	readonly stage:
+		| "private-execution"
+		| "private-format"
+		| "review-not-submitted"
+		| "review-no-answer"
+		| "review-insufficient-evidence";
+	readonly remaining: readonly string[];
+};
+
 interface PendingFinalization {
+	readonly failure?: WatchdogFailure;
 	readonly active: ActiveDecision;
 	readonly cycleId: number;
 	readonly plan: DecisionProtocolPlan;
@@ -302,7 +313,7 @@ interface PendingFinalization {
 	/** Set once the optional review (if any) reached a terminal disposition. */
 	reviewSettled?: boolean;
 	/** Terminal review disposition for audit/history; absent = not reviewed. */
-	reviewDisposition?: "supported" | "challenged" | "incomplete";
+	reviewDisposition?: "supported" | "challenged" | "abstained" | "incomplete";
 	/**
 	 * Exact failed child's session evidence from the private inquiry result.
 	 * Undefined for non-private (main-session) decision paths.
@@ -326,8 +337,12 @@ export interface UnlockReviewRecord {
 	readonly projectionVersion: number;
 	readonly exchangeId: string;
 	readonly cycleId: number;
-	readonly outcome: "supported" | "challenged" | "incomplete";
+	readonly outcome: "supported" | "challenged" | "abstained" | "incomplete";
 	readonly incompleteReason?: string;
+	/** not-submitted: refused before any business call; submitted: no usable answer. */
+	readonly incompleteStage?: "not-submitted" | "submitted";
+	readonly packetBytes?: number;
+	readonly packetLimitBytes?: number;
 	readonly backend?: string;
 	readonly model?: string;
 	readonly sourceHeadId?: string;
@@ -710,7 +725,9 @@ export function createDecisionRuntime(
 		readonly body: string;
 		readonly reasonType: string;
 		readonly reason: string;
+		readonly failureRecovery: boolean;
 	} | null = null;
+	let failureRecoveryStreak = 0;
 	/**
 	 * User takeover capture shared from pi-extension-utils. 0.85.1 aborts
 	 * asynchronously and drops queued steering, so the watchdog re-issues the
@@ -1202,6 +1219,7 @@ export function createDecisionRuntime(
 		const displayed = visiblePrivateDecision;
 		const previousPublicationCycle = publicationCycle;
 		publicationCycle += 1;
+		failureRecoveryStreak = 0;
 		pendingUnlockReview?.abort.abort();
 		pendingUnlockReview = null;
 		deferredReconsideration = undefined;
@@ -1889,6 +1907,8 @@ export function createDecisionRuntime(
 	const warnReviewSkipped = (
 		ctx: ExtensionContext,
 		reason: string | undefined,
+		stage?: UnlockReviewRecord["incompleteStage"] | "answered",
+		bytes?: number,
 	): void => {
 		const missing = reason === "unavailable" || reason === "incompatible";
 		if (missing && reviewUnavailableWarned) return;
@@ -1896,8 +1916,14 @@ export function createDecisionRuntime(
 		try {
 			ctx.ui.notify(
 				missing
-					? `Unlock review skipped: pi-llm-as-jev review service is ${reason}. Unlocking without review.`
-					: `Unlock review skipped (${reason ?? "incomplete"}). Unlocking without review.`,
+					? `Unlock review skipped: pi-llm-as-jev review service is ${reason}; no packet submitted.`
+					: stage === "answered"
+						? "Unlock reviewer answered: insufficient evidence to support or challenge the stated stop."
+						: stage === "submitted"
+							? `Unlock review returned no usable answer (${reason ?? "incomplete"}).`
+							: bytes !== undefined
+								? `Unlock review skipped: ${bytes} bytes exceeds the ${REVIEW_PACKET_ADMISSION_BYTES}-byte local limit; no packet submitted.`
+								: `Unlock review skipped (${reason ?? "incomplete"}): no packet submitted.`,
 				"warning",
 			);
 		} catch {
@@ -1949,7 +1975,14 @@ export function createDecisionRuntime(
 		record: UnlockReviewRecord,
 	): void => {
 		if (record.outcome === "incomplete")
-			warnReviewSkipped(recordCtx, record.incompleteReason);
+			warnReviewSkipped(
+				recordCtx,
+				record.incompleteReason,
+				record.incompleteStage,
+				record.packetBytes,
+			);
+		else if (record.outcome === "abstained")
+			warnReviewSkipped(recordCtx, undefined, "answered");
 		try {
 			options.pi.appendEntry<UnlockReviewRecord>(
 				UNLOCK_REVIEW_ENTRY_TYPE,
@@ -2022,13 +2055,15 @@ export function createDecisionRuntime(
 			openReconsideration(ctx, active, plan, record);
 			return;
 		}
-		pending.reviewDisposition =
-			report.outcome.kind === "supported" ? "supported" : "incomplete";
+		pending.reviewDisposition = report.outcome.kind;
 		appendUnlockReviewRecord(ctx, {
 			...recordBase,
-			outcome: report.outcome.kind === "supported" ? "supported" : "incomplete",
+			outcome: report.outcome.kind,
 			...(report.outcome.kind === "incomplete"
-				? { incompleteReason: report.outcome.reason }
+				? {
+						incompleteReason: report.outcome.reason,
+						incompleteStage: report.outcome.stage,
+					}
 				: {}),
 		});
 		// The still-current original candidate proceeds through the unchanged
@@ -2380,6 +2415,7 @@ export function createDecisionRuntime(
 						reason: decision.reason,
 						callback: isWaitCallbackReasonType(decision.matchedReasonType),
 					};
+		const waitAtReviewBoundary = managedWait;
 		let macro: UnlockReviewProjection | undefined;
 		if (config.unlockReviewEnabled) {
 			try {
@@ -2390,9 +2426,11 @@ export function createDecisionRuntime(
 				/* Incomplete review releases the current candidate. */
 			}
 		}
+		let reviewFailure: WatchdogFailure["stage"] | undefined;
 		let reviewDisposition:
 			| "supported"
 			| "challenged"
+			| "abstained"
 			| "incomplete"
 			| undefined;
 		try {
@@ -2523,11 +2561,13 @@ export function createDecisionRuntime(
 								const reason =
 									discovery.status === "available" ? "error" : discovery.status;
 								reviewDisposition = "incomplete";
+								reviewFailure = "review-not-submitted";
 								warnReviewSkipped(ctx, reason);
 								audit(UNLOCK_REVIEW_ENTRY_TYPE, {
 									...base,
 									outcome: "incomplete",
 									incompleteReason: reason,
+									incompleteStage: "not-submitted",
 								});
 								return undefined;
 							}
@@ -2555,54 +2595,102 @@ export function createDecisionRuntime(
 								(previous?.disposition === "active" ||
 									previous?.disposition === "waiting" ||
 									(assessment?.scope === "track" && frame.inputs.length !== 0));
-							const request = inScope
-								? buildTaskUnlockReviewRequest(macro, proposal, {
-										authorityEntryIds: [
-											...new Set([
-												...(previous?.sourceEntryIds ?? []),
-												...frame.inputs.map((entry) => entry.id),
-											]),
-										],
-										outstandingBefore: previous?.remaining ?? [],
-										remainingClaim:
-											assessment?.remaining ?? previous?.remaining ?? [],
-										evidenceEntryIds: assessment?.evidence ?? [],
-										proposedCoverage: assessment?.verified ?? [],
-									})
-								: buildUnlockReviewRequest(macro, proposal);
+							const dependency = assessment?.dependency ?? previous?.dependency;
+							const verifiedWake =
+								dependency !== undefined &&
+								waitAtReviewBoundary !== undefined &&
+								managedWait === waitAtReviewBoundary &&
+								waitAtReviewBoundary.controller.snapshot.callbackSuspended &&
+								waitAtReviewBoundary.sessionId === frame?.position.sessionId &&
+								waitAtReviewBoundary.recordId === frame?.position.recordId &&
+								waitAtReviewBoundary.registration.run.runId ===
+									dependency.runId &&
+								waitAtReviewBoundary.registration.run.repository.toLowerCase() ===
+									dependency.repository.toLowerCase();
+							const packet = buildReviewPacket(
+								macro,
+								proposal,
+								inScope
+									? {
+											authorityEntryIds: [
+												...new Set([
+													...(previous?.sourceEntryIds ?? []),
+													...frame.inputs.map((entry) => entry.id),
+												]),
+											],
+											inputEntryIds: frame.inputs.map((entry) => entry.id),
+											outstandingBefore: previous?.remaining ?? [],
+											remainingClaim:
+												assessment?.remaining ?? previous?.remaining ?? [],
+											constraints:
+												assessment?.constraints ?? previous?.constraints ?? [],
+											evidenceEntryIds: assessment?.evidence ?? [],
+											proposedCoverage: assessment?.verified ?? [],
+											dependency,
+											wake: {
+												registered: verifiedWake,
+												detail: verifiedWake
+													? "Matching managed wait registered at the review boundary."
+													: "No matching host-verified registration at the review boundary; other wakes are unknown.",
+											},
+										}
+									: undefined,
+							);
 							const report: UnlockReviewReport =
-								request === null
+								packet.kind === "inadmissible"
 									? {
 											outcome: {
 												kind: "incomplete",
-												reason: "insufficient-evidence",
+												reason: packet.reason,
+												stage: "not-submitted",
 											},
 										}
 									: await runUnlockReview(
 											discovery.service,
-											request,
+											packet.request,
 											operation.abort.signal,
 										);
 							state.settled = true;
 							if (pendingUnlockReview === state) pendingUnlockReview = null;
 							if (!current()) return undefined;
-							reviewDisposition =
-								report.outcome.kind === "challenged"
-									? "challenged"
-									: report.outcome.kind === "supported"
-										? "supported"
-										: "incomplete";
-							if (report.outcome.kind === "incomplete")
-								warnReviewSkipped(ctx, report.outcome.reason);
+							reviewDisposition = report.outcome.kind;
+							if (report.outcome.kind === "abstained") {
+								reviewFailure = "review-insufficient-evidence";
+								warnReviewSkipped(ctx, undefined, "answered");
+							}
+							if (report.outcome.kind === "incomplete") {
+								reviewFailure =
+									report.outcome.stage === "not-submitted"
+										? "review-not-submitted"
+										: "review-no-answer";
+								warnReviewSkipped(
+									ctx,
+									report.outcome.reason,
+									report.outcome.stage,
+									packet.kind === "inadmissible" ? packet.bytes : undefined,
+								);
+							}
 							audit(UNLOCK_REVIEW_ENTRY_TYPE, {
 								...base,
 								outcome: reviewDisposition,
 								...(report.outcome.kind === "incomplete"
-									? { incompleteReason: report.outcome.reason }
+									? {
+											incompleteReason: report.outcome.reason,
+											incompleteStage: report.outcome.stage,
+										}
+									: {}),
+								...(packet.kind === "inadmissible" && packet.bytes !== undefined
+									? {
+											packetBytes: packet.bytes,
+											packetLimitBytes: REVIEW_PACKET_ADMISSION_BYTES,
+										}
 									: {}),
 								backend: report.backend,
 								model: report.model,
 								usage: report.usage,
+								...(report.contextOverflow === true
+									? { contextOverflow: true }
+									: {}),
 							});
 							return report.outcome.kind === "challenged"
 								? `An independent reviewer challenged your previous unlock (${candidate.reasonType}: ${candidate.reason}). The reviewer's challenge is an opinion, not new evidence or a user decision; it may be wrong. Recheck the original permitted facts, then write the replacement result under the same file contract. The reviewer does not choose your action.`
@@ -2625,19 +2713,28 @@ export function createDecisionRuntime(
 				return;
 			}
 			if (result.kind === "execution-error") {
-				// Human-only retained-session diagnostic for the current failure;
-				// suppressed only when the result names a different child.
-				if (
-					operation.sessionId === undefined ||
-					result.sessionId === undefined ||
-					result.sessionId === operation.sessionId
-				)
-					notifyPrivateFailureEvidence(
-						ctx,
-						"failed: the private decision inquiry ended in an execution error.",
-						result.session,
-					);
-				throw new Error("Private decision execution failed.");
+				if (!active.submitted || result.sessionId !== operation.sessionId)
+					throw new Error("Private decision execution failed.");
+				notifyPrivateFailureEvidence(
+					ctx,
+					"failed: the private decision inquiry ended in an execution error.",
+					result.session,
+				);
+				if (!scopeCurrent()) return;
+				operation.completed = true;
+				const cycleId = active.protocol.currentCycleId;
+				const before = taskFrame?.position.state;
+				pendingFinalization = {
+					active,
+					cycleId,
+					plan: { outcome: "ignored" },
+					failure: {
+						stage: "private-execution",
+						remaining: before?.disposition === "active" ? before.remaining : [],
+					},
+				};
+				await deliverPending(ctx);
+				return;
 			}
 			if (
 				!active.submitted ||
@@ -2749,6 +2846,7 @@ export function createDecisionRuntime(
 				(task ?? previousTask)?.disposition === "paused" ||
 				task?.disposition === "cancelled";
 			let watchForTask: ManagedWait | undefined;
+			let externalCheckBlocked = false;
 			if (
 				task !== null &&
 				!explicitScopeStop &&
@@ -2798,7 +2896,12 @@ export function createDecisionRuntime(
 					run !== null &&
 					registered !== undefined &&
 					registered.kind !== "unavailable" &&
-					!sameGitHubRun(run, registered.run);
+					(!sameGitHubRun(run, registered.run) ||
+						(run.expectedHeadSha !== undefined &&
+							(registered.kind === "terminal"
+								? registered.headSha
+								: registered.run.expectedHeadSha
+							)?.toLowerCase() !== run.expectedHeadSha.toLowerCase()));
 				if (mismatched && registered?.kind === "watching") registered.cancel();
 				const registration = mismatched ? undefined : registered;
 				if (!current()) {
@@ -2885,7 +2988,21 @@ export function createDecisionRuntime(
 						},
 					};
 				} else {
-					taskPauseNotice = `${related?.kind === "unavailable" ? related.reason : registration?.kind === "unavailable" ? registration.reason : "No verified wake is registered."} This task will not resume automatically.`;
+					externalCheckBlocked =
+						related?.kind === "unavailable" ||
+						registration?.kind === "unavailable" ||
+						mismatched;
+					const missing =
+						related?.kind === "unavailable"
+							? related.reason
+							: registration?.kind === "unavailable"
+								? registration.reason
+								: run === null
+									? "Cannot verify the exact GitHub Actions run from authorized branch evidence. Supply the exact run URL or an attributable run result."
+									: mismatched
+										? "The watcher returned a different run or revision. Verify the exact intended run before resuming."
+										: "The run result did not establish a safe automatic next step. Verify the remaining work before resuming.";
+					taskPauseNotice = `${missing} This task will not resume automatically.`;
 					draft = { ...task, disposition: "paused", reason: taskPauseNotice };
 				}
 			}
@@ -2903,7 +3020,7 @@ export function createDecisionRuntime(
 				if (plan.callback) {
 					// Managed waits need an owned registration, not the model's promise.
 					taskPauseNotice =
-						"No verified wake is registered. This task will not resume automatically.";
+						"No current verified dependency is available to register a wake. Identify the exact dependency or resume the remaining authorized work manually.";
 					draft = { ...task, disposition: "paused", reason: taskPauseNotice };
 				} else if (plan.reasonType === "JOB_DONE") {
 					if (
@@ -2951,8 +3068,24 @@ export function createDecisionRuntime(
 				};
 			}
 			const taskDraft = draft;
+			const failureStage =
+				result.kind === "decision-failed"
+					? "private-format"
+					: plan.outcome === "unlock" &&
+							(plan.reasonType === "JOB_DONE" || plan.callback) &&
+							watchForTask === undefined &&
+							!externalCheckBlocked
+						? reviewFailure
+						: undefined;
+			const remaining =
+				previousTask?.disposition === "active" ? previousTask.remaining : [];
 			pendingFinalization = {
 				active,
+				...(!explicitScopeStop &&
+				failureStage !== undefined &&
+				remaining.length > 0
+					? { failure: { stage: failureStage, remaining } }
+					: {}),
 				cycleId: active.protocol.currentCycleId,
 				plan,
 				reconsidered: result.reconsidered,
@@ -4107,7 +4240,14 @@ export function createDecisionRuntime(
 			return;
 		}
 		const confirmed = pending.confirmed();
-		if (pendingContinuationPublication !== pending) return;
+		if (
+			pendingContinuationPublication !== pending ||
+			!owns(pending.active.claim) ||
+			options.controllerHolder.controller !== pending.controller ||
+			publicationCycle !== pending.publicationCycle ||
+			lifecycleGeneration !== pending.lifecycleGeneration
+		)
+			return;
 		if (confirmed !== true) {
 			if (confirmed === false && settled) {
 				pendingContinuationPublication = null;
@@ -4126,6 +4266,9 @@ export function createDecisionRuntime(
 		}
 		if (pendingContinuationPublication === pending) {
 			pendingContinuationPublication = null;
+			failureRecoveryStreak = pending.failureRecovery
+				? failureRecoveryStreak + 1
+				: 0;
 			pending.active.inquiry.complete({
 				customType: CONTINUATION_MESSAGE_TYPE,
 				content: pending.body,
@@ -4343,7 +4486,7 @@ export function createDecisionRuntime(
 		) {
 			return false;
 		}
-		const { active, cycleId, plan } = pending;
+		const { active, cycleId, plan, failure } = pending;
 		if (active.invalidated) {
 			pendingFinalization = null;
 			invalidateActiveDecision();
@@ -4390,6 +4533,7 @@ export function createDecisionRuntime(
 						cycleId,
 						outcome: "incomplete",
 						incompleteReason: discovery.status,
+						incompleteStage: "not-submitted",
 					});
 				} else {
 					let snapshotEntries: ReturnType<
@@ -4407,6 +4551,7 @@ export function createDecisionRuntime(
 							cycleId,
 							outcome: "incomplete",
 							incompleteReason: "error",
+							incompleteStage: "not-submitted",
 							errorMessage: "macro snapshot projection failed",
 						});
 						return deliverPending(ctx);
@@ -4435,15 +4580,36 @@ export function createDecisionRuntime(
 							cycleId,
 							outcome: "incomplete",
 							incompleteReason: "error",
+							incompleteStage: "not-submitted",
 							errorMessage: "macro snapshot projection failed",
 						});
 						return deliverPending(ctx);
 					}
-					const request = buildUnlockReviewRequest(projection, {
+					const packet = buildReviewPacket(projection, {
 						action: "unlock",
 						reasonType: plan.reasonType,
 						reason: plan.reason,
 					});
+					if (packet.kind === "inadmissible") {
+						pending.reviewSettled = true;
+						pending.reviewDisposition = "incomplete";
+						appendUnlockReviewRecord(ctx, {
+							version: 1,
+							projectionVersion: UNLOCK_REVIEW_PROJECTION_VERSION,
+							exchangeId: active.exchangeId,
+							cycleId,
+							outcome: "incomplete",
+							incompleteReason: packet.reason,
+							incompleteStage: "not-submitted",
+							...(packet.bytes === undefined
+								? {}
+								: {
+										packetBytes: packet.bytes,
+										packetLimitBytes: REVIEW_PACKET_ADMISSION_BYTES,
+									}),
+						});
+						return deliverPending(ctx);
+					}
 					const reviewState: PendingUnlockReview = {
 						active,
 						cycleId,
@@ -4456,7 +4622,7 @@ export function createDecisionRuntime(
 					void (async () => {
 						const report = await runUnlockReview(
 							discovery.service,
-							request,
+							packet.request,
 							reviewState.abort.signal,
 						);
 						if (reviewState.settled) return;
@@ -4498,7 +4664,7 @@ export function createDecisionRuntime(
 			return false;
 		}
 		if (currentConsumedDecision() !== active) return false;
-		if (pending.applyTaskSnapshot !== undefined) {
+		if (failure === undefined && pending.applyTaskSnapshot !== undefined) {
 			if (
 				!pending.applyTaskSnapshot() ||
 				!readyToFinalize() ||
@@ -4508,7 +4674,7 @@ export function createDecisionRuntime(
 				return false;
 			}
 		}
-		if (pending.taskScopeStopped) {
+		if (failure === undefined && pending.taskScopeStopped) {
 			const controller = currentController(claim);
 			if (controller === null) return false;
 			const transition = controller.unlock();
@@ -4527,8 +4693,69 @@ export function createDecisionRuntime(
 		const publicationCycleAtCommit = publicationCycle;
 		const lifecycleAtCommit = lifecycleGeneration;
 		const controllerBeforeCommit = controllerAtCommit?.snapshot;
+		const recover =
+			failure !== undefined &&
+			failure.remaining.length > 0 &&
+			failureRecoveryStreak < 3 &&
+			controllerBeforeCommit?.locked === true &&
+			!controllerBeforeCommit.exhausted &&
+			!controllerBeforeCommit.callbackSuspended;
 		pendingFinalization = null;
-		const finalization = active.protocol.commitResponse(cycleId, plan);
+		if (failure !== undefined) {
+			if (
+				!appendStatus({
+					kind: "other-error",
+					exchangeId: active.exchangeId,
+					cycleId,
+					message:
+						failure.stage === "private-execution"
+							? "Private decision execution failed; no outcome was accepted."
+							: `Watchdog decision failed (${failure.stage}); no outcome was accepted.`,
+				}) ||
+				!readyToFinalize() ||
+				currentConsumedDecision() !== active
+			) {
+				if (activeDecision === active && owns(claim))
+					deferDecisionOnBusy(active);
+				return false;
+			}
+			if (!recover) {
+				const stopReason =
+					failureRecoveryStreak >= 3
+						? "All three watchdog recovery turns were used."
+						: controllerBeforeCommit?.exhausted
+							? "The continuation budget was exhausted."
+							: null;
+				silentlyAbandonDecision();
+				if (stopReason !== null && owns(claim)) {
+					try {
+						ctx.ui.notify(
+							`${stopReason} Last failure: ${failure.stage}. Still open: ${failure.remaining.join("; ")}`,
+							"warning",
+						);
+					} catch {
+						/* Headless hosts may reject UI. */
+					}
+				}
+				return false;
+			}
+		}
+		const finalization =
+			recover && controllerAtCommit !== null && failure !== undefined
+				? {
+						outcome: "continue" as const,
+						cycleId,
+						reasonType: "WATCHDOG_RECOVERY",
+						reason:
+							`Watchdog failed (${failure.stage}); no stop decision was accepted. ` +
+							`Reconcile and advance only outstanding authorized work: ${failure.remaining.join("; ")}. ` +
+							"Stop at a user approval, permission, or verified wait boundary.",
+						transition: controllerAtCommit.recordValidContinue(
+							active.decisionId,
+						),
+					}
+				: active.protocol.commitResponse(cycleId, plan);
+		if (recover && !finalization.transition.applied) return false;
 
 		if (finalization.outcome === "reask") {
 			if (stopIfStale(claim)) return false;
@@ -4719,6 +4946,7 @@ export function createDecisionRuntime(
 				confirmed: null,
 				charged: true,
 				sending: false,
+				failureRecovery: recover,
 				body,
 				reasonType,
 				reason,
@@ -4736,6 +4964,7 @@ export function createDecisionRuntime(
 			return sendPendingContinuation(ctx);
 		}
 
+		failureRecoveryStreak = 0;
 		activeDecision = null;
 		capturedDecisionResponse = null;
 		// Valid AI unlock must carry both fields; never invent empty fallbacks.

@@ -117,6 +117,51 @@ test("a model-proposed run needs an attributable exact observation in the task's
 	assert.equal(unrelated.calls.length, 1);
 });
 
+test("REST run observations bind only the exact repo, ID and known revision", async () => {
+	const rest = {
+		id: Number(run.runId),
+		html_url: `https://github.com/${run.repository}/actions/runs/${run.runId}`,
+		head_sha: headSha.toUpperCase(),
+		status: "in_progress",
+		conclusion: null,
+	};
+	const origin = {
+		...result("queued"),
+		stdout: `git@github.com:${run.repository}.git`,
+	};
+	const signal = new AbortController().signal;
+	const { pi, calls } = fixture(origin);
+	const bind = (
+		row: object,
+		target: Parameters<typeof bindObservedGitHubRun>[1] = run,
+	) =>
+		bindObservedGitHubRun(
+			pi,
+			target,
+			{
+				trustedUserText: [],
+				toolText: [JSON.stringify(row)],
+			},
+			cwd,
+			signal,
+		);
+	assert.equal(await bind({ ...rest, id: 42 }), null);
+	assert.equal(
+		await bind({
+			...rest,
+			html_url: rest.html_url.replace(run.repository, "wrong/repo"),
+		}),
+		null,
+	);
+	assert.equal(
+		await bind(rest, { ...run, expectedHeadSha: "b".repeat(40) }),
+		null,
+	);
+	assert.equal(calls.length, 0);
+	assert.deepEqual(await bind(rest), { ...run, expectedHeadSha: headSha });
+	assert.equal(calls.length, 1);
+});
+
 test("an exact prior run with no listed SHA is still reverified by the primary CLI path", async () => {
 	const { pi, calls } = fixture(
 		{ ...result("queued"), stdout: "git@github.com:example/owned.git\n" },

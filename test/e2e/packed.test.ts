@@ -64,6 +64,7 @@ interface MockReply {
 		| "cw-invalid"
 		| "cw-mixed"
 		| "delayed"
+		| "http-502"
 		| "connection-error";
 	readonly action?: "continue" | "unlock";
 	readonly mixedToolName?: string;
@@ -409,6 +410,15 @@ async function startMockServer(
 			const id = `mock-${requests.length}`;
 			if (reply.kind === "connection-error") {
 				request.socket.destroy();
+				return;
+			}
+			if (reply.kind === "http-502") {
+				response.writeHead(502, { "content-type": "application/json" });
+				response.end(
+					JSON.stringify({
+						error: { message: "Synthetic upstream authentication failed" },
+					}),
+				);
 				return;
 			}
 			if (reply.kind === "delayed") {
@@ -2851,6 +2861,125 @@ test("packed A15 continuation request keeps every genuine user boundary", {
 		"no user record after the restriction except the live turn",
 	);
 });
+
+for (const tracked of [false, true])
+	test(`packed four native 502 responses settle one private inquiry (${tracked ? "tracked recovery" : "no tracked scope"})`, {
+		timeout: 100_000,
+	}, async (t) => {
+		const fixture = await makePackedFixture(t, {
+			withSemanticProbe: tracked,
+			piSettings: { retry: { enabled: true, maxRetries: 3, baseDelayMs: 10 } },
+			watchdogConfig: { unlockReviewEnabled: true, maxContinue: 1 },
+		});
+		const provider = await startMockServer(t, [
+			{ kind: "text", text: "The requested status is available." },
+			...Array.from({ length: 4 }, (): MockReply => ({ kind: "http-502" })),
+			...(tracked
+				? [{ kind: "text", text: "Checked the outstanding report." } as const]
+				: []),
+		]);
+		const symbol = Symbol.for("pi-llm-as-jev:service");
+		const original = Object.getOwnPropertyDescriptor(globalThis, symbol);
+		let judgeCalls = 0;
+		Object.defineProperty(globalThis, symbol, {
+			configurable: true,
+			value: {
+				version: 2,
+				judge: async () => {
+					judgeCalls++;
+					throw new Error("No candidate to review");
+				},
+			},
+		});
+		t.after(() => {
+			if (original === undefined) Reflect.deleteProperty(globalThis, symbol);
+			else Object.defineProperty(globalThis, symbol, original);
+		});
+		const sm = SessionManager.create(
+			fixture.cwd,
+			join(fixture.root, "retry-sessions"),
+		);
+		if (tracked) {
+			const taskId = sm.appendMessage({
+				role: "user",
+				content: "Verify the outstanding report.",
+				timestamp: 1,
+			});
+			sm.appendCustomMessageEntry(
+				"pi-continue-watchdog:implicit-task",
+				[],
+				false,
+				{
+					version: 1,
+					taskId,
+					revision: 1,
+					sourceEntryIds: [taskId],
+					remaining: ["Verify the outstanding report"],
+					constraints: [],
+					evidenceEntryIds: [],
+					disposition: "active",
+				},
+			);
+		}
+		const { session } = await createSession(fixture, provider.baseUrl, {
+			sessionManager: sm,
+		});
+		try {
+			await session.prompt("Report the current status.");
+			const entriesOf = (type: string) =>
+				sm
+					.getBranch()
+					.filter(
+						(entry) =>
+							entry.type === "custom" &&
+							entry.customType === `pi-continue-watchdog:${type}`,
+					);
+			const failures = () =>
+				entriesOf("status").filter((entry) =>
+					JSON.stringify(entry).includes("Private decision execution failed"),
+				);
+			await waitFor(
+				() => failures().length > 0,
+				45_000,
+				"one terminal private provider failure",
+			);
+			if (tracked) {
+				await waitForReady(fixture, "EXHAUSTED");
+				const handoff = provider.requests[5];
+				assert.ok(handoff);
+				assert.equal(isDecisionRequest(handoff), false);
+				assert.match(
+					requestPromptText(handoff),
+					/WATCHDOG_RECOVERY.*private-execution.*Verify the outstanding report/s,
+				);
+				assert.doesNotMatch(
+					requestPromptText(handoff),
+					/Synthetic upstream authentication failed|watchdog_result_file/,
+				);
+				const hooks = readFileSync(fixture.probeOut ?? "", "utf8")
+					.trim()
+					.split("\n")
+					.map((line) => JSON.parse(line));
+				assert.equal(
+					hooks.filter(
+						(entry) =>
+							entry.kind === "semantic-hook" &&
+							entry.data?.name === "watchdog-continued",
+					).length,
+					1,
+				);
+			}
+			const attempts = provider.requests.filter(isDecisionRequest);
+			assert.equal(attempts.length, 4);
+			assert.equal(provider.requests.length, tracked ? 6 : 5);
+			assert.equal(entriesOf("private-decision").length, 1);
+			assert.equal(entriesOf("private-response").length, 0);
+			assert.equal(failures().length, 1);
+			assert.equal(judgeCalls, 0);
+		} finally {
+			await shutdownSession(session);
+		}
+	});
 
 /**
  * 2.1/2.2/3.1 — real disk-backed same-JSONL association. A completed exchange

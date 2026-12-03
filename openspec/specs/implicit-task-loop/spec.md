@@ -49,21 +49,22 @@ The watchdog SHALL store compact, versioned task snapshots in Pi `custom_message
 - **AND** a result staged against the displaced branch or an older task revision cannot publish or schedule work on the selected branch
 
 ### Requirement: Outstanding work determines the next task disposition
-The watchdog SHALL complete an implicit task only when current admissible evidence covers all remaining authorized deliverables and any applicable checks pass. A valid incomplete disposition SHALL instead select authorized work that can start now, verify a wake before waiting, or visibly pause with remaining work and its next trigger. If a live dependency has an available, authorized managed wake path, the watchdog SHALL attempt that path rather than treat “still running” as final. If no supported wake can be arranged or the registration fails, the watchdog SHALL NOT claim it will resume automatically. Budget exhaustion and terminal faults SHALL NOT count as completion, trigger unbounded retries, or hide unfinished work.
+The watchdog SHALL complete a task only on admissible evidence for every remaining authorized deliverable and its acceptance checks. For a pending external dependency it SHALL distinguish: (1) an exact verified live wake, (2) no verified wake yet but an available authorized action to establish the identity, registration or terminal result, and (3) no viable authorized way forward. In case 1 it SHALL enter managed waiting under existing ownership rules; in case 2 it SHALL take the concrete check or return it as an actionable ordinary continuation under existing allowance; in case 3 it SHALL visibly pause incomplete with the missing prerequisite or manual trigger. No-wake alone SHALL NOT count as a watchdog execution failure. A task handle, pending status or assistant promise SHALL NOT be treated as an owned wake. Unchanged evidence SHALL NOT repeatedly authorize the same check or model polling. Human stop, budget exhaustion and terminal faults SHALL NOT hide or complete outstanding work.
+
+#### Scenario: Procward-style CI with a background handle
+- **GIVEN** a known authorized repository/run, a reported 8/13 passing checks, a running background tool handle, no verified wake, and an available read-only identity/registration check
+- **WHEN** the ordinary turn settles and the watchdog evaluates the proposed wait
+- **THEN** it verifies the exact run or hands off that specific check without requiring a user `continue`; it neither promises automatic resumption nor pauses merely because registration is not yet proven
+- **AND** matching pending registration permits waiting, matching terminal status permits acceptance verification, and a result for another run or revision does neither
 
 #### Scenario: Procward-style CI wait and verified continuation
-- **GIVEN** an authorized branch-finalization task with a known pending GitHub Actions run, no independent work ready, and read-only monitoring available
-- **WHEN** the ordinary turn ends
-- **THEN** the task enters verified waiting without a user command and without model polling
-- **AND** completion of that exact run resumes assessment once without “please continue”
-- **AND** a green run does not by itself complete main-branch verification, any still-authorized branch cleanup, or a separately gated release
+- **WHEN** an exact current registered run completes
+- **THEN** one eligible resume reassesses unfinished work; green CI cannot by itself satisfy other deliverables or authorize publishing
 
 #### Scenario: No viable wake or a denied prerequisite
-- **WHEN** the external dependency is pending but no supported authorized wake can be established, or its current authentication fails
-- **THEN** the task remains open and the user receives the unresolved deliverables and the next prerequisite or manual trigger
-- **AND** no retry loop or alternative authentication path runs automatically
+- **WHEN** the available authorized check has been exhausted without a viable wake, needs credentials the user has not supplied, or cannot identify the target safely
+- **THEN** the task stays open, reports what is missing and what can resume it, and neither repeats the same probe on unchanged evidence nor bypasses authentication
 
 #### Scenario: User stops or cancels the task
-- **WHEN** the user manually stops automatic execution or explicitly cancels the request
-- **THEN** pending automatic effects are disarmed at once, a mere stop retains incomplete work, and explicit cancellation does not mark it complete
-- **AND** a delayed review or wake cannot revive that execution
+- **WHEN** the user stops or cancels before a probe, wake or continuation commits
+- **THEN** pending effects are disarmed; a stop retains incomplete work, explicit cancellation is not completion, and a late result cannot revive either

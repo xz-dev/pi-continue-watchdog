@@ -239,27 +239,27 @@ The fixed private inquiry guidance SHALL request a concise delivery assessment i
 - **THEN** the guidance does not discover a reviewer, send a review request, or add a reconsideration inquiry
 
 ### Requirement: Unlock review retains callback candidates
-When unlock review is enabled, a current initial valid `unlock`/`WAIT_CALLBACK` candidate SHALL remain eligible for the same pre-commit review as the other configured `unlock` reasons. Selecting a lock-retaining final effect SHALL NOT bypass that review. Existing support, incomplete-review fallback, definite challenge, at-most-one reconsideration, per-inquiry format bounds, and cancellation rules SHALL remain in force. No lock transition or budget charge SHALL occur merely for proposing or reviewing the candidate. The finally accepted result SHALL determine the effect: `continue` starts budgeted ordinary work, the callback pair commits budgeted suspension, and another valid unlock reason actually unlocks without a budget charge. The reviewer SHALL NOT supply new user authority or directly choose the final action.
+When review is enabled, a current valid initial `unlock`/`WAIT_CALLBACK` candidate SHALL be eligible for the same pre-commit review as other stopping reasons. Neither review nor the candidate's promise of a callback establishes registration, spends a unit or creates permission. A supported or once-reconsidered callback for an implicit task SHALL enter managed suspension only after verification of an exact current registration. When required review is inconclusive the unreviewed candidate SHALL NOT itself cause suspension or release: independently established wake and authorization boundaries govern, otherwise the bounded recovery policy applies. A valid replacement decision SHALL keep its normal local completion and acceptance gates. Shared budget and existing currentness, cancellation and at-most-one reconsideration rules apply; no additional private action is introduced.
 
 #### Scenario: Review supports callback waiting
-- **WHEN** review supports a still-current callback candidate
-- **THEN** the final publication path commits one charged callback suspension, not an actual unlock
+- **WHEN** review supports a current callback candidate and an implicit task's exact live wake has been registered
+- **THEN** one shared unit is charged for the committed callback suspension; no extra recovery turn or actual unlock occurs
 
 #### Scenario: Review is unavailable
-- **WHEN** the existing incomplete-review fallback releases a still-current callback candidate
-- **THEN** the candidate retains its original callback meaning and commits one suspension, without another model request merely because review failed
+- **WHEN** an enabled review cannot substantiate a callback claim and its implicit task has no verified wake but does have an eligible authorized next step
+- **THEN** the watchdog does not suspend on the claim or publish it as approved; an ordinary handoff uses the shared budget, not a second review request
 
 #### Scenario: Main model changes its verdict
-- **WHEN** one permitted reconsideration replaces a callback candidate with a valid `JOB_DONE` unlock
-- **THEN** the final effect unlocks without spending a callback unit or reviewing the replacement again
+- **WHEN** the permitted reconsideration replaces the callback claim with `JOB_DONE`
+- **THEN** existing completion gates apply without a second review; an accepted actual unlock spends no callback unit
 
 #### Scenario: Reconsidered callback remains bounded
-- **WHEN** one permitted reconsideration returns the callback pair again
-- **THEN** it commits only one suspension and one unit, without a second semantic review
+- **WHEN** the permitted reconsideration returns the callback pair again
+- **THEN** applicable wake checks still apply; a verified suspension spends one unit without a second review
 
 #### Scenario: Cancelled review cannot suspend new work
-- **WHEN** genuine user takeover, ordinary callback work, or another currentness change invalidates the candidate during review
-- **THEN** its late response cannot suspend or charge the replacement work or publish the old outcome
+- **WHEN** main work resumes or user takeover invalidates a pending review
+- **THEN** no old suspension, fallback, publication or budget charge reaches the replacement work
 
 ### Requirement: Private file correction identifies the actual rejection
 A current normally completed invalid file decision SHALL use the common inquiry rejection reason to identify the failed submission rule or safe field when known. The re-ask SHALL request one complete designated-file write using Continue's existing action/reason schema. It SHALL NOT echo raw payloads, arbitrary arguments or unintended paths, or alter result-only admission. The shared transition SHALL preserve the current same-child response bound, absence of default whole-child retries, configured native recovery, and separate consumer-authorized reconsideration. Continue's existing live status, warning policy, provider-body exclusion, final failure evidence, decision gates and accounting SHALL remain authoritative.

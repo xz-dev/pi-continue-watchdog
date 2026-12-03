@@ -19,16 +19,27 @@ import type {
 	JudgmentService,
 } from "../src/judgment-client.js";
 import {
-	buildTaskUnlockReviewRequest,
+	buildReviewPacket,
 	buildUnlockReviewProjection,
-	buildUnlockReviewRequest,
 	discoverUnlockReviewService,
 	HUMAN_QUESTIONNAIRE_TOOL,
 	runUnlockReview,
 	UNLOCK_REVIEW_PROJECTION_VERSION,
 	UNLOCK_REVIEW_QUESTION_ID,
+	type UnlockReviewCandidate,
 	type UnlockReviewProjection,
+	type UnlockTaskReview,
 } from "../src/unlock-review.js";
+
+function buildUnlockReviewRequest(
+	projection: UnlockReviewProjection,
+	candidate: UnlockReviewCandidate,
+	task?: UnlockTaskReview,
+): JudgeRequest {
+	const packet = buildReviewPacket(projection, candidate, task);
+	assert.equal(packet.kind, "ready");
+	return packet.request;
+}
 
 test("task review preserves scope evidence without exporting unrelated old replies", () => {
 	const projection: UnlockReviewProjection = {
@@ -71,31 +82,31 @@ test("task review preserves scope evidence without exporting unrelated old repli
 	};
 	const task = {
 		authorityEntryIds: ["request"],
+		inputEntryIds: ["constraint"],
 		outstandingBefore: ["Verify CI", "Verify main"],
 		remainingClaim: [],
 		evidenceEntryIds: ["proof"],
 		proposedCoverage: [{ deliverable: "Verify CI", entryId: "proof" }],
 	};
-	const request = buildTaskUnlockReviewRequest(projection, candidate, task);
-	assert.ok(request);
+	const request = buildUnlockReviewRequest(projection, candidate, task);
 	const state = JSON.stringify(request.state);
 	assert.match(state, /Verify main/);
 	assert.match(state, /Do not publish yet/);
 	assert.match(state, /gh run view returned/);
 	assert.doesNotMatch(state, /Unrelated reply/);
-	assert.equal(
-		buildTaskUnlockReviewRequest(projection, candidate, {
+	assert.deepEqual(
+		buildReviewPacket(projection, candidate, {
 			...task,
 			evidenceEntryIds: ["discarded"],
 		}),
-		null,
+		{ kind: "inadmissible", reason: "missing-evidence" },
 	);
-	assert.equal(
-		buildTaskUnlockReviewRequest(projection, candidate, {
+	assert.deepEqual(
+		buildReviewPacket(projection, candidate, {
 			...task,
 			authorityEntryIds: ["discarded"],
 		}),
-		null,
+		{ kind: "inadmissible", reason: "missing-authority" },
 	);
 	const long = {
 		...projection,
@@ -109,7 +120,147 @@ test("task review preserves scope evidence without exporting unrelated old repli
 			},
 		],
 	};
-	assert.equal(buildTaskUnlockReviewRequest(long, candidate, task), null);
+	const packet = buildReviewPacket(long, candidate, task);
+	assert.equal(packet.kind, "inadmissible");
+	assert.equal(packet.reason, "oversize");
+});
+
+test("completion, waiting and blocker questions share only attributable scoped evidence", () => {
+	const projection: UnlockReviewProjection = {
+		projectionVersion: UNLOCK_REVIEW_PROJECTION_VERSION,
+		sourceHeadId: "limit",
+		compactionBoundaryId: null,
+		gaps: [],
+		rows: [
+			{
+				index: 0,
+				entryId: "stale",
+				kind: "assistant",
+				text: "UNRELATED_OLD_DELIVERY",
+			},
+			{
+				index: 1,
+				entryId: "scope",
+				kind: "user",
+				text: "Verify report A and report B.",
+			},
+			{
+				index: 2,
+				entryId: "earlier",
+				kind: "assistant",
+				text: "Report A delivered; report B was not checked.",
+			},
+			{
+				index: 3,
+				entryId: "answer",
+				kind: "tool",
+				toolName: HUMAN_QUESTIONNAIRE_TOOL,
+				status: "returned",
+				callEntryId: "question",
+				text: "Question: May I publish?\nAnswer: Yes.",
+			},
+			{
+				index: 4,
+				entryId: "workflow",
+				kind: "user",
+				text: "UNRELATED_WORKFLOW_TEMPLATE",
+			},
+			{
+				index: 5,
+				entryId: "label",
+				kind: "custom",
+				customType: "not-the-user",
+				text: "External progress report.",
+			},
+			{
+				index: 6,
+				entryId: "limit",
+				kind: "user",
+				text: "Do not publish until I confirm again.",
+			},
+		],
+	};
+	const task = {
+		authorityEntryIds: ["scope", "limit"],
+		inputEntryIds: ["limit"],
+		outstandingBefore: ["Report B"],
+		remainingClaim: [],
+		evidenceEntryIds: [],
+		proposedCoverage: [],
+	};
+	for (const [reasonType, question] of [
+		[
+			"JOB_DONE",
+			"Does the evidence cover each remaining authorized deliverable and its acceptance checks?",
+		],
+		[
+			"WAIT_CALLBACK",
+			"Is this an actual recoverable wait, or is another authorized check available now?",
+		],
+		[
+			"JOB_BLOCKED",
+			"Does the stated prerequisite or blocker prevent continuing the authorized work now?",
+		],
+	]) {
+		const candidate = {
+			action: "unlock" as const,
+			reasonType,
+			reason: "Candidate claim.",
+		};
+		const request = buildUnlockReviewRequest(projection, candidate, task);
+		assert.deepEqual(request.state.candidate, candidate);
+		assert.equal(request.state.stoppingQuestion, question);
+		assert.deepEqual(Object.keys(request.questions), [
+			UNLOCK_REVIEW_QUESTION_ID,
+		]);
+		assert.equal(request.questions[UNLOCK_REVIEW_QUESTION_ID].type, "choice");
+		assert.deepEqual(request.state.evidence, {
+			userMessages: [
+				{
+					index: 1,
+					entryId: "scope",
+					authority: true,
+					input: false,
+					text: "Verify report A and report B.",
+				},
+				{
+					index: 6,
+					entryId: "limit",
+					authority: true,
+					input: true,
+					text: "Do not publish until I confirm again.",
+				},
+			],
+			deliveries: [
+				{
+					index: 2,
+					entryId: "earlier",
+					text: "Report A delivered; report B was not checked.",
+				},
+			],
+			observations: [
+				{
+					index: 3,
+					entryId: "answer",
+					toolName: HUMAN_QUESTIONNAIRE_TOOL,
+					status: "returned",
+					callEntryId: "question",
+					cited: false,
+					text: "Question: May I publish?\nAnswer: Yes.",
+				},
+			],
+			summaries: [],
+			custom: [
+				{
+					index: 5,
+					entryId: "label",
+					customType: "not-the-user",
+					text: "External progress report.",
+				},
+			],
+		});
+		assert.doesNotMatch(JSON.stringify(request), /UNRELATED_/);
+	}
 });
 
 async function fixture(
@@ -614,7 +765,11 @@ test("F5 admission: necessary gaps suppress even a valid service challenge witho
 		new AbortController().signal,
 	);
 	assert.deepEqual(report, {
-		outcome: { kind: "incomplete", reason: "insufficient-evidence" },
+		outcome: {
+			kind: "incomplete",
+			reason: "unsupported-content",
+			stage: "not-submitted",
+		},
 	});
 	assert.equal(challenge.calls.length, 0);
 	const empty = buildUnlockReviewRequest(
@@ -638,7 +793,7 @@ test("F5 admission: necessary gaps suppress even a valid service challenge witho
 
 // ---------- request serialization ----------
 
-test("F4: request keeps complete ordered macro facts once in fixed state", async () => {
+test("F4: packet retains selected scope and earlier delivery once in fixed state", async () => {
 	const projection = {
 		projectionVersion:
 			UNLOCK_REVIEW_PROJECTION_VERSION as typeof UNLOCK_REVIEW_PROJECTION_VERSION,
@@ -671,20 +826,33 @@ test("F4: request keeps complete ordered macro facts once in fixed state", async
 		reasonType: "JOB_DONE",
 		reason: "all delivered",
 	};
-	const request = buildUnlockReviewRequest(projection, candidate);
-	const fixed = request.state.macroSnapshot as {
-		rows: typeof projection.rows;
-		sourceHeadId: string;
+	const task = {
+		authorityEntryIds: ["early", "late"],
+		outstandingBefore: [],
+		remainingClaim: [],
+		evidenceEntryIds: [],
+		proposedCoverage: [],
 	};
-	assert.ok(fixed, "necessary factual state must not be splittable evidence");
-	assert.deepEqual(fixed.rows, projection.rows);
-	assert.equal(fixed.sourceHeadId, "late");
+	const request = buildUnlockReviewRequest(projection, candidate, task);
+	const fixed = request.state.evidence as {
+		userMessages: { entryId: string; index: number }[];
+		deliveries: { entryId: string; index: number }[];
+	};
+	assert.deepEqual(
+		fixed.userMessages.map(({ index }) => index),
+		[0, 2],
+	);
+	assert.deepEqual(
+		fixed.deliveries.map(({ index }) => index),
+		[1],
+	);
+	assert.equal(request.state.sourceHeadId, "late");
 	assert.equal(request.evidence, undefined);
 	assert.ok(JSON.stringify(request.state).length > 8_000);
 	for (const row of projection.rows)
 		assert.equal(JSON.stringify(request).split(row.text).length - 1, 1);
 	assert.deepEqual(
-		buildUnlockReviewRequest(structuredClone(projection), candidate),
+		buildUnlockReviewRequest(structuredClone(projection), candidate, task),
 		request,
 	);
 	for (const changed of [
@@ -700,10 +868,12 @@ test("F4: request keeps complete ordered macro facts once in fixed state", async
 				row.index === 1 ? { ...row, entryId: "different-origin" } : row,
 			),
 		},
-		{ ...projection, rows: projection.rows.toReversed() },
 		{ ...projection, compactionBoundaryId: "summary-boundary" },
 	])
-		assert.notDeepEqual(buildUnlockReviewRequest(changed, candidate), request);
+		assert.notDeepEqual(
+			buildUnlockReviewRequest(changed, candidate, task),
+			request,
+		);
 });
 
 test("request carries labelled candidate, rubric, fixed rows and gaps", async (t) => {
@@ -730,13 +900,14 @@ test("request carries labelled candidate, rubric, fixed rows and gaps", async (t
 		question.type === "choice" ? Object.keys(question.criteria) : [],
 		["supported", "challenged", "insufficient_evidence"],
 	);
-	const fixed = request.state.macroSnapshot as {
-		rows: { index: number; kind: string; entryId: string; text: string }[];
+	const fixed = request.state.evidence as {
+		userMessages: { entryId: string; text: string }[];
+		deliveries: { entryId: string; text: string }[];
 	};
 	assert.equal(request.evidence, undefined);
-	assert.equal(fixed.rows.length, 2);
-	assert.equal(fixed.rows[0]?.entryId, projection.rows[0]?.entryId);
-	assert.equal(fixed.rows[0]?.text, "build the feature");
+	assert.equal(fixed.deliveries.length, 1);
+	assert.equal(fixed.userMessages[0]?.entryId, projection.rows[0]?.entryId);
+	assert.equal(fixed.userMessages[0]?.text, "build the feature");
 	// Changing the candidate changes the factual input identity.
 	const other = buildUnlockReviewRequest(projection, {
 		action: "unlock",
@@ -886,7 +1057,7 @@ test("supported and challenged map to outcomes; signal is forwarded, no timeoutM
 	assert.equal(report2.outcome.kind, "challenged");
 });
 
-test("error, aborted, insufficient and malformed are incomplete", async () => {
+test("explicit abstention differs from a submitted review with no usable answer", async () => {
 	const request = buildUnlockReviewRequest(
 		{
 			projectionVersion: UNLOCK_REVIEW_PROJECTION_VERSION,
@@ -920,10 +1091,12 @@ test("error, aborted, insufficient and malformed are incomplete", async () => {
 			},
 		},
 	});
-	assert.equal(insufficient.outcome.kind, "incomplete");
-	if (insufficient.outcome.kind === "incomplete")
-		assert.equal(insufficient.outcome.reason, "insufficient-evidence");
-	assert.equal((await run({ answers: {} })).outcome.kind, "incomplete");
+	assert.deepEqual(insufficient.outcome, { kind: "abstained" });
+	assert.deepEqual((await run({ answers: {} })).outcome, {
+		kind: "incomplete",
+		reason: "malformed",
+		stage: "submitted",
+	});
 	// A dropped required answer is a declared decline, not a challenge.
 	const dropped = await run({
 		dropped: [UNLOCK_REVIEW_QUESTION_ID],

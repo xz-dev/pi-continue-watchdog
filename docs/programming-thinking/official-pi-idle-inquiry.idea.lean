@@ -957,6 +957,9 @@ structure CommitResult where
   mainWorkRequested : Bool
   deriving DecidableEq, Repr
 
+-- Non-recovery commit path. The parent gate for a live tracked task is modeled
+-- in watchdog-failure-recovery.idea.lean; it can consume a safe failure as an
+-- ordinary continuation before this untracked/final stop path is reached.
 def commitTerminal (o : Observation) (s : RuntimeState) (p : Publication) : CommitResult :=
   let unchanged : CommitResult := ⟨s, p, [], false⟩
   if !qualified p.source o || !s.locked || !s.decisionOpen || p.acknowledged then unchanged
