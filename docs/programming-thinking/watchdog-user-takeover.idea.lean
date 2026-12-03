@@ -899,6 +899,106 @@ theorem process_is_correct (scope : Scope) (parent : ParentState)
     admitted entry ∧ CancellationGuarantees scope parent ∧ BoundaryGuarantees := by
   exact ⟨observed, cancellation_is_correct scope parent, boundaries_are_correct⟩
 
+-- Task snapshots are native custom messages; selection is based on the supplied active ancestry, not live memory.
+inductive TaskHistoryEntry where
+  | snapshot (id : Nat) (revision : Option Nat)
+  | other
+  deriving DecidableEq, Repr
+
+def selectedTaskSnapshot (ancestry : List TaskHistoryEntry) : Option (Nat × Option Nat) :=
+  ancestry.reverse.findSome? fun entry => match entry with
+    | .snapshot id revision => some (id, revision)
+    | .other => none
+
+theorem latest_task_snapshot_wins (ancestry : List TaskHistoryEntry) (id : Nat)
+    (revision : Option Nat) :
+    selectedTaskSnapshot (ancestry ++ [.snapshot id revision]) = some (id, revision) := by
+  simp [selectedTaskSnapshot]
+
+theorem switched_branch_does_not_read_sibling (common : List TaskHistoryEntry)
+    (selectedId siblingId selectedRevision siblingRevision : Nat) :
+    selectedTaskSnapshot (common ++ [.snapshot selectedId (some selectedRevision)]) =
+      some (selectedId, some selectedRevision) ∧
+    selectedTaskSnapshot (common ++ [.snapshot siblingId (some siblingRevision)]) =
+      some (siblingId, some siblingRevision) := by
+  simp [latest_task_snapshot_wins]
+
+inductive AcceptedInputSource where
+  | interactive | rpc | extension | unknown
+  deriving DecidableEq, Repr
+
+def trustedTaskInput (ordinaryUser syntheticControl hasProvenance : Bool)
+    (source : AcceptedInputSource) : Bool :=
+  ordinaryUser && !syntheticControl &&
+    (!hasProvenance || source == .interactive || source == .rpc)
+
+theorem stock_user_role_uses_compatibility_fallback :
+    trustedTaskInput true false false .unknown = true := rfl
+
+theorem capable_host_does_not_trust_missing_provenance :
+    trustedTaskInput true false true .unknown = false := rfl
+
+theorem known_control_never_authorizes_task (capable : Bool) (source : AcceptedInputSource) :
+    trustedTaskInput true true capable source = false := rfl
+
+-- A task proposal can narrow delivered work but cannot add deliverables without a new trusted input.
+def taskDeliverablesAdmissible (newTrustedInput : Bool) (before after : List String) : Bool :=
+  newTrustedInput || after.all before.contains
+
+theorem no_untrusted_deliverable_extension (before after : List String) :
+    taskDeliverablesAdmissible false before after = after.all before.contains := rfl
+
+-- Candidate omission is not evidence. Accepted obligations stay open unless discharged by evidence or explicit scope reduction.
+def openDeliverables (accepted verified removed : List String) : List String :=
+  accepted.filter (fun item => !verified.contains item && !removed.contains item)
+
+theorem ci_verification_does_not_close_main :
+    openDeliverables ["Verify CI", "Verify main"] ["Verify CI"] [] = ["Verify main"] := rfl
+
+theorem no_evidence_keeps_all_deliverables (accepted : List String) :
+    openDeliverables accepted [] [] = accepted := by
+  simp [openDeliverables]
+
+-- A typed matching observation and native process start are distinct requirements for a live wait.
+def managedWaitCanRegister (verifiedPendingIdentity processStarted ownerLive : Bool) : Bool :=
+  verifiedPendingIdentity && processStarted && ownerLive
+
+theorem no_managed_wait_without_process_start (verified owner : Bool) :
+    managedWaitCanRegister verified false owner = false := by
+  simp [managedWaitCanRegister]
+
+-- A persisted CI conclusion can make a wake recoverable but does not prove that Pi resumed.
+def managedWakeActive (terminalReceipt launchMatched ordinaryRunSettled : Bool) : Bool :=
+  terminalReceipt && launchMatched && ordinaryRunSettled
+
+theorem ci_receipt_without_matched_start_is_incomplete (settled : Bool) :
+    managedWakeActive true false settled = false := rfl
+
+-- For the watched GitHub slice, CI and main are independent observations.
+def githubBranchTaskVerified (ciSucceeded localAndRemoteMainAgree containsTestedCommit : Bool) : Bool :=
+  ciSucceeded && localAndRemoteMainAgree && containsTestedCommit
+
+theorem ci_green_alone_cannot_verify_main (containsCommit : Bool) :
+    githubBranchTaskVerified true false containsCommit = false := rfl
+
+-- An unconsumed, authorized related status check takes precedence over an eligible wait.
+def waitAfterRelatedChecks (waitEligible : Bool) (linked checked : List String) : Bool :=
+  waitEligible && (linked.all checked.contains)
+
+theorem new_related_check_precedes_wait (run : String) :
+    waitAfterRelatedChecks true [run] [] = false := rfl
+
+theorem checked_run_does_not_prevent_wait (run : String) :
+    waitAfterRelatedChecks true [run] [run] = true := by
+  simp [waitAfterRelatedChecks]
+
+-- In the retained path, a first-assessment completion requires support as well as evidence.
+def firstAssessmentCompletes (admissibleEvidence supportedReview : Bool) : Bool :=
+  admissibleEvidence && supportedReview
+
+theorem first_assessment_without_review_is_incomplete (evidence : Bool) :
+    firstAssessmentCompletes evidence false = false := by simp [firstAssessmentCompletes]
+
 end WatchdogUserTakeover
 
 -- Inspect the combined theorem: accepted Lean foundations are propext, Classical.choice and Quot.sound, with no custom axioms.

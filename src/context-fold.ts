@@ -10,6 +10,7 @@ import {
 	neutralizeInquiryAssistant,
 } from "pi-extension-utils/pi-inquiry";
 
+import { isImplicitTaskMessage } from "./implicit-task-state.js";
 import {
 	type ContinueWatchdogEvent,
 	type DecisionFailedWatchdogEvent,
@@ -654,6 +655,7 @@ export function foldDecisionContext<T extends object>(messages: T[]): T[] {
 		),
 	);
 	const filtered = folded.filter((message) => {
+		if (isImplicitTaskMessage(message)) return false;
 		if (!isObject(message) || message.role !== "assistant") return true;
 		if (message.errorMessage !== CANCELLED_WATCHDOG_RUN_ERROR) return true;
 		if (!isObject(message.details) || !isObject(message.details.piInquiry))

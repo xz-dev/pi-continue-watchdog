@@ -90,12 +90,29 @@ import {
 	validateDecisionArguments,
 } from "./decision-protocol.js";
 import type { FatalExitAdapter } from "./fatal-exit.js";
+import {
+	bindObservedGitHubRun,
+	type GitHubWatchRegistration,
+	inspectRelatedGitHubRuns,
+	sameGitHubRun,
+	verifyMainAtGitHubRun,
+	watchGitHubRun,
+} from "./github-run-watcher.js";
 import type {
 	HubAttachment,
 	HubAttachmentInstance,
 	HubMainClaim,
 	ObservableAgentHub,
 } from "./hub.js";
+import {
+	captureTaskAssessmentFrame,
+	captureTaskRunEvidence,
+	draftImplicitTask,
+	isMainBranchObligation,
+	taskAssessmentPrompt,
+	unresolvedTaskScope,
+} from "./implicit-task-assessment.js";
+import { publishTaskState, readTaskBranch } from "./implicit-task-state.js";
 import {
 	type PrivateDecisionProgress,
 	type PrivateDecisionStream,
@@ -121,6 +138,7 @@ import {
 	type UserReadyValues,
 } from "./semantic-hook.js";
 import {
+	buildTaskUnlockReviewRequest,
 	buildUnlockReviewProjection,
 	buildUnlockReviewRequest,
 	discoverUnlockReviewService,
@@ -224,6 +242,8 @@ interface ActiveDecision {
 		stopProgress?: () => void;
 		completed: boolean;
 		isCurrent?: () => boolean;
+		/** Branch and task revision, without the pre-commit open-decision gate. */
+		taskPublicationCurrent?: () => boolean;
 		sessionId?: string;
 		inquiry?: "initial" | "reconsideration";
 	};
@@ -271,6 +291,9 @@ interface PendingFinalization {
 	readonly active: ActiveDecision;
 	readonly cycleId: number;
 	readonly plan: DecisionProtocolPlan;
+	readonly applyTaskSnapshot?: () => boolean;
+	readonly taskScopeStopped?: boolean;
+	readonly taskPauseNotice?: string;
 	/**
 	 * True when this unlock plan came from the semantic reconsideration
 	 * inquiry; such a result is committed without another review.
@@ -415,6 +438,7 @@ export interface DecisionRuntimeOptions {
 	readonly reviewService?: import("./unlock-review.js").ReviewServiceLike;
 	/** Lifecycle-test seam; production always uses the private file operation. */
 	readonly executePrivateDecision?: typeof runPrivateDecision;
+	readonly watchGitHubRun?: typeof watchGitHubRun;
 }
 
 export type WatchdogTriggerBlocker =
@@ -655,6 +679,21 @@ export function createDecisionRuntime(
 	let watchdogOwnedRun: WatchdogOwnedRun | null = null;
 	let manualCancellation: CancellationTarget | null = null;
 	let pendingFinalization: PendingFinalization | null = null;
+	type ManagedWait = {
+		claim: HubMainClaim;
+		controller: LockDecisionController;
+		sessionId: string;
+		registration: Extract<GitHubWatchRegistration, { kind: "watching" }>;
+		recordId: string | null;
+		result?: Exclude<GitHubWatchRegistration, { kind: "watching" }>;
+		dispatching: boolean;
+		announced?: boolean;
+		started?: boolean;
+	};
+	let managedWait: ManagedWait | undefined;
+	let pendingTaskPause:
+		| { sessionId: string; recordId: string; leafId: string; reason: string }
+		| undefined;
 	let pendingContinuationPublication: {
 		readonly active: ActiveDecision;
 		readonly cycleId: number;
@@ -691,6 +730,7 @@ export function createDecisionRuntime(
 		readonly controller: LockDecisionController | null;
 		readonly cycle: number;
 		readonly message: Parameters<ExtensionAPI["sendMessage"]>[0];
+		readonly taskCurrent?: () => boolean;
 		receipt: (() => boolean | undefined) | null;
 		sending: boolean;
 	};
@@ -1151,7 +1191,14 @@ export function createDecisionRuntime(
 	 * Invalidate runtime-local decision state after a controller transition.
 	 * Does not change controller lock/cycle accounting.
 	 */
+	const cancelManagedWait = (): void => {
+		const wait = managedWait;
+		managedWait = undefined;
+		wait?.registration.cancel();
+	};
+
 	const clearOperationalPendingWork = (): void => {
+		cancelManagedWait();
 		const displayed = visiblePrivateDecision;
 		const previousPublicationCycle = publicationCycle;
 		publicationCycle += 1;
@@ -1515,11 +1562,241 @@ export function createDecisionRuntime(
 		return true;
 	};
 
+	const flushTaskPause = (ctx: ExtensionContext): void => {
+		const pause = pendingTaskPause;
+		if (pause === undefined || !isCurrentMain() || !ctx.isIdle()) return;
+		pendingTaskPause = undefined;
+		try {
+			const branch = ctx.sessionManager.getBranch();
+			const current = readTaskBranch(ctx.sessionManager, branch);
+			const state = current.state;
+			const boundary = branch.findIndex((entry) => entry.id === pause.leafId);
+			if (
+				state === null ||
+				current.sessionId !== pause.sessionId ||
+				current.recordId !== pause.recordId ||
+				boundary < 0 ||
+				branch
+					.slice(boundary + 1)
+					.some(
+						(entry) =>
+							entry.type === "message" && entry.message.role === "user",
+					)
+			)
+				return;
+			publishTaskState(options.pi, ctx, current, {
+				...state,
+				revision: state.revision + 1,
+				disposition: "paused",
+				reason: pause.reason,
+			});
+		} catch {
+			// A history read failure must never delay the user's stop.
+		}
+	};
+
+	const requestTaskPause = (ctx: ExtensionContext, reason: string): void => {
+		try {
+			const current = readTaskBranch(ctx.sessionManager);
+			if (
+				(current.state?.disposition !== "active" &&
+					current.state?.disposition !== "waiting") ||
+				current.recordId === null ||
+				current.leafId === null
+			)
+				return;
+			pendingTaskPause = {
+				sessionId: current.sessionId,
+				recordId: current.recordId,
+				leafId: current.leafId,
+				reason,
+			};
+			flushTaskPause(ctx);
+		} catch {
+			// Stop authority is independent of task history.
+		}
+	};
+
+	const drainManagedWait = (): void => {
+		const wait = managedWait;
+		const ctx = sessionContext;
+		if (
+			wait === undefined ||
+			ctx === null ||
+			wait.recordId === null ||
+			wait.result === undefined ||
+			wait.dispatching
+		)
+			return;
+		if (
+			!owns(wait.claim) ||
+			ctx.sessionManager.getSessionId() !== wait.sessionId ||
+			currentController(wait.claim) !== wait.controller ||
+			!wait.controller.snapshot.callbackSuspended
+		) {
+			cancelManagedWait();
+			return;
+		}
+		if (!allIdleForClaim(wait.claim) || !ctx.isIdle() || hasPendingMessages())
+			return;
+		try {
+			const position = readTaskBranch(ctx.sessionManager);
+			const task = position.state;
+			if (
+				task === null ||
+				position.recordId !== wait.recordId ||
+				task.dependency?.runId !== wait.registration.run.runId ||
+				task.dependency.repository.toLowerCase() !==
+					wait.registration.run.repository.toLowerCase()
+			) {
+				cancelManagedWait();
+				return;
+			}
+			const result = wait.result;
+			if (
+				result.kind === "terminal" &&
+				(!sameGitHubRun(result.run, wait.registration.run) ||
+					(wait.registration.run.expectedHeadSha !== undefined &&
+						result.headSha.toLowerCase() !==
+							wait.registration.run.expectedHeadSha.toLowerCase()))
+			) {
+				wait.result = {
+					kind: "unavailable",
+					reason: "The watcher did not return its bound GitHub Actions run.",
+				};
+				drainManagedWait();
+				return;
+			}
+			if (result.kind === "unavailable") {
+				requestTaskPause(
+					ctx,
+					`${result.reason} This task will not resume automatically.`,
+				);
+				if (managedWait !== wait || !owns(wait.claim)) return;
+				const transition = wait.controller.unlock();
+				clearOperationalPendingWork();
+				applyTransition(transition, ctx, {
+					claim: wait.claim,
+					suppressNotify: true,
+				});
+				ctx.ui.notify(
+					`${result.reason} Still open: ${task.remaining.join("; ")}`,
+					"warning",
+				);
+				return;
+			}
+			if (task.disposition === "waiting") {
+				wait.dispatching = true;
+				const receipt = publishTaskState(options.pi, ctx, position, {
+					...task,
+					revision: task.revision + 1,
+					// A durable CI result is not proof that Pi started the next turn.
+					disposition: "paused",
+					reason: `GitHub Actions run ${result.run.runId} finished: ${result.conclusion}. Resume has not been confirmed.`,
+					ciResult: {
+						headSha: result.headSha,
+						success: result.conclusion === "success",
+					},
+				});
+				wait.dispatching = false;
+				if (receipt === null || managedWait !== wait || !owns(wait.claim))
+					return;
+				wait.recordId = receipt.recordId;
+			}
+			if (!allIdleForClaim(wait.claim) || !ctx.isIdle() || hasPendingMessages())
+				return;
+			wait.dispatching = true;
+			options.pi.sendMessage(
+				{
+					customType: "pi-continue-watchdog:managed-ci-ready",
+					display: false,
+					content: `GitHub Actions ${result.run.repository} run ${result.run.runId} concluded ${result.conclusion}. Recheck the other outstanding deliverables before deciding the task is complete. This wake grants no new authority.`,
+					details: {
+						taskRecordId: wait.recordId,
+						runId: result.run.runId,
+						repository: result.run.repository,
+					},
+				},
+				{ triggerTurn: true },
+			);
+			// One observation can disclose an idle, unconfirmed handoff. Do not
+			// retry or expire a launch that Pi deferred until after settlement.
+			setImmediate(() => {
+				if (
+					managedWait !== wait ||
+					wait.started ||
+					!owns(wait.claim) ||
+					!ctx.isIdle()
+				)
+					return;
+				try {
+					const branch = readTaskBranch(ctx.sessionManager);
+					if (
+						branch.sessionId !== wait.sessionId ||
+						branch.recordId !== wait.recordId
+					)
+						return;
+					ctx.ui.notify(
+						"CI finished, but Pi has not confirmed the resume. The task remains open.",
+						"warning",
+					);
+				} catch {
+					/* The durable task is still paused. */
+				}
+			});
+		} catch {
+			if (managedWait !== wait || !owns(wait.claim)) return;
+			requestTaskPause(
+				ctx,
+				"The CI result could not be delivered to the current task.",
+			);
+			const transition = wait.controller.unlock();
+			clearOperationalPendingWork();
+			applyTransition(transition, ctx, {
+				claim: wait.claim,
+				suppressNotify: true,
+			});
+		}
+	};
+
+	const settleManagedWake = (ctx: ExtensionContext, aborted: boolean): void => {
+		const wait = managedWait;
+		if (wait === undefined || !wait.started) return;
+		cancelManagedWait();
+		if (
+			aborted ||
+			!owns(wait.claim) ||
+			!ctx.isIdle() ||
+			!wait.controller.snapshot.locked
+		)
+			return;
+		try {
+			const branch = readTaskBranch(ctx.sessionManager);
+			const task = branch.state;
+			if (
+				branch.sessionId !== wait.sessionId ||
+				branch.recordId !== wait.recordId ||
+				task?.disposition !== "paused" ||
+				task.ciResult === undefined
+			)
+				return;
+			publishTaskState(options.pi, ctx, branch, {
+				...task,
+				revision: task.revision + 1,
+				disposition: "active",
+				reason: "Pi resumed after the GitHub Actions result.",
+			});
+		} catch {
+			/* An unobservable branch cannot prove the resume. */
+		}
+	};
+
 	const handleManualUnlock = (
 		ctx: RuntimeContext,
 		claim: HubMainClaim,
 	): void => {
 		if (!owns(claim)) return;
+		requestTaskPause(ctx, "Automation paused by the user.");
 		let target: CancellationTarget | null = null;
 		const active = activeDecision;
 		if (active?.privateRun !== undefined) {
@@ -1994,6 +2271,30 @@ export function createDecisionRuntime(
 		operation.started = true;
 		const sourceSession = ctx.sessionManager.getSessionId();
 		const sourceLeaf = ctx.sessionManager.getLeafId();
+		let taskFrame: ReturnType<typeof captureTaskAssessmentFrame> | undefined;
+		let taskRecordAtStart: string | null | undefined;
+		let taskPrompt = "";
+		try {
+			taskFrame = captureTaskAssessmentFrame(ctx.sessionManager);
+			taskRecordAtStart = taskFrame.position.recordId;
+			taskPrompt = taskAssessmentPrompt(taskFrame);
+		} catch {
+			// No task can be recovered from an unavailable branch.
+		}
+		operation.taskPublicationCurrent = (): boolean => {
+			if (taskRecordAtStart == null) return true;
+			try {
+				const session = sessionContext?.sessionManager;
+				if (session?.getSessionId() !== sourceSession) return false;
+				const branch = session.getBranch();
+				return (
+					branch.some((entry) => entry.id === sourceLeaf) &&
+					readTaskBranch(session, branch).recordId === taskRecordAtStart
+				);
+			} catch {
+				return false;
+			}
+		};
 		const sourceModel =
 			ctx.model === undefined
 				? undefined
@@ -2013,16 +2314,25 @@ export function createDecisionRuntime(
 			)
 				return false;
 			const branch = ctx.sessionManager.getBranch();
+			if (
+				taskRecordAtStart !== undefined &&
+				readTaskBranch(ctx.sessionManager, branch).recordId !==
+					taskRecordAtStart
+			)
+				return false;
 			const index = branch.findIndex((entry) => entry.id === sourceLeaf);
 			// Context-excluded audit/usage metadata is not a new model source.
 			return (
 				index >= 0 &&
 				branch
 					.slice(index + 1)
-					.every((entry) =>
-						sessionEntryToContextMessages(entry).every(
-							(message) => convertToLlm([message]).length === 0,
-						),
+					.every(
+						(entry) =>
+							(entry.type === "custom_message" &&
+								entry.id === taskRecordAtStart) ||
+							sessionEntryToContextMessages(entry).every(
+								(message) => convertToLlm([message]).length === 0,
+							),
 					)
 			);
 		};
@@ -2116,6 +2426,7 @@ export function createDecisionRuntime(
 				},
 				reasonTypes: config.reasonTypes,
 				continueReasonTypes: config.continueReasonTypes,
+				assessImplicitTask: taskPrompt !== "",
 				signal: operation.abort.signal,
 				isCurrent: current,
 				prompt: (file, feedback) =>
@@ -2126,6 +2437,7 @@ export function createDecisionRuntime(
 						file,
 					) +
 					(supplement ? `\n\n${supplement}` : "") +
+					taskPrompt +
 					(feedback ? `\n\n${feedback}` : ""),
 				correction: (error, file, rejection) =>
 					buildDecisionFileReaskPrompt(
@@ -2230,15 +2542,47 @@ export function createDecisionRuntime(
 							};
 							pendingUnlockReview = state;
 							observePrivateProgress(active, { stage: "reviewing" });
-							const report = await runUnlockReview(
-								discovery.service,
-								buildUnlockReviewRequest(macro, {
-									action: "unlock",
-									reasonType: candidate.reasonType,
-									reason: candidate.reason,
-								}),
-								operation.abort.signal,
-							);
+							const proposal = {
+								action: "unlock" as const,
+								reasonType: candidate.reasonType,
+								reason: candidate.reason,
+							};
+							const assessment = candidate.taskAssessment;
+							const frame = taskFrame;
+							const previous = frame?.position.state;
+							const inScope =
+								frame !== undefined &&
+								(previous?.disposition === "active" ||
+									previous?.disposition === "waiting" ||
+									(assessment?.scope === "track" && frame.inputs.length !== 0));
+							const request = inScope
+								? buildTaskUnlockReviewRequest(macro, proposal, {
+										authorityEntryIds: [
+											...new Set([
+												...(previous?.sourceEntryIds ?? []),
+												...frame.inputs.map((entry) => entry.id),
+											]),
+										],
+										outstandingBefore: previous?.remaining ?? [],
+										remainingClaim:
+											assessment?.remaining ?? previous?.remaining ?? [],
+										evidenceEntryIds: assessment?.evidence ?? [],
+										proposedCoverage: assessment?.verified ?? [],
+									})
+								: buildUnlockReviewRequest(macro, proposal);
+							const report: UnlockReviewReport =
+								request === null
+									? {
+											outcome: {
+												kind: "incomplete",
+												reason: "insufficient-evidence",
+											},
+										}
+									: await runUnlockReview(
+											discovery.service,
+											request,
+											operation.abort.signal,
+										);
 							state.settled = true;
 							if (pendingUnlockReview === state) pendingUnlockReview = null;
 							if (!current()) return undefined;
@@ -2303,6 +2647,7 @@ export function createDecisionRuntime(
 				throw new Error("Private decision owner mismatch.");
 			operation.completed = true;
 			let plan: DecisionProtocolPlan;
+			let draft: ReturnType<typeof draftImplicitTask> = null;
 			if (result.kind === "decision-failed") {
 				controller.restoreInvalidDecisionAttempts(
 					active.decisionId,
@@ -2329,7 +2674,283 @@ export function createDecisionRuntime(
 						"The private decision no longer satisfies the active reason policy.",
 					);
 				plan = planFor(validation.decision);
+				if (
+					taskFrame !== undefined &&
+					result.decision.taskAssessment !== undefined
+				) {
+					const assessment = result.decision.taskAssessment;
+					const previous = taskFrame.position.state;
+					const run = previous?.dependency;
+					const ci = previous?.ciResult;
+					const needsMainCheck =
+						plan.outcome === "unlock" &&
+						plan.reasonType === "JOB_DONE" &&
+						ci?.success &&
+						run !== undefined &&
+						ctx.isProjectTrusted() &&
+						(assessment.dependency === undefined ||
+							sameGitHubRun(assessment.dependency, run)) &&
+						assessment.verified.some(
+							({ deliverable }) =>
+								isMainBranchObligation(deliverable) &&
+								previous?.remaining.includes(deliverable),
+						);
+					const mainVerified = needsMainCheck
+						? await verifyMainAtGitHubRun(
+								options.pi,
+								run,
+								ci.headSha,
+								ctx.cwd,
+								operation.abort.signal,
+							)
+						: false;
+					if (!scopeCurrent()) {
+						if (
+							activeDecision === active &&
+							!active.invalidated &&
+							owns(active.claim)
+						)
+							deferDecisionOnBusy(active);
+						return;
+					}
+					draft = draftImplicitTask(
+						taskFrame,
+						assessment,
+						reviewDisposition === "supported",
+						mainVerified,
+					);
+				}
 			}
+			const previousTask = taskFrame?.position.state;
+			const openTask =
+				previousTask?.disposition === "active" ||
+				previousTask?.disposition === "waiting";
+			let taskPauseNotice: string | undefined;
+			if (
+				draft === null &&
+				result.kind === "decision" &&
+				openTask &&
+				result.decision.taskAssessment?.scope !== "unchanged"
+			) {
+				taskPauseNotice = "The next task scope could not be verified.";
+				draft = {
+					...previousTask,
+					revision: previousTask.revision + 1,
+					disposition: "paused",
+					reason: taskPauseNotice,
+				};
+			}
+			const task =
+				draft ??
+				(openTask
+					? { ...previousTask, revision: previousTask.revision + 1 }
+					: null);
+			const explicitScopeStop =
+				(task ?? previousTask)?.disposition === "paused" ||
+				task?.disposition === "cancelled";
+			let watchForTask: ManagedWait | undefined;
+			if (
+				task !== null &&
+				!explicitScopeStop &&
+				plan.outcome === "unlock" &&
+				task.dependency !== undefined &&
+				task.ciResult === undefined &&
+				plan.reasonType !== "WAIT_USER" &&
+				taskFrame !== undefined &&
+				ctx.isProjectTrusted() &&
+				config.reasonTypes.some(isWaitCallbackReasonType)
+			) {
+				const runEvidence = captureTaskRunEvidence(
+					ctx.sessionManager,
+					taskFrame,
+				);
+				const run = await bindObservedGitHubRun(
+					options.pi,
+					task.dependency,
+					runEvidence,
+					ctx.cwd,
+					operation.abort.signal,
+				);
+				const canVerify = config.continueReasonTypes.some(
+					(item) => item.toUpperCase() === "VERIFYING",
+				);
+				const related =
+					run !== null && current() && canVerify && task.remaining.length > 1
+						? await inspectRelatedGitHubRuns(
+								options.pi,
+								run,
+								runEvidence.latestReport,
+								task.queriedRunIds ?? [],
+								ctx.cwd,
+								operation.abort.signal,
+							)
+						: null;
+				const registered =
+					run === null || related !== null || !current()
+						? undefined
+						: await (options.watchGitHubRun ?? watchGitHubRun)(
+								options.pi,
+								run,
+								ctx.cwd,
+								operation.abort.signal,
+							);
+				const mismatched =
+					run !== null &&
+					registered !== undefined &&
+					registered.kind !== "unavailable" &&
+					!sameGitHubRun(run, registered.run);
+				if (mismatched && registered?.kind === "watching") registered.cancel();
+				const registration = mismatched ? undefined : registered;
+				if (!current()) {
+					if (registration?.kind === "watching") registration.cancel();
+					if (
+						activeDecision === active &&
+						!active.invalidated &&
+						owns(active.claim)
+					)
+						deferDecisionOnBusy(active);
+					return;
+				}
+				if (related?.kind === "checked") {
+					const reason = `Inspected related GitHub Actions runs (${related.summary}). Verify the remaining authorized work before waiting.`;
+					plan = {
+						outcome: "continue",
+						cycleId: plan.cycleId,
+						reasonType: "VERIFYING",
+						reason,
+					};
+					draft = {
+						...task,
+						disposition: "active",
+						reason,
+						queriedRunIds: [
+							...new Set([...(task.queriedRunIds ?? []), ...related.runIds]),
+						],
+						...(related.primaryResult === undefined
+							? {}
+							: {
+									ciResult: {
+										headSha: related.primaryResult.headSha,
+										success: related.primaryResult.conclusion === "success",
+									},
+								}),
+					};
+				} else if (registration?.kind === "watching") {
+					const wait: ManagedWait = {
+						claim: active.claim,
+						controller,
+						sessionId: sourceSession,
+						registration,
+						recordId: null,
+						dispatching: false,
+					};
+					managedWait = wait;
+					watchForTask = wait;
+					const remember = (
+						observation: NonNullable<ManagedWait["result"]>,
+					): void => {
+						if (managedWait !== wait) return;
+						wait.result = observation;
+						drainManagedWait();
+					};
+					void registration.completion.then(remember, () =>
+						remember({
+							kind: "unavailable",
+							reason: "The watcher failed to deliver its run result.",
+						}),
+					);
+					const reason = `Waiting for GitHub Actions ${registration.run.repository} run ${registration.run.runId}.`;
+					plan = {
+						...plan,
+						reasonType: "WAIT_CALLBACK",
+						reason,
+						callback: true,
+					};
+					draft = { ...task, disposition: "waiting", reason };
+				} else if (registration?.kind === "terminal" && canVerify) {
+					const reason = `GitHub Actions run ${registration.run.runId} already concluded ${registration.conclusion}; verify the remaining work.`;
+					plan = {
+						outcome: "continue",
+						cycleId: plan.cycleId,
+						reasonType: "VERIFYING",
+						reason,
+					};
+					draft = {
+						...task,
+						disposition: "active",
+						reason,
+						ciResult: {
+							headSha: registration.headSha,
+							success: registration.conclusion === "success",
+						},
+					};
+				} else {
+					taskPauseNotice = `${related?.kind === "unavailable" ? related.reason : registration?.kind === "unavailable" ? registration.reason : "No verified wake is registered."} This task will not resume automatically.`;
+					draft = { ...task, disposition: "paused", reason: taskPauseNotice };
+				}
+			}
+			if (
+				watchForTask === undefined &&
+				taskPauseNotice === undefined &&
+				task !== null &&
+				!explicitScopeStop &&
+				plan.outcome === "unlock"
+			) {
+				const acceptsReview =
+					!config.unlockReviewEnabled ||
+					reviewDisposition === "supported" ||
+					(reviewDisposition === "challenged" && result.reconsidered);
+				if (plan.callback) {
+					// Managed waits need an owned registration, not the model's promise.
+					taskPauseNotice =
+						"No verified wake is registered. This task will not resume automatically.";
+					draft = { ...task, disposition: "paused", reason: taskPauseNotice };
+				} else if (plan.reasonType === "JOB_DONE") {
+					if (
+						task.remaining.length !== 0 ||
+						draft === null ||
+						task.evidenceEntryIds.length === 0 ||
+						(task.dependency !== undefined &&
+							task.ciResult?.success !== true) ||
+						(!openTask && reviewDisposition !== "supported") ||
+						!acceptsReview
+					) {
+						taskPauseNotice =
+							"Completion is unverified. The task remains open.";
+						draft = {
+							...task,
+							remaining:
+								task.remaining.length > 0 && acceptsReview
+									? task.remaining
+									: taskFrame
+										? [
+												...new Set([
+													...unresolvedTaskScope(taskFrame),
+													...task.remaining,
+												]),
+											]
+										: task.remaining,
+							disposition: "paused",
+							reason: taskPauseNotice,
+						};
+					} else {
+						draft = { ...task, disposition: "completed", reason: plan.reason };
+					}
+				} else {
+					draft = { ...task, disposition: "paused", reason: plan.reason };
+				}
+			} else if (
+				task !== null &&
+				!explicitScopeStop &&
+				plan.outcome === "invalid"
+			) {
+				draft = {
+					...task,
+					disposition: "paused",
+					reason: "The private decision did not settle with a valid outcome.",
+				};
+			}
+			const taskDraft = draft;
 			pendingFinalization = {
 				active,
 				cycleId: active.protocol.currentCycleId,
@@ -2338,8 +2959,42 @@ export function createDecisionRuntime(
 				reviewSettled: true,
 				reviewDisposition,
 				session: result.session,
+				taskScopeStopped: explicitScopeStop || taskPauseNotice !== undefined,
+				taskPauseNotice:
+					taskPauseNotice === undefined ||
+					taskDraft === null ||
+					taskDraft.remaining.length === 0
+						? taskPauseNotice
+						: `${taskPauseNotice}\nStill open: ${taskDraft.remaining.join("; ")}`,
+				...(taskDraft === null
+					? {}
+					: {
+							applyTaskSnapshot: () => {
+								const before = readTaskBranch(ctx.sessionManager);
+								if (before.recordId !== taskRecordAtStart) return false;
+								const receipt = publishTaskState(
+									options.pi,
+									ctx,
+									before,
+									taskDraft,
+								);
+								if (receipt === null) {
+									if (
+										watchForTask !== undefined &&
+										managedWait === watchForTask
+									)
+										cancelManagedWait();
+									return false;
+								}
+								taskRecordAtStart = receipt.recordId;
+								if (watchForTask !== undefined)
+									watchForTask.recordId = receipt.recordId;
+								return true;
+							},
+						}),
 			};
 			await deliverPending(ctx);
+			drainManagedWait();
 			await maybePublishUserReady();
 		} catch {
 			if (activeDecision !== active || !owns(active.claim)) return;
@@ -2910,6 +3565,11 @@ export function createDecisionRuntime(
 			if (!exhaustionEventPublished) {
 				if (exhaustionEventPublicationInFlight) return;
 				exhaustionEventPublicationInFlight = true;
+				if (sessionContext !== null)
+					requestTaskPause(
+						sessionContext,
+						"The continuation budget was exhausted.",
+					);
 				try {
 					const exhaustedEvent = createExhaustedWatchdogEvent({
 						occurredAtMs: now(),
@@ -3070,6 +3730,7 @@ export function createDecisionRuntime(
 		const controller = currentController(claim);
 		if (!configReady || controller === null) return;
 		if (options.hub.snapshot.allObservableIdle && domainIdle()) {
+			drainManagedWait();
 			reconcileIdle();
 			void maybePublishUserReady();
 		} else {
@@ -3195,11 +3856,13 @@ export function createDecisionRuntime(
 	const createSharedPublication = (
 		claim: HubMainClaim,
 		message: Parameters<ExtensionAPI["sendMessage"]>[0],
+		taskCurrent?: () => boolean,
 	): SharedPublication => ({
 		claim,
 		controller: currentController(claim),
 		cycle: publicationCycle,
 		message,
+		taskCurrent,
 		receipt: null,
 		sending: false,
 	});
@@ -3208,7 +3871,8 @@ export function createDecisionRuntime(
 		pending.controller !== null &&
 		owns(pending.claim) &&
 		publicationCycle === pending.cycle &&
-		currentController(pending.claim) === pending.controller;
+		currentController(pending.claim) === pending.controller &&
+		(pending.taskCurrent?.() ?? true);
 
 	/** Retry only confirmed absence; retain unknown receipts without duplicate sends. */
 	const publishSharedMessage = (pending: SharedPublication): boolean => {
@@ -3510,6 +4174,7 @@ export function createDecisionRuntime(
 			const fence = options.processDomain?.snapshot.fence;
 			return (
 				ledgerCurrent() &&
+				(pending.active.privateRun?.taskPublicationCurrent?.() ?? true) &&
 				!stopped &&
 				!pending.active.invalidated &&
 				localActivityGeneration ===
@@ -3833,6 +4498,31 @@ export function createDecisionRuntime(
 			return false;
 		}
 		if (currentConsumedDecision() !== active) return false;
+		if (pending.applyTaskSnapshot !== undefined) {
+			if (
+				!pending.applyTaskSnapshot() ||
+				!readyToFinalize() ||
+				currentConsumedDecision() !== active
+			) {
+				deferDecisionOnBusy(active);
+				return false;
+			}
+		}
+		if (pending.taskScopeStopped) {
+			const controller = currentController(claim);
+			if (controller === null) return false;
+			const transition = controller.unlock();
+			clearOperationalPendingWork();
+			applyTransition(transition, ctx, { claim, suppressNotify: true });
+			if (pending.taskPauseNotice && owns(claim)) {
+				try {
+					ctx.ui.notify(pending.taskPauseNotice, "warning");
+				} catch {
+					/* A headless host may not render notices. */
+				}
+			}
+			return false;
+		}
 		const controllerAtCommit = options.controllerHolder.controller;
 		const publicationCycleAtCommit = publicationCycle;
 		const lifecycleAtCommit = lifecycleGeneration;
@@ -4075,6 +4765,7 @@ export function createDecisionRuntime(
 					cycleId: finalization.cycleId,
 					outcome: "unlock",
 				}),
+				active.privateRun?.taskPublicationCurrent,
 			),
 			// A final callback result retains the lock: same quiet path, its own
 			// stop kind and an explicit applied-effect record (never `unlocked`).
@@ -4648,6 +5339,25 @@ export function createDecisionRuntime(
 		return idle;
 	};
 
+	const resumeSelectedTask = (ctx: ExtensionContext): void => {
+		const claim = getMainClaim();
+		if (claim === null || !owns(claim) || !probePiAgentState(ctx).idle) return;
+		try {
+			const task = readTaskBranch(ctx.sessionManager).state;
+			if (task?.disposition === "waiting" && managedWait === undefined) {
+				requestTaskPause(
+					ctx,
+					"The previous watcher is no longer registered. This task will not resume automatically.",
+				);
+				return;
+			}
+			if (task?.disposition !== "active") return;
+		} catch {
+			return;
+		}
+		restartLockCycle(ctx, { notifyLocked: false });
+	};
+
 	const registerLifecycle = (): void => {
 		options.pi.on("session_start", async (_event, ctx: ExtensionContext) => {
 			unsubscribeTerminalInput?.();
@@ -4716,6 +5426,7 @@ export function createDecisionRuntime(
 			// timers, dispatch, or staged actions. A read failure or unsupported
 			// record stays diagnostic; nothing is repaired, migrated, or staged.
 			reportReviewHistory(ctx);
+			if (!stopped) resumeSelectedTask(ctx);
 			if (ctx.mode === "tui" && sessionContext === ctx && !stopped) {
 				unsubscribeTerminalInput = ctx.ui.onTerminalInput((data) => {
 					const active = activeDecision;
@@ -4734,12 +5445,61 @@ export function createDecisionRuntime(
 					if (!controller?.snapshot.decisionOpen) return undefined;
 					// Native main Escape sees this session as idle. Revoke only the
 					// exact private operation; ordinary/main continuation keys pass through.
+					requestTaskPause(ctx, "Automation paused by the user.");
 					const transition = controller.unlock();
 					clearOperationalPendingWork();
 					applyTransition(transition, ctx, { claim: active.claim });
 					return { consume: true };
 				});
 			}
+		});
+
+		options.pi.on("session_tree", (event, ctx) => {
+			if (event.oldLeafId === event.newLeafId) return;
+			pendingTaskPause = undefined;
+			const claim = getMainClaim();
+			const controller = currentController(claim);
+			if (claim === null || controller === null || !owns(claim)) return;
+			localActivityGeneration += 1;
+			clearOperationalPendingWork();
+			applyTransition(controller.unlock(), ctx, {
+				claim,
+				suppressNotify: true,
+			});
+			resumeSelectedTask(ctx);
+		});
+
+		options.pi.on("before_agent_start", (event, ctx) => {
+			if (
+				event.messageType !== "custom" ||
+				event.message.customType !== "pi-continue-watchdog:managed-ci-ready"
+			)
+				return;
+			const wait = managedWait;
+			if (
+				wait?.dispatching &&
+				owns(wait.claim) &&
+				isDeepStrictEqual(event.message.details, {
+					taskRecordId: wait.recordId,
+					runId: wait.registration.run.runId,
+					repository: wait.registration.run.repository,
+				})
+			) {
+				try {
+					const branch = readTaskBranch(ctx.sessionManager);
+					if (
+						branch.sessionId === wait.sessionId &&
+						branch.recordId === wait.recordId
+					) {
+						wait.announced = true;
+						return;
+					}
+				} catch {
+					/* No launch authority after an unobservable branch change. */
+				}
+			}
+			// The host honors abort during startup before the first provider request.
+			ctx.abort();
 		});
 
 		options.pi.on("agent_start", async (_event, ctx) => {
@@ -4780,8 +5540,10 @@ export function createDecisionRuntime(
 				claim !== null &&
 				controller !== null &&
 				!provisionalInternal &&
+				(managedWait === undefined || managedWait.announced === true) &&
 				controller.resumeFromCallback().applied
 			) {
+				if (managedWait !== undefined) managedWait.started = true;
 				// Actual ordinary work ends callback suspension in the same cycle
 				// (+0 units). An unpublished waiting signal is retired, never replayed.
 				const callbackDecision =
@@ -4911,7 +5673,11 @@ export function createDecisionRuntime(
 			observeLiveState(ctx);
 		});
 
-		options.pi.on("agent_settled", async (_event, ctx: ExtensionContext) => {
+		options.pi.on("agent_settled", async (event, ctx: ExtensionContext) => {
+			settleManagedWake(ctx, event.aborted === true);
+			if (event.aborted && isCurrentMain())
+				requestTaskPause(ctx, "Automation stopped by the user.");
+			flushTaskPause(ctx);
 			retryInquiryCleanup();
 			confirmContinuationPublication(true);
 			watchdogOwnedRun = null;
@@ -5048,6 +5814,11 @@ export function createDecisionRuntime(
 			if (!owns(claim) || currentController(claim)?.snapshot.locked !== false)
 				return;
 			pendingUnlock = { STOP_KIND: "ERROR_UNLOCK" };
+			if (sessionContext !== null)
+				requestTaskPause(
+					sessionContext,
+					"Ordinary work stopped after a terminal error.",
+				);
 		},
 		consumeDecisionAbortSuppression,
 		restartLockCycle,

@@ -19,6 +19,7 @@ import type {
 	JudgmentService,
 } from "../src/judgment-client.js";
 import {
+	buildTaskUnlockReviewRequest,
 	buildUnlockReviewProjection,
 	buildUnlockReviewRequest,
 	discoverUnlockReviewService,
@@ -26,7 +27,90 @@ import {
 	runUnlockReview,
 	UNLOCK_REVIEW_PROJECTION_VERSION,
 	UNLOCK_REVIEW_QUESTION_ID,
+	type UnlockReviewProjection,
 } from "../src/unlock-review.js";
+
+test("task review preserves scope evidence without exporting unrelated old replies", () => {
+	const projection: UnlockReviewProjection = {
+		projectionVersion: UNLOCK_REVIEW_PROJECTION_VERSION,
+		gaps: [],
+		sourceHeadId: "proof",
+		compactionBoundaryId: null,
+		rows: [
+			{
+				index: 0,
+				kind: "user" as const,
+				entryId: "constraint",
+				text: "Do not publish yet.",
+			},
+			{
+				index: 1,
+				kind: "assistant" as const,
+				entryId: "unrelated",
+				text: "Unrelated reply.",
+			},
+			{
+				index: 2,
+				kind: "user" as const,
+				entryId: "request",
+				text: "Verify CI and main.",
+			},
+			{
+				index: 3,
+				kind: "tool" as const,
+				entryId: "proof",
+				text: "gh run view returned",
+				status: "returned" as const,
+			},
+		],
+	};
+	const candidate = {
+		action: "unlock" as const,
+		reasonType: "JOB_DONE",
+		reason: "CI passed.",
+	};
+	const task = {
+		authorityEntryIds: ["request"],
+		outstandingBefore: ["Verify CI", "Verify main"],
+		remainingClaim: [],
+		evidenceEntryIds: ["proof"],
+		proposedCoverage: [{ deliverable: "Verify CI", entryId: "proof" }],
+	};
+	const request = buildTaskUnlockReviewRequest(projection, candidate, task);
+	assert.ok(request);
+	const state = JSON.stringify(request.state);
+	assert.match(state, /Verify main/);
+	assert.match(state, /Do not publish yet/);
+	assert.match(state, /gh run view returned/);
+	assert.doesNotMatch(state, /Unrelated reply/);
+	assert.equal(
+		buildTaskUnlockReviewRequest(projection, candidate, {
+			...task,
+			evidenceEntryIds: ["discarded"],
+		}),
+		null,
+	);
+	assert.equal(
+		buildTaskUnlockReviewRequest(projection, candidate, {
+			...task,
+			authorityEntryIds: ["discarded"],
+		}),
+		null,
+	);
+	const long = {
+		...projection,
+		rows: [
+			...projection.rows,
+			{
+				index: 4,
+				kind: "assistant" as const,
+				entryId: "wide",
+				text: "a".repeat(100_000),
+			},
+		],
+	};
+	assert.equal(buildTaskUnlockReviewRequest(long, candidate, task), null);
+});
 
 async function fixture(
 	t: TestContext,

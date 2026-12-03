@@ -16,6 +16,10 @@ import {
 	type ValidDecision,
 	validateDecisionArguments,
 } from "./decision-protocol.js";
+import {
+	parseTaskAssessment,
+	type TaskAssessment,
+} from "./implicit-task-assessment.js";
 
 /**
  * Continue's policy adapter over the shared private inquiry core
@@ -70,7 +74,11 @@ export interface PrivateDecisionProgress {
 }
 
 /** Terminal result of one logical private decision. */
-export type PrivateDecisionResult = PrivateInquiryResult<ValidDecision>;
+export type PrivateDecisionCandidate = ValidDecision & {
+	readonly taskAssessment?: TaskAssessment;
+};
+export type PrivateDecisionResult =
+	PrivateInquiryResult<PrivateDecisionCandidate>;
 
 /**
  * Truthful availability of the exact failed child's retained native JSONL,
@@ -85,6 +93,7 @@ export interface PrivateDecisionOptions {
 	readonly fork: Omit<PrivateForkInput, "agentDir" | "resultFile">;
 	readonly reasonTypes: readonly string[];
 	readonly continueReasonTypes: readonly string[];
+	readonly assessImplicitTask?: boolean;
 	/** Cancellation signal for the whole logical decision. */
 	readonly signal?: AbortSignal;
 	/**
@@ -120,7 +129,9 @@ export interface PrivateDecisionOptions {
 	 * feedback opens the one reconsideration inquiry; `undefined` releases
 	 * the original candidate.
 	 */
-	readonly review?: (decision: ValidDecision) => Promise<string | undefined>;
+	readonly review?: (
+		decision: PrivateDecisionCandidate,
+	) => Promise<string | undefined>;
 	/**
 	 * Optional safe per-response audit; receives a copy of the candidate.
 	 * A throwing callback is swallowed: it must never add model requests or
@@ -148,10 +159,31 @@ export interface PrivateDecisionOptions {
 export function runPrivateDecision(
 	options: PrivateDecisionOptions,
 ): Promise<PrivateDecisionResult> {
-	const { reasonTypes, continueReasonTypes, review, onProgress, ...rest } =
-		options;
-	return runPrivateInquiry<ValidDecision>({
+	const {
+		reasonTypes,
+		continueReasonTypes,
+		assessImplicitTask,
+		review,
+		onProgress,
+		onResponse,
+		...rest
+	} = options;
+	return runPrivateInquiry<PrivateDecisionCandidate>({
 		...rest,
+		...(onResponse === undefined
+			? {}
+			: {
+					onResponse(observation) {
+						if (observation.outcome.kind !== "valid")
+							return onResponse(observation);
+						const { taskAssessment: _taskAssessment, ...decision } =
+							observation.outcome.decision;
+						onResponse({
+							...observation,
+							outcome: { kind: "valid", decision },
+						});
+					},
+				}),
 		...(onProgress === undefined
 			? {}
 			: {
@@ -186,15 +218,23 @@ export function runPrivateDecision(
 				continueReasonTypes,
 				true,
 			);
-			return validation.valid
-				? { valid: true, value: validation.decision }
-				: validation;
+			if (!validation.valid) return validation;
+			const taskAssessment = assessImplicitTask
+				? parseTaskAssessment(payload)
+				: null;
+			return {
+				valid: true,
+				value:
+					taskAssessment === null
+						? validation.decision
+						: { ...validation.decision, taskAssessment },
+			};
 		},
 		// Review is unlock-only Continue policy; continue is never reviewed.
 		...(review === undefined
 			? {}
 			: {
-					review: (decision: ValidDecision) =>
+					review: (decision: PrivateDecisionCandidate) =>
 						decision.kind === "unlock"
 							? review(decision)
 							: Promise.resolve(undefined),

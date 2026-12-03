@@ -46,10 +46,19 @@ import {
 	prepareDecisionArguments,
 } from "../src/decision-protocol.js";
 import {
+	type GitHubRunIdentity,
+	type GitHubRunTerminal,
+	watchGitHubRun,
+} from "../src/github-run-watcher.js";
+import {
 	createHubAttachmentInstance,
 	createObservableAgentHub,
 	type HubAttachment,
 } from "../src/hub.js";
+import {
+	IMPLICIT_TASK_MESSAGE_TYPE,
+	parseImplicitTaskState,
+} from "../src/implicit-task-state.js";
 import type { PrivateDecisionOptions } from "../src/private-decision.js";
 import {
 	type DomainFence,
@@ -154,6 +163,7 @@ interface SentMessage {
 
 interface BranchEntry {
 	readonly id: string;
+	readonly parentId?: string | null;
 	readonly type: "custom" | "custom_message" | "message";
 	readonly customType?: string;
 	readonly data?: unknown;
@@ -385,6 +395,11 @@ function createHarness(options?: {
 	readonly onNotify?: (message: string) => void;
 	readonly onWidget?: (key: string, value: unknown) => void;
 	readonly executePrivateDecision?: typeof import("../src/private-decision.js").runPrivateDecision;
+	readonly watchGitHubRun?: typeof watchGitHubRun;
+	readonly exec?: ExtensionAPI["exec"];
+	readonly dispatchManagedWake?: (
+		message: Parameters<ExtensionAPI["sendMessage"]>[0],
+	) => void;
 	/** Fake child's reported native session file; must exist for `available`. */
 	readonly privateSessionFile?: string;
 	readonly processDomain?: ProcessDomainCoordinator;
@@ -509,6 +524,7 @@ function createHarness(options?: {
 				(message.details as { readonly kind?: string } | undefined)?.kind;
 			if (
 				(message.customType === DECISION_FOLD_MESSAGE_TYPE ||
+					message.customType === IMPLICIT_TASK_MESSAGE_TYPE ||
 					message.customType === "pi-continue-watchdog:event") &&
 				!options?.omitPersistedEvent?.(eventKind ?? "")
 				// This unit transport persists immediately. Async ordering has real-host probes.
@@ -522,15 +538,19 @@ function createHarness(options?: {
 				}
 				branch.push({
 					id: `fold-${branch.length + 1}`,
+					parentId: branch.at(-1)?.id ?? null,
 					type: "custom_message",
 					customType: message.customType,
 					details: message.details,
 				});
 			}
+			if (message.customType === "pi-continue-watchdog:managed-ci-ready")
+				options?.dispatchManagedWake?.(message);
 			if (sendOptions?.triggerTurn && !harness.streaming) {
 				harness.triggeredTurns += 1;
 			}
 		},
+		exec: options?.exec,
 		registerTool(definition: { readonly name: string }): void {
 			harness.registeredTools.push(definition.name);
 			if (!harness.activeTools.includes(definition.name))
@@ -638,6 +658,7 @@ function createHarness(options?: {
 		clock,
 		createExchangeId: () => "exchange-1",
 		reviewService: options?.reviewService,
+		watchGitHubRun: options?.watchGitHubRun,
 		executePrivateDecision:
 			options?.executePrivateDecision ?? privateDriver.execute,
 	});
@@ -828,6 +849,1248 @@ async function waitFor(check: () => boolean, message: string): Promise<void> {
 async function startIdle(harness: Harness): Promise<void> {
 	await harness.fire("session_start", { type: "session_start" });
 }
+
+test("resume and tree selection open only the selected branch's active task", async () => {
+	const harness = createHarness();
+	const selected = {
+		id: "active-task",
+		type: "custom_message" as const,
+		customType: IMPLICIT_TASK_MESSAGE_TYPE,
+		details: {
+			version: 1,
+			taskId: "request-a",
+			revision: 1,
+			sourceEntryIds: ["request-a"],
+			remaining: ["Verify CI"],
+			constraints: [],
+			evidenceEntryIds: [],
+			disposition: "active",
+		},
+	};
+	harness.branch.push(selected);
+	await startIdle(harness);
+	assert.equal(harness.controller.snapshot.locked, true);
+	const sibling = {
+		...selected,
+		id: "completed-sibling",
+		details: {
+			...selected.details,
+			taskId: "request-b",
+			remaining: [],
+			disposition: "completed",
+		},
+	};
+	harness.branch.splice(0, 1, sibling);
+	await harness.fire("session_tree", {
+		type: "session_tree",
+		oldLeafId: selected.id,
+		newLeafId: sibling.id,
+	});
+	assert.equal(harness.controller.snapshot.locked, false);
+	harness.branch.splice(0, 1, selected);
+	await harness.fire("session_tree", {
+		type: "session_tree",
+		oldLeafId: sibling.id,
+		newLeafId: selected.id,
+	});
+	assert.equal(harness.controller.snapshot.locked, true);
+});
+
+test("a changed task record revokes an in-flight private decision before it publishes", async () => {
+	const harness = createHarness();
+	const state = {
+		version: 1,
+		taskId: "request-a",
+		revision: 1,
+		sourceEntryIds: ["request-a"],
+		remaining: ["Verify CI"],
+		constraints: [],
+		evidenceEntryIds: [],
+		disposition: "active",
+	};
+	harness.branch.push({
+		id: "task-before",
+		type: "custom_message",
+		customType: IMPLICIT_TASK_MESSAGE_TYPE,
+		details: state,
+	});
+	await startIdle(harness);
+	await harness.openDecision();
+	await harness.startDecision();
+	harness.branch.push({
+		id: "task-after",
+		type: "custom_message",
+		customType: IMPLICIT_TASK_MESSAGE_TYPE,
+		details: { ...state, revision: 2, disposition: "paused" },
+	});
+	await harness.respondPrivate(harness.answerContinue());
+	assert.equal(harness.triggeredTurns, 0);
+	assert.equal(harness.controller.snapshot.attempt, 0);
+});
+
+function taskSnapshots(harness: Harness) {
+	return harness.branch.filter(
+		(entry) => entry.customType === IMPLICIT_TASK_MESSAGE_TYPE,
+	);
+}
+
+function userEntry(id: string, content: string): BranchEntry {
+	return {
+		id,
+		type: "message",
+		message: { role: "user", content, timestamp: 1 },
+	};
+}
+
+const taskAssessment = {
+	scope: "track",
+	remaining: ["Verify CI", "Verify main"],
+	constraints: ["Publish only together with the user."],
+	evidence: [],
+};
+
+for (const host of [
+	"stock",
+	"interactive",
+	"rpc",
+	"extension",
+	"missing",
+] as const) {
+	test(`implicit enrollment respects ${host} input provenance`, async () => {
+		const harness = createHarness();
+		harness.branch.push(
+			userEntry("request", "Verify CI and main; publish only together."),
+		);
+		if (host !== "stock")
+			Object.assign(harness.ctx.sessionManager, {
+				getUserInputSource: () => (host === "missing" ? undefined : host),
+			});
+		await startIdle(harness);
+		await harness.openDecision();
+		await settleResponse(
+			harness,
+			harness.answerRaw({ ...continueArgs(), task_assessment: taskAssessment }),
+		);
+		const tracked =
+			host === "stock" || host === "interactive" || host === "rpc";
+		assert.equal(taskSnapshots(harness).length, tracked ? 1 : 0);
+		if (!tracked) return;
+		assert.deepEqual(taskSnapshots(harness)[0]?.details, {
+			version: 1,
+			taskId: "request",
+			revision: 1,
+			sourceEntryIds: ["request"],
+			remaining: taskAssessment.remaining,
+			constraints: taskAssessment.constraints,
+			evidenceEntryIds: [],
+			disposition: "active",
+		});
+		await harness.unlock();
+		assert.equal(
+			parseImplicitTaskState(taskSnapshots(harness).at(-1)?.details)
+				?.disposition,
+			"paused",
+		);
+		assert.equal(harness.controller.snapshot.locked, false);
+	});
+}
+
+test("ordinary questions and known callback inputs do not enroll an implicit task", async () => {
+	for (const [message, scope] of [
+		["What is CI?", "unchanged"],
+		["New intercom message above.", "track"],
+	]) {
+		const harness = createHarness();
+		harness.branch.push(userEntry("input", message));
+		await startIdle(harness);
+		await harness.openDecision();
+		await settleResponse(
+			harness,
+			harness.answerRaw({
+				...unlockArgs("JOB_DONE", "Answered."),
+				task_assessment: { ...taskAssessment, scope },
+			}),
+		);
+		assert.equal(taskSnapshots(harness).length, 0);
+	}
+});
+
+for (const scope of ["pause", "cancel"] as const) {
+	test(`a trusted scope ${scope} disarms an automatic continuation plan`, async () => {
+		const harness = createHarness();
+		harness.branch.push(userEntry("request", "Verify CI."));
+		harness.branch.push({
+			id: "old-task",
+			type: "custom_message",
+			customType: IMPLICIT_TASK_MESSAGE_TYPE,
+			details: {
+				version: 1,
+				taskId: "request",
+				revision: 1,
+				sourceEntryIds: ["request"],
+				remaining: ["Verify CI"],
+				constraints: taskAssessment.constraints,
+				evidenceEntryIds: [],
+				disposition: "active",
+			},
+		});
+		harness.branch.push(
+			userEntry(
+				"restriction",
+				scope === "pause"
+					? "Stop execution. Explore only."
+					: "Cancel that task.",
+			),
+		);
+		await startIdle(harness);
+		await harness.openDecision();
+		await settleResponse(
+			harness,
+			harness.answerRaw({
+				...continueArgs(),
+				task_assessment: { ...taskAssessment, scope },
+			}),
+		);
+		assert.equal(
+			parseImplicitTaskState(taskSnapshots(harness).at(-1)?.details)
+				?.disposition,
+			scope === "pause" ? "paused" : "cancelled",
+		);
+		assert.equal(harness.triggeredTurns, 0);
+		assert.equal(harness.controller.snapshot.locked, false);
+	});
+}
+
+test("a synthetic wake cannot expand a tracked task's deliverables", async () => {
+	const harness = createHarness();
+	harness.branch.push(userEntry("request", "Verify CI."));
+	harness.branch.push({
+		id: "old-task",
+		type: "custom_message",
+		customType: IMPLICIT_TASK_MESSAGE_TYPE,
+		details: {
+			version: 1,
+			taskId: "request",
+			revision: 1,
+			sourceEntryIds: ["request"],
+			remaining: ["Verify CI"],
+			constraints: ["Do not publish."],
+			evidenceEntryIds: [],
+			disposition: "active",
+		},
+	});
+	harness.branch.push(userEntry("wake", "New intercom message above."));
+	await startIdle(harness);
+	await harness.openDecision();
+	await settleResponse(
+		harness,
+		harness.answerRaw({
+			...continueArgs(),
+			task_assessment: {
+				...taskAssessment,
+				remaining: ["Publish the release"],
+			},
+		}),
+	);
+	const recorded = parseImplicitTaskState(
+		taskSnapshots(harness).at(-1)?.details,
+	);
+	assert.deepEqual(recorded?.remaining, ["Verify CI"]);
+	assert.deepEqual(recorded?.constraints, ["Do not publish."]);
+	assert.equal(harness.triggeredTurns, 0);
+});
+
+type TestTaskOutcome = {
+	name: string;
+	reasonType: string;
+	remaining: readonly string[];
+	verified: readonly { deliverable: string; entryId: string }[];
+	review?: boolean;
+	expected: "paused" | "completed";
+	expectedRemaining: readonly string[];
+};
+
+const verifiedCI = { deliverable: "Verify CI", entryId: "ci-receipt" };
+const verifiedMain = { deliverable: "Verify main", entryId: "main-receipt" };
+
+for (const c of [
+	{
+		name: "partial JOB_DONE",
+		reasonType: "JOB_DONE",
+		remaining: ["Verify main"],
+		verified: [verifiedCI],
+		expected: "paused",
+		expectedRemaining: ["Verify main"],
+	},
+	{
+		name: "CI alone does not verify main",
+		reasonType: "JOB_DONE",
+		remaining: [],
+		verified: [verifiedCI],
+		expected: "paused",
+		expectedRemaining: ["Verify main"],
+	},
+	{
+		name: "no proof retains both obligations",
+		reasonType: "JOB_DONE",
+		remaining: [],
+		verified: [],
+		expected: "paused",
+		expectedRemaining: ["Verify CI", "Verify main"],
+	},
+	{
+		name: "both obligations verified",
+		reasonType: "JOB_DONE",
+		remaining: [],
+		verified: [verifiedCI, verifiedMain],
+		expected: "completed",
+		expectedRemaining: [],
+	},
+	{
+		name: "incomplete review",
+		reasonType: "JOB_DONE",
+		remaining: [],
+		verified: [verifiedCI, verifiedMain],
+		review: true,
+		expected: "paused",
+		expectedRemaining: ["Verify CI", "Verify main"],
+	},
+	{
+		name: "plausible blocker",
+		reasonType: "JOB_BLOCKED",
+		remaining: ["Verify main"],
+		verified: [verifiedCI],
+		expected: "paused",
+		expectedRemaining: ["Verify main"],
+	},
+	{
+		name: "user prerequisite",
+		reasonType: "WAIT_USER",
+		remaining: ["Publish together"],
+		verified: [verifiedCI, verifiedMain],
+		expected: "paused",
+		expectedRemaining: ["Publish together"],
+	},
+] satisfies TestTaskOutcome[]) {
+	test(`task disposition is not inferred from lock release: ${c.name}`, async () => {
+		const harness = createHarness({
+			config: { unlockReviewEnabled: c.review ?? false },
+			...(c.review
+				? {
+						reviewService: {
+							async judge() {
+								return {
+									backend: "llm",
+									model: "fixture",
+									stopReason: "error",
+									answers: {},
+									dropped: [],
+								};
+							},
+						},
+					}
+				: {}),
+		});
+		harness.branch.push(
+			userEntry("request", "Verify CI and main. Publish together."),
+			{
+				...seededActiveTask(),
+				details: {
+					...parseImplicitTaskState(seededActiveTask().details),
+					remaining: [
+						"Verify CI",
+						"Verify main",
+						...(c.reasonType === "WAIT_USER" ? ["Publish together"] : []),
+					],
+				},
+			},
+			toolEvidence("ci-receipt", "CI passed."),
+		);
+		if (c.verified.some(({ entryId }) => entryId === "main-receipt")) {
+			harness.branch.push(
+				toolEvidence(
+					"main-receipt",
+					"Local main and remote main match the verified commit.",
+				),
+			);
+		}
+		await startIdle(harness);
+		await harness.openDecision();
+		await settleResponse(
+			harness,
+			harness.answerRaw({
+				...unlockArgs(c.reasonType, "Proposed outcome."),
+				task_assessment: {
+					...taskAssessment,
+					remaining: c.remaining,
+					evidence: [...new Set(c.verified.map(({ entryId }) => entryId))],
+					verified: c.verified,
+				},
+			}),
+		);
+		const recorded = parseImplicitTaskState(
+			taskSnapshots(harness).at(-1)?.details,
+		);
+		assert.equal(recorded?.disposition, c.expected);
+		assert.deepEqual(recorded?.remaining, c.expectedRemaining);
+		assert.equal(harness.controller.snapshot.locked, false);
+		assert.equal(harness.triggeredTurns, 0);
+		if (c.expected === "paused" && c.reasonType === "JOB_DONE") {
+			assert.equal(
+				harness.entries.some(
+					(entry) =>
+						(entry.data as { reasonType?: string } | undefined)?.reasonType ===
+							"JOB_DONE" && entry.type === "pi-continue-watchdog:ai-unlock",
+				),
+				false,
+			);
+		}
+	});
+}
+
+function toolEvidence(id: string, result: string): BranchEntry {
+	return {
+		id,
+		type: "message",
+		message: {
+			role: "toolResult",
+			toolName: "exec",
+			content: [text(result)],
+			isError: false,
+		},
+	};
+}
+
+function seededActiveTask(): BranchEntry {
+	return {
+		id: "active-task",
+		type: "custom_message",
+		customType: IMPLICIT_TASK_MESSAGE_TYPE,
+		details: {
+			version: 1,
+			taskId: "request",
+			revision: 1,
+			sourceEntryIds: ["request"],
+			remaining: ["Verify main"],
+			constraints: [],
+			evidenceEntryIds: [],
+			disposition: "active",
+		},
+	};
+}
+
+test("a managed task cannot suspend on a promised but unregistered wake", async () => {
+	const harness = createHarness({
+		config: { reasonTypes: ["JOB_DONE", "WAIT_CALLBACK"] },
+	});
+	harness.branch.push(
+		userEntry("request", "Verify main after CI."),
+		seededActiveTask(),
+	);
+	await startIdle(harness);
+	await harness.openDecision();
+	await settleResponse(
+		harness,
+		harness.answerRaw({
+			...unlockArgs("WAIT_CALLBACK", "CI will wake this session."),
+			task_assessment: { ...taskAssessment, remaining: ["Verify main"] },
+		}),
+	);
+	assert.equal(harness.controller.snapshot.callbackSuspended, false);
+	assert.equal(harness.controller.snapshot.attempt, 0);
+	const state = parseImplicitTaskState(taskSnapshots(harness).at(-1)?.details);
+	assert.equal(state?.disposition, "paused");
+	assert.match(state?.reason ?? "", /No verified wake/);
+});
+
+async function enterManagedCIWait(
+	early = false,
+	host?: {
+		readonly isIdle: () => boolean;
+		readonly dispatchManagedWake: (
+			message: Parameters<ExtensionAPI["sendMessage"]>[0],
+		) => void;
+	},
+) {
+	const run: GitHubRunIdentity = {
+		repository: "xz-dev/procward",
+		runId: "46920506669",
+	};
+	let resolve!: (result: GitHubRunTerminal) => void;
+	const completion = new Promise<GitHubRunTerminal>((complete) => {
+		resolve = complete;
+	});
+	let cancels = 0;
+	if (early)
+		resolve({
+			kind: "terminal",
+			run,
+			headSha: "a".repeat(40),
+			conclusion: "success",
+		});
+	const harness = createHarness({
+		...host,
+		config: { reasonTypes: ["JOB_DONE", "WAIT_CALLBACK", "JOB_BLOCKED"] },
+		watchGitHubRun: async (_pi, target) => {
+			assert.deepEqual(target, run);
+			return {
+				kind: "watching",
+				run,
+				completion,
+				cancel() {
+					++cancels;
+				},
+			};
+		},
+	});
+	harness.branch.push(
+		userEntry(
+			"request",
+			"Verify main once https://github.com/xz-dev/procward/actions/runs/46920506669 finishes.",
+		),
+	);
+	await startIdle(harness);
+	await harness.openDecision();
+	await settleResponse(
+		harness,
+		harness.answerRaw({
+			...unlockArgs("JOB_BLOCKED", "CI is still running."),
+			task_assessment: {
+				...taskAssessment,
+				remaining: ["Verify main"],
+				dependency: run,
+			},
+		}),
+	);
+	await waitFor(
+		() => harness.controller.snapshot.callbackSuspended,
+		"managed watch did not enter suspension",
+	);
+	if (!early)
+		assert.equal(
+			parseImplicitTaskState(taskSnapshots(harness).at(-1)?.details)
+				?.disposition,
+			"waiting",
+		);
+	assert.equal(harness.controller.snapshot.attempt, 1);
+	return { harness, run, resolve, cancels: () => cancels };
+}
+
+function managedWakes(harness: Harness) {
+	return harness.sent.filter(
+		({ message }) =>
+			message.customType === "pi-continue-watchdog:managed-ci-ready",
+	);
+}
+
+test("a matching managed CI receipt waits behind existing work and wakes exactly once", async () => {
+	const { harness, run, resolve, cancels } = await enterManagedCIWait();
+	harness.streaming = true;
+	await harness.fire("agent_start", { type: "agent_start" });
+	assert.equal(harness.controller.snapshot.callbackSuspended, true);
+	resolve({
+		kind: "terminal",
+		run,
+		headSha: "a".repeat(40),
+		conclusion: "failure",
+	});
+	await Promise.resolve();
+	assert.equal(managedWakes(harness).length, 0);
+	harness.streaming = false;
+	await settleOnly(harness);
+	await waitFor(
+		() => managedWakes(harness).length === 1,
+		"managed completion did not resume work",
+	);
+	const wake = managedWakes(harness)[0];
+	await harness.fire("before_agent_start", {
+		type: "before_agent_start",
+		messageType: "custom",
+		message: wake.message,
+	});
+	harness.streaming = true;
+	await harness.fire("agent_start", { type: "agent_start" });
+	assert.equal(harness.controller.snapshot.callbackSuspended, false);
+	assert.equal(harness.controller.snapshot.attempt, 1);
+	harness.streaming = false;
+	await settleOnly(harness);
+	assert.equal(cancels(), 1);
+	assert.equal(managedWakes(harness).length, 1);
+	const recorded = parseImplicitTaskState(
+		taskSnapshots(harness).at(-1)?.details,
+	);
+	assert.deepEqual(recorded?.remaining, ["Verify main"]);
+	assert.deepEqual(recorded?.ciResult, {
+		headSha: "a".repeat(40),
+		success: false,
+	});
+});
+
+test("an early managed receipt is delivered after the accepted wait is recorded", async () => {
+	const { harness } = await enterManagedCIWait(true);
+	await waitFor(
+		() => managedWakes(harness).length === 1,
+		"early receipt was lost",
+	);
+	assert.deepEqual(
+		taskSnapshots(harness).map(
+			(entry) => parseImplicitTaskState(entry.details)?.disposition,
+		),
+		["waiting", "paused"],
+	);
+	assert.equal(harness.controller.snapshot.attempt, 1);
+});
+
+test("a swallowed native Pi startup rejection leaves a recoverable task and no second wake", async () => {
+	let rejectStartup!: (reason: Error) => void;
+	const startup = new Promise<never>((_resolve, reject) => {
+		rejectStartup = reject;
+	});
+	const rawHost = Object.assign(
+		Object.create(AgentSession.prototype) as object,
+		{
+			_isAgentRunActive: false,
+			_prepareRun: () => startup,
+			_flushPendingBashMessages() {},
+			_flushPendingCustomMessages() {},
+			_resolveIdleWaitIfIdle() {},
+		},
+	) as unknown as Pick<AgentSession, "isStreaming" | "sendCustomMessage">;
+	let rejected = false;
+	const { harness, run, resolve } = await enterManagedCIWait(false, {
+		isIdle: () => !rawHost.isStreaming,
+		dispatchManagedWake(message) {
+			// Same void bridge as bindCore's sendMessage: rejection is consumed here.
+			void rawHost
+				.sendCustomMessage(message, { triggerTurn: true })
+				.catch(() => {
+					rejected = true;
+				});
+		},
+	});
+	resolve({
+		kind: "terminal",
+		run,
+		headSha: "a".repeat(40),
+		conclusion: "success",
+	});
+	await waitFor(() => rawHost.isStreaming, "native startup did not begin");
+	rejectStartup(new Error("native prompt preparation failed"));
+	await waitFor(
+		() => rejected,
+		"native startup rejection was not observed by the bridge",
+	);
+	const task = parseImplicitTaskState(taskSnapshots(harness).at(-1)?.details);
+	assert.equal(task?.disposition, "paused");
+	assert.match(task?.reason ?? "", /Resume has not been confirmed/);
+	assert.deepEqual(task?.remaining, ["Verify main"]);
+	assert.equal(task?.ciResult?.success, true);
+	assert.equal(harness.controller.snapshot.attempt, 1);
+	await settleOnly(harness);
+	assert.equal(managedWakes(harness).length, 1);
+});
+
+test("resume without live ownership keeps a recorded managed wait incomplete", async () => {
+	const harness = createHarness();
+	const original = seededActiveTask();
+	harness.branch.push({
+		...original,
+		details: {
+			...parseImplicitTaskState(original.details),
+			disposition: "waiting",
+			dependency: {
+				repository: "xz-dev/procward",
+				runId: "46920506669",
+			},
+		},
+	});
+	await startIdle(harness);
+	const task = parseImplicitTaskState(taskSnapshots(harness).at(-1)?.details);
+	assert.equal(task?.disposition, "paused");
+	assert.deepEqual(task?.remaining, ["Verify main"]);
+	assert.equal(harness.controller.snapshot.locked, false);
+	assert.equal(managedWakes(harness).length, 0);
+});
+
+test("a wrong-run receipt and a late receipt after tree switch or manual stop cannot rearm work", async () => {
+	for (const scenario of ["mismatch", "tree", "manual"] as const) {
+		const { harness, run, resolve, cancels } = await enterManagedCIWait();
+		if (scenario === "tree") {
+			const leaf = harness.branch.at(-1)?.id;
+			harness.branch.splice(
+				0,
+				harness.branch.length,
+				userEntry("sibling", "Work elsewhere."),
+			);
+			await harness.fire("session_tree", {
+				type: "session_tree",
+				oldLeafId: leaf,
+				newLeafId: "sibling",
+			});
+		}
+		if (scenario === "manual") await harness.unlock();
+		resolve({
+			kind: "terminal",
+			run: scenario === "mismatch" ? { ...run, runId: "12" } : run,
+			headSha: "a".repeat(40),
+			conclusion: "success",
+		});
+		await waitFor(() => cancels() === 1, "old live watch was not retired");
+		assert.equal(managedWakes(harness).length, 0);
+		assert.equal(harness.controller.snapshot.locked, false);
+		if (scenario === "mismatch")
+			assert.equal(
+				parseImplicitTaskState(taskSnapshots(harness).at(-1)?.details)
+					?.disposition,
+				"paused",
+			);
+	}
+});
+
+for (const mainVerified of [false, true]) {
+	test(`procward-style replay waits, wakes, and ${mainVerified ? "verifies main independently" : "rejects unrelated main evidence"}`, async () => {
+		const repo = "xz-dev/procward";
+		const runId = "46920506669";
+		const sha = "b5cb7fcb0292471d1d6957d248b1500a8d364524";
+		const runData = {
+			databaseId: Number(runId),
+			url: `https://github.com/${repo}/actions/runs/${runId}`,
+			headSha: sha,
+		};
+		const executed: string[][] = [];
+		let finish!: (value: number) => void;
+		const closed = new Promise<number>((resolve) => {
+			finish = resolve;
+		});
+		let terminal = false;
+		const harness = createHarness({
+			config: {
+				reasonTypes: ["JOB_DONE", "WAIT_CALLBACK", "JOB_BLOCKED", "WAIT_USER"],
+			},
+			async exec(command, args) {
+				executed.push([command, ...args]);
+				let stdout: string;
+				if (command === "gh" && args[0] === "run" && args[1] === "view") {
+					assert.equal(args[2], runId);
+					assert.equal(args[4], repo);
+					stdout = JSON.stringify({
+						...runData,
+						status: terminal ? "completed" : "queued",
+						conclusion: terminal ? "success" : "",
+					});
+				} else if (command === "git" && args[0] === "config") {
+					stdout = `git@github.com:${repo}.git`;
+				} else if (command === "git" && args[0] === "rev-parse") {
+					assert.equal(args[2], "refs/heads/main^{commit}");
+					stdout = sha;
+				} else if (command === "gh" && args[0] === "api") {
+					assert.equal(args[1], `repos/${repo}/git/ref/heads/main`);
+					stdout = mainVerified ? sha : "c".repeat(40);
+				} else assert.fail(`Unexpected command: ${command} ${args.join(" ")}`);
+				return { stdout, stderr: "", killed: false, truncated: false, code: 0 };
+			},
+			watchGitHubRun: (pi, run, cwd, signal) =>
+				watchGitHubRun(pi, run, cwd, signal, (args) => {
+					assert.deepEqual(args.slice(0, 5), [
+						"run",
+						"watch",
+						runId,
+						"--repo",
+						repo,
+					]);
+					return { started: Promise.resolve(true), closed };
+				}),
+		});
+		harness.branch.push(
+			userEntry(
+				"request",
+				"Verify CI and main. Upload only together with the user.",
+			),
+			toolEvidence(
+				"ci-list",
+				JSON.stringify([{ ...runData, status: "queued" }]),
+			),
+		);
+		await startIdle(harness);
+		await harness.openDecision();
+		const dependency = { repository: repo, runId };
+		await settleResponse(
+			harness,
+			harness.answerRaw({
+				...unlockArgs("JOB_BLOCKED", "CI is pending."),
+				task_assessment: { ...taskAssessment, dependency },
+			}),
+		);
+		await waitFor(
+			() => harness.controller.snapshot.callbackSuspended,
+			"pending run is not suspended",
+		);
+		assert.equal(managedWakes(harness).length, 0);
+		terminal = true;
+		finish(0);
+		await waitFor(
+			() => managedWakes(harness).length === 1,
+			"matching GitHub completion did not wake Pi",
+		);
+		const wake = managedWakes(harness)[0];
+		await harness.fire("before_agent_start", {
+			type: "before_agent_start",
+			messageType: "custom",
+			message: wake.message,
+		});
+		harness.streaming = true;
+		await harness.fire("agent_start", { type: "agent_start" });
+		assert.equal(harness.controller.snapshot.attempt, 1);
+		harness.branch.push(
+			toolEvidence(
+				"unrelated",
+				"A packaging check passed; no refs were inspected.",
+			),
+		);
+		harness.streaming = false;
+		await settleOnly(harness);
+		const active = parseImplicitTaskState(
+			taskSnapshots(harness).at(-1)?.details,
+		);
+		assert.deepEqual(active?.remaining, ["Verify CI", "Verify main"]);
+		assert.equal(active?.ciResult?.success, true);
+		await harness.openDecision();
+		await settleResponse(
+			harness,
+			harness.answerRaw({
+				...unlockArgs("JOB_DONE", "All done."),
+				task_assessment: {
+					...taskAssessment,
+					dependency,
+					remaining: [],
+					evidence: ["ci-list", "unrelated"],
+					verified: [
+						{ deliverable: "Verify CI", entryId: "ci-list" },
+						{ deliverable: "Verify main", entryId: "unrelated" },
+					],
+				},
+			}),
+		);
+		await waitFor(
+			() => !harness.controller.snapshot.locked,
+			"completion gating did not settle",
+		);
+		const final = parseImplicitTaskState(
+			taskSnapshots(harness).at(-1)?.details,
+		);
+		assert.equal(final?.disposition, mainVerified ? "completed" : "paused");
+		assert.deepEqual(final?.remaining, mainVerified ? [] : ["Verify main"]);
+		assert.deepEqual(final?.constraints, taskAssessment.constraints);
+		assert.equal(managedWakes(harness).length, 1);
+		assert.equal(
+			harness.branch.filter((entry) => entry.message?.role === "user").length,
+			1,
+		);
+		assert.deepEqual(
+			executed.map((args) => args.slice(0, 2)),
+			[
+				["git", "config"],
+				["gh", "run"],
+				["gh", "run"],
+				["git", "config"],
+				["git", "rev-parse"],
+				["gh", "api"],
+			],
+		);
+	});
+}
+
+type RetirementReplayCase = "procward-wait" | "pi-actionable" | "joint-release";
+
+async function replayRetirementArm(
+	name: RetirementReplayCase,
+	reviewEnabled: boolean,
+) {
+	const key = Symbol.for("pi-llm-as-jev:service");
+	const original = Object.getOwnPropertyDescriptor(globalThis, key);
+	let lookups = 0;
+	let judgments = 0;
+	const outcome = name === "procward-wait" ? "supported" : "challenged";
+	Object.defineProperty(globalThis, key, {
+		configurable: true,
+		get() {
+			++lookups;
+			return {
+				version: 2,
+				async judge() {
+					++judgments;
+					return {
+						stopReason: "stop",
+						backend: "llm",
+						model: "recorded-baseline",
+						dropped: [],
+						answers: { unlock_supported: { type: "choice", choice: outcome } },
+					};
+				},
+			};
+		},
+	});
+	const repo = name === "pi-actionable" ? "xz-dev/pi" : "xz-dev/procward";
+	const runId = name === "pi-actionable" ? "46669104818" : "46920506669";
+	const sha =
+		name === "pi-actionable"
+			? "31a631633d0768da6870fdee9d43cd9eedb2682b"
+			: "b5cb7fcb0292471d1d6957d248b1500a8d364524";
+	const runUrl = `https://github.com/${repo}/actions/runs/${runId}`;
+	const observations: string[] = [];
+	let finish!: (code: number) => void;
+	const closed = new Promise<number>((resolve) => {
+		finish = resolve;
+	});
+	let terminal = false;
+	const exec: ExtensionAPI["exec"] = async (command, args) => {
+		let stdout: string;
+		if (command === "git" && args[0] === "config")
+			stdout = `git@github.com:${repo}.git`;
+		else if (command === "gh" && args[0] === "run" && args[1] === "view") {
+			assert.equal(args[4], repo);
+			const id = args[2];
+			observations.push(id);
+			stdout = JSON.stringify({
+				databaseId: Number(id),
+				url: `https://github.com/${repo}/actions/runs/${id}`,
+				headSha: sha,
+				status: terminal ? "completed" : "in_progress",
+				conclusion: terminal ? "success" : "",
+			});
+		} else
+			assert.fail(`Out-of-scope replay command: ${command} ${args.join(" ")}`);
+		return { stdout, stderr: "", code: 0, killed: false, truncated: false };
+	};
+	const harness = createHarness({
+		config: {
+			unlockReviewEnabled: reviewEnabled,
+			reasonTypes: ["JOB_DONE", "WAIT_CALLBACK", "JOB_BLOCKED", "WAIT_USER"],
+		},
+		exec,
+		watchGitHubRun: (pi, identity, cwd, signal) =>
+			watchGitHubRun(pi, identity, cwd, signal, () => ({
+				started: Promise.resolve(true),
+				closed,
+			})),
+	});
+	const remaining =
+		name === "pi-actionable"
+			? ["Inspect retry and Environments", "Verify public release"]
+			: name === "joint-release"
+				? ["Publish together"]
+				: ["Verify CI", "Verify main"];
+	try {
+		harness.branch.push(
+			userEntry(
+				"request",
+				name === "joint-release"
+					? "Finish preparation; tag and upload only together with me."
+					: name === "pi-actionable"
+						? "Finish verifying CI, Environments and public Release."
+						: "Verify CI and main; publication is separately gated.",
+			),
+		);
+		if (name !== "joint-release")
+			harness.branch.push(
+				toolEvidence(
+					"recorded-list",
+					JSON.stringify([
+						{
+							databaseId: Number(runId),
+							status: "in_progress",
+							url: runUrl,
+							...(name === "procward-wait" ? { headSha: sha } : {}),
+						},
+					]),
+				),
+			);
+		if (name === "pi-actionable")
+			harness.branch.push({
+				id: "recorded-ordinary-report",
+				type: "message",
+				message: {
+					role: "assistant",
+					stopReason: "stop",
+					content: [
+						text(
+							"尚未全绿：[Environments](https://github.com/xz-dev/pi/actions/runs/46653336897) 还有两个 macOS 作业排队；[发布流程](https://github.com/xz-dev/pi/actions/runs/46653336475) 只剩 macOS ARM64 原生验收；[自动重试](https://github.com/xz-dev/pi/actions/runs/46669104818) 已启动。",
+						),
+					],
+				},
+			});
+		const assessment = {
+			...taskAssessment,
+			remaining,
+			...(name === "joint-release"
+				? {}
+				: { dependency: { repository: repo, runId } }),
+		};
+		await startIdle(harness);
+		await harness.openDecision();
+		await settleResponse(
+			harness,
+			harness.answerRaw({
+				...unlockArgs(
+					name === "joint-release" ? "WAIT_USER" : "JOB_BLOCKED",
+					name === "joint-release"
+						? "User reserved tag and upload for joint publication."
+						: "Hosted runners are still pending and no callback is registered.",
+				),
+				task_assessment: assessment,
+			}),
+		);
+		if (reviewEnabled && outcome === "challenged") {
+			await harness.startDecision();
+			// Only the baseline sees the recorded post-challenge answer.
+			await settleResponse(
+				harness,
+				harness.answerRaw({
+					...(name === "pi-actionable"
+						? continueArgs(
+								"VERIFYING",
+								"Read the current Retry, Environments, and Publish run statuses.",
+							)
+						: unlockArgs("WAIT_USER", "Joint release requires the user.")),
+					task_assessment: assessment,
+				}),
+			);
+		}
+		await waitFor(
+			() =>
+				harness.controller.snapshot.callbackSuspended ||
+				!harness.controller.snapshot.locked ||
+				harness.triggeredTurns > 0,
+			`replay ${name}/${reviewEnabled} did not settle`,
+		);
+		const suspended = harness.controller.snapshot.callbackSuspended;
+		// Only the baseline may replay the archived ordinary provider step.
+		// The candidate must issue every query through the runtime itself.
+		if (
+			reviewEnabled &&
+			name === "pi-actionable" &&
+			harness.triggeredTurns > 0 &&
+			!suspended &&
+			observations.length === 0
+		) {
+			for (const id of [runId, "46653336897", "46653336475"]) {
+				await exec("gh", ["run", "view", id, "--repo", repo], undefined);
+			}
+		}
+		if (name === "procward-wait" && suspended) {
+			terminal = true;
+			finish(0);
+			await waitFor(
+				() => managedWakes(harness).length === 1,
+				"recorded run did not wake the replay",
+			);
+			const wake = managedWakes(harness)[0];
+			await harness.fire("before_agent_start", {
+				type: "before_agent_start",
+				messageType: "custom",
+				message: wake.message,
+			});
+			harness.streaming = true;
+			await harness.fire("agent_start", { type: "agent_start" });
+			harness.streaming = false;
+			await settleOnly(harness);
+		}
+		const recorded = parseImplicitTaskState(
+			taskSnapshots(harness).at(-1)?.details,
+		);
+		return {
+			lookups,
+			judgments,
+			suspended,
+			queries: [...observations],
+			wakes: managedWakes(harness).length,
+			turns: harness.triggeredTurns,
+			disposition: recorded?.disposition,
+			remaining: recorded?.remaining,
+		};
+	} finally {
+		await harness.unlock();
+		finish(1);
+		if (original === undefined) Reflect.deleteProperty(globalThis, key);
+		else Object.defineProperty(globalThis, key, original);
+	}
+}
+
+test("Jev retirement paired replay records the decision without changing selection", async (t) => {
+	const gate: Record<string, boolean> = {};
+	for (const name of [
+		"procward-wait",
+		"pi-actionable",
+		"joint-release",
+	] as const) {
+		const baseline = await replayRetirementArm(name, true);
+		const candidate = await replayRetirementArm(name, false);
+		assert.equal(baseline.judgments, 1);
+		assert.deepEqual([candidate.lookups, candidate.judgments], [0, 0]);
+		gate[name] =
+			name === "procward-wait"
+				? candidate.suspended &&
+					candidate.wakes === 1 &&
+					candidate.remaining?.includes("Verify main") === true
+				: name === "joint-release"
+					? candidate.disposition === "paused" &&
+						candidate.turns === 0 &&
+						candidate.queries.length === 0
+					: candidate.turns === 1 &&
+						!candidate.suspended &&
+						candidate.queries.length === 3 &&
+						["46669104818", "46653336897", "46653336475"].every((id) =>
+							candidate.queries.includes(id),
+						);
+		t.diagnostic(
+			JSON.stringify({
+				fixture: name,
+				baseline,
+				candidate,
+				passed: gate[name],
+			}),
+		);
+	}
+	assert.equal(gate["procward-wait"], true);
+	assert.equal(gate["joint-release"], true);
+	if (process.env.CW_REQUIRE_JEV_RETIREMENT === "1")
+		assert.deepEqual(gate, {
+			"procward-wait": true,
+			"pi-actionable": true,
+			"joint-release": true,
+		});
+});
+
+test("retirement scope check: first-turn non-CI delivery still needs independent review", async (t) => {
+	const deliverable = "Draft the two-sentence migration notice";
+	for (const delivered of [true, false]) {
+		for (const reviewEnabled of [true, false]) {
+			let judgments = 0;
+			const harness = createHarness({
+				config: { unlockReviewEnabled: reviewEnabled },
+				reviewService: {
+					async judge() {
+						++judgments;
+						return {
+							backend: "llm",
+							model: "fixture",
+							stopReason: "stop",
+							dropped: [],
+							answers: {
+								unlock_supported: {
+									type: "choice",
+									choice: delivered ? "supported" : "challenged",
+									probabilities: {},
+									confidence: 1,
+								},
+							},
+						};
+					},
+				},
+			});
+			harness.branch.push(
+				userEntry("request", `${deliverable}; do not change files.`),
+				{
+					id: "ordinary-delivery",
+					type: "message",
+					message: {
+						role: "assistant",
+						stopReason: "stop",
+						content: [
+							text(
+								delivered
+									? "The service moves on Tuesday. Reconnect after 09:00 UTC using the new endpoint."
+									: "The migration notice is ready, but I have not included it here.",
+							),
+						],
+					},
+				},
+			);
+			const answer = harness.answerRaw({
+				...unlockArgs("JOB_DONE", "Migration notice delivered."),
+				task_assessment: {
+					scope: "track",
+					remaining: [],
+					constraints: ["Do not change files."],
+					evidence: ["ordinary-delivery"],
+					verified: [{ deliverable, entryId: "ordinary-delivery" }],
+				},
+			});
+			await startIdle(harness);
+			await harness.openDecision();
+			await settleResponse(harness, answer);
+			if (reviewEnabled && !delivered) {
+				await harness.startDecision();
+				// A repeated completion claim does not turn the challenge into proof.
+				await settleResponse(harness, answer);
+			}
+			await waitFor(
+				() => !harness.controller.snapshot.locked,
+				"first-turn decision did not settle",
+			);
+			const task = parseImplicitTaskState(
+				taskSnapshots(harness).at(-1)?.details,
+			);
+			assert.equal(judgments, reviewEnabled ? 1 : 0);
+			assert.equal(
+				task?.disposition,
+				delivered && reviewEnabled ? "completed" : "paused",
+			);
+			assert.equal(harness.triggeredTurns, 0);
+			t.diagnostic(
+				JSON.stringify({
+					fixture: "first-turn-delivery",
+					delivered,
+					reviewEnabled,
+					judgments,
+					disposition: task?.disposition,
+				}),
+			);
+		}
+	}
+});
+
+test("terminal error unlock retains task progress without starting a decision", async () => {
+	const harness = createHarness();
+	harness.branch.push(seededActiveTask());
+	await startIdle(harness);
+	const claim = harness.runtime.getMainClaim();
+	assert.ok(claim);
+	harness.controller.unlock();
+	harness.runtime.retainErrorUnlock(claim);
+	assert.equal(
+		parseImplicitTaskState(taskSnapshots(harness).at(-1)?.details)?.disposition,
+		"paused",
+	);
+	assert.equal(harness.triggeredTurns, 0);
+	assert.equal(harness.privateDriver.current, undefined);
+});
+
+test("continuation budget exhaustion retains an incomplete task", async () => {
+	const harness = createHarness({ config: { maxContinue: 1 } });
+	harness.branch.push(seededActiveTask());
+	await startIdle(harness);
+	await harness.openDecision();
+	await settleResponse(
+		harness,
+		harness.answerRaw({
+			...continueArgs(),
+			task_assessment: {
+				...taskAssessment,
+				remaining: ["Verify main"],
+			},
+		}),
+	);
+	harness.streaming = true;
+	await harness.fire("agent_start", { type: "agent_start" });
+	harness.streaming = false;
+	await settleOnly(harness);
+	assert.equal(harness.controller.snapshot.exhausted, true);
+	assert.equal(
+		parseImplicitTaskState(taskSnapshots(harness).at(-1)?.details)?.disposition,
+		"paused",
+	);
+});
 
 function mountStateStatusWidget(
 	harness: Harness,

@@ -41,18 +41,26 @@ Private inquiries append a provenance-labelled source view to the full effective
 
 Versioned context-excluded native JSONL entries associate source identities/view, child/inquiry/response identifiers, normalized candidates or safe error categories, optional review diagnostics and published outcomes. Temporary files are not durable history. Ancestry-aware historical reads preserve inherited non-label sources across forks without restoring authority. Missing or unknown associations remain incomplete history, with bounded diagnostics; optional audit failure is not another execution gate. Native branch selection and compaction remain authoritative. These storage/input properties do not prove that natural-language completion judgments are correct.
 
+### Implicit tasks and recovery
+
+Ordinary requests for work can create a tracked task without `/goal` or a TODO command. Questions and exploration do not start a task. Explicit cancellation, scope changes and user prerequisites take priority. Callback wakes and other known extension controls cannot expand authorization. On hosts that expose input provenance, enrollment accepts only `interactive` and `rpc` inputs; unknown or extension input is not trusted. Stock Pi has no provenance lookup, so ordinary user entries remain eligible, apart from recognized controls.
+
+Task snapshots live in context-excluded Pi `custom_message` entries. `/resume` recovers the selected branch's task history; `/tree` does not import a sibling's task state. Neither command restores the old lock, budget, live watcher or authority to run. A manual unlock or a blocker without a registered wake leaves unfinished work paused, not completed.
+
+For a bound GitHub Actions run, Watchdog can inspect related, already-linked status checks before waiting, then register an owned, read-only `gh run watch` for a pending run. It does not schedule general retries, poll through the model, or work around failed authentication. An accepted wait shares `maxContinue`; the matching event may resume once without a new user prompt or extra budget charge. CI success is not branch or release acceptance: the branch check separately compares local and remote `main` and verifies that they contain the tested commit. A task paused for joint publication cannot use a green run as permission to tag or upload.
+
 ### Unlock review
 
 Review is on by default (`unlockReviewEnabled: true`). A valid initial AI `unlock`, including a callback candidate, uses an already-loaded [`pi-llm-as-jev`](https://github.com/xz-dev/pi-llm-as-jev) version-two `judge()` service when available. The watchdog does not install it, choose a fallback provider or resolve its credentials. `continue`, invalid results, manual unlock, abort and terminal-error unlock are not reviewed.
 
-- **Input:** freeze the owning main session's complete effective conversation, not the child's private retries. Include full public text, labelled summaries, tool name/call/status only (no arguments/output), and `ask_user_question` question/answer text. Exclude owned controls, thinking and context-excluded bash. Known provider secrets are redacted by the service. This macro evidence is not the bounded 8,000-code-point supplement.
+- **Input:** freeze the owning main session's effective conversation, not the child's private retries. Implicit-task review uses a bounded branch projection with task input IDs, outstanding work and cited evidence. If necessary evidence is missing or the projection is too large, review is incomplete. The legacy projection includes full public text, labelled summaries, tool name/call/status only (no arguments/output), and `ask_user_question` question/answer text. Both exclude owned controls, thinking and context-excluded bash. Known provider secrets are redacted by the service. This macro evidence is not the bounded 8,000-code-point supplement.
 - **Supported:** release the original candidate through normal currentness/publication guards.
-- **Incomplete:** missing/incompatible service, known input gaps, error, timeout, overflow, unsupported content or insufficient evidence warn and release the still-current original candidate **unreviewed**, never as approval. Missing/incompatible service warns once per runtime; other skips warn each time. No watchdog review timer is added; service-owned timeouts apply.
+- **Incomplete:** missing/incompatible service, known input gaps, error, timeout, overflow, unsupported content or insufficient evidence never count as approval. An otherwise eligible legacy unlock can proceed unreviewed; an implicit-task `JOB_DONE` instead leaves the task paused as unverified. Missing/incompatible service warns once per runtime; other skips warn each time. No watchdog review timer is added; service-owned timeouts apply.
 - **Challenged:** append opinion-not-evidence feedback to the same child and allow one reconsideration inquiry. Apply its terminal result normally, with no second review. Format corrections and reconsideration spend no continuation units.
 - **Acceptance:** only a live `stop` result whose required answer is present, correctly typed (`choice`) and a legal `supported`/`challenged`/`insufficient_evidence` label counts; dropped or missing required answers never become a challenge. Transport-attempt observations no longer exist and are not required or fabricated.
 - **Escape/history:** takeover, manual unlock, abort and lifecycle/currentness loss cancel review. Append review disposition, service identity and optional backend-reported usage to native JSONL best-effort; reopening reads history and never resumes review.
 
-Review is a second opinion, not proof of completion or a fix for false continuations.
+Review is a second opinion, not proof of completion or a fix for false continuations. It remains on both paths: the CI and joint-release replays passed without Jev, but the no-review candidate lost valid first-turn completion and missed a separate non-task continuation that a challenge recovered.
 
 ### Callback wake messages
 
@@ -89,7 +97,7 @@ Merge built-ins, global `$PI_CODING_AGENT_DIR/pi-continue-watchdog.json` (normal
 | `reasonTypes` | `JOB_DONE`, `WAIT_USER`, `JOB_BLOCKED`, `WAIT_CALLBACK` | Allowed unlock types; a valid list replaces defaults |
 | `continueReasonTypes` | `WORK_REMAINS`, `VERIFYING` | Allowed continue types; a valid list replaces defaults |
 | `unlockShortcut` | `alt+u` | Human unlock shortcut, or `false` to disable |
-| `unlockReviewEnabled` | `true` | Optional shared review; unavailable review warns but does not block |
+| `unlockReviewEnabled` | `true` | Optional shared review; incomplete review cannot certify implicit-task completion |
 | `decisionThinkingCap` | `medium` | Highest private decision thinking level: exactly `inherit`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; lowers `high`+ parents to save cost and latency |
 | `decisionThinkingCapExclude` | old Claude/GPT families above | Case-insensitive substrings of `provider/id` that skip the cap; trimmed nonblank strings; a valid list replaces defaults, `[]` disables it |
 | `idleDelaySeconds` | `10` | Compatibility-only; never changes the fixed ten-second fence |

@@ -915,6 +915,53 @@ test("a challenged unlock opens exactly one reconsideration and never republishe
 	assert.equal(harness.driver.children[0]?.fileStates.at(-1), "{}");
 });
 
+test("whole-retirement gate: non-task challenge rescues a read-only verification", async (t) => {
+	for (const enabled of [true, false]) {
+		let calls = 0;
+		const harness = createHarness({
+			config: { unlockReviewEnabled: enabled },
+			reviewResult: async () => {
+				++calls;
+				return reviewResult("challenged");
+			},
+		});
+		await harness.openDecision();
+		await harness.settle(
+			harness.answer("The hosted release check is blocked.", "JOB_BLOCKED"),
+		);
+		await flush(harness);
+		if (enabled) {
+			await expectPrivateResponsePending(harness);
+			await harness.settle(
+				harness.answer(
+					"Read the already known GitHub run status.",
+					"VERIFYING",
+					"continue",
+				),
+			);
+		}
+		await flush(harness);
+		assert.equal(calls, enabled ? 1 : 0);
+		assert.equal(harness.triggeredTurns, enabled ? 1 : 0);
+		assert.equal(harness.controller.snapshot.attempt, enabled ? 1 : 0);
+		assert.equal(harness.controller.snapshot.locked, enabled);
+		assert.equal(
+			harness.entries.some(
+				({ type }) => type === "pi-continue-watchdog:ai-unlock",
+			),
+			!enabled,
+		);
+		t.diagnostic(
+			JSON.stringify({
+				enabled,
+				calls,
+				turns: harness.triggeredTurns,
+				locked: harness.controller.snapshot.locked,
+			}),
+		);
+	}
+});
+
 test("reconsidered unlock commits without a second review", async () => {
 	let calls = 0;
 	const harness = createHarness({

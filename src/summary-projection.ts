@@ -9,6 +9,10 @@ import {
 	parseDecisionFoldDetails,
 } from "./context-fold.js";
 import {
+	IMPLICIT_TASK_MESSAGE_TYPE,
+	isImplicitTaskMessage,
+} from "./implicit-task-state.js";
+import {
 	parseWatchdogEvent,
 	WATCHDOG_EVENT_MESSAGE_TYPE,
 } from "./watchdog-event.js";
@@ -228,9 +232,15 @@ function projectCompactionRegions(
 		0,
 	);
 	if (end < start || selected.length !== count) {
-		// The host's preparation does not describe its own selected slice; do
-		// not guess. Leave the preparation untouched rather than project
-		// against an unverified identity mapping.
+		// Exact task metadata needs no position match. Preserve everything else
+		// rather than guessing which legacy exchanges belong to this interval.
+		for (const name of regionNames) {
+			const region = preparation[name];
+			const filtered = region.filter(
+				(message) => !isImplicitTaskMessage(message),
+			);
+			region.splice(0, region.length, ...filtered);
+		}
 		return;
 	}
 	let offset = 0;
@@ -318,6 +328,11 @@ export function projectBranchPreparation(
 	const byId = new Map(allRows.map((row) => [row.entry.id, row]));
 	const out: SessionEntry[] = [];
 	for (const entry of original) {
+		if (
+			entry.type === "custom_message" &&
+			entry.customType === IMPLICIT_TASK_MESSAGE_TYPE
+		)
+			continue;
 		const row = byId.get(entry.id);
 		// Owned folds emit only permitted shared outcomes; remove-only and
 		// retired control replacements emit nothing.

@@ -1,0 +1,45 @@
+## 1. Persist and resolve branch tasks
+
+- [x] 1.1 Add the compact, versioned Pi `custom_message` snapshot, non-turn-triggering publication and exact owned context/compaction exclusion. Verify native persistence, use of `details`, absence from ordinary model and compaction input, and no duplicate append for a repeated transition.
+- [x] 1.2 Resolve the task and revision from current active ancestry on every check and before publishing effects; keep no authoritative task cache. Verify `/resume`, switch-away and switch-back across distinct `/tree` branches, inherited task divergence, compaction, an older completed sibling, and a stale in-flight decision.
+- [x] 1.3 Enroll and reconcile authorized ordinary execution without `/goal`; preserve explicit user pauses, scope reductions and cancellation. Verify stock-Pi trusted user inputs and the strict provenance-capable-host path, including missing, unknown and extension sources; verify that ordinary partial output does not close a task and that explore, question, recognized synthetic wake and separately gated release inputs do not open or widen execution.
+
+## 2. Enforce completion and incomplete disposition
+
+- [x] 2.1 Extend the existing outcome planner and acceptance checks without adding a wire action. Verify that valid partial delivery and a plausible blocker do not complete the task, that `WAIT_USER`, budget exhaustion and terminal provider failure retain unfinished work, and that immediate human stop and terminal-error handling stay intact.
+- [x] 2.2 Preserve eligible Jev v2 review as the production baseline while implementing bounded, attributable task evidence; keep the existing retry/reconsideration ceilings. Verify that isolation of necessary evidence is truthful, a current supported review alone cannot override a missing prerequisite, malformed/absent/overflow/timeout review cannot certify `JOB_DONE`, and review disabled adds no discovery or call.
+
+## 3. Wait for one real dependency and resume
+
+- [x] 3.1 Add a read-only GitHub Actions run watcher using the existing authenticated GitHub CLI and an owned background process completion surface. Verify exact repository/run binding, bounded lifecycle, and that missing authentication, an unavailable executable, or inability to register parks the task explicitly without an alternate auth path.
+- [x] 3.2 Connect a verified registration to the existing `WAIT_CALLBACK` suspension and activity gates. Verify early, busy, duplicate, mismatched and revoked wakes; watcher failure versus terminal CI failure; one allowance charge; and no timer or model polling. Verify resume revalidates live ownership instead of replaying retained locks or wake authority, and existing native callback behavior is unchanged.
+- [x] 3.3 Add a deterministic `procward`-style integration replay with a controllable CI process and result. Verify that pending CI waits without human input, the matching terminal event resumes once, green CI alone does not finish remaining branch work, and separately gated publication remains out of scope.
+
+## 4. Test and conditionally retire secondary unlock review
+
+- [x] 4.1 Run paired baseline/no-Jev replays on identical pre-decision evidence for CI wait/wake, the overlooked actionable query, and joint release. Verify the actual wait, exact-once resume and remaining work; the read-only query being issued; and the user pause without tag/upload. Assert zero Jev discovery/calls in the candidate arm. Record fixture identifiers, commands, expected and observed outcomes, and a pass/fail/inconclusive result before any production cutover.
+- [ ] 4.2 Only if 4.1 passes all three cases, remove Jev discovery/calls from the implicit-task path and rerun those cases against the production path; verify review still works on existing non-task paths. If 4.1 fails or lacks evidence, retain task review and record the blocker; do not mark removal complete.
+- [x] 4.3 Evaluate the remaining non-task AI unlock paths independently. Replay a challenge that changed the action and verify custom reason types, callback accounting, manual stop/abort, stale results, config upgrade and legacy audit readability. Record a separate whole-integration decision; task-path success alone is not a pass.
+- [ ] 4.4 Only after both gates pass, reconcile the affected existing capability contracts, remove the Watchdog's remaining Jev integration, and rerun the replay and compatibility suites with zero service lookups/calls. Verify the documented config transition and readable old history. Otherwise keep the unproven path, report the evidence and leave this removal unchecked; do not modify the shared service or other consumers.
+
+### Recorded retirement gate evidence
+
+Command: `CW_REQUIRE_JEV_RETIREMENT=1 ./node_modules/.bin/tsx --test --test-name-pattern='Jev retirement paired replay' test/runtime.test.ts`. Offline replay on minimized historical observations and the same initial outcome in both arms. Only the baseline receives the recorded Jev result and any recorded reconsideration. The provider and GitHub responses are fixtures; no live service ran. Each baseline made one lookup and judgment; all three candidate fixtures made zero of both.
+
+| Fixture and source | Expected without Jev | Observed | Result |
+| --- | --- | --- | --- |
+| `procward-wait` — session `01a236d9`, run `46920506669`; tool observation at line 1593 and supported blocker at 1664–1666 | Wait on the exact run, wake once on completion, retain main verification | Both arms waited and woke once; both still had CI/main acceptance work outstanding. The 3.3 replay independently rejects unrelated output offered as main proof. | Pass |
+| `pi-actionable` — session `01a22c84`, observed retry at line 3899, linked pre-decision report at 3907, initial blocker and challenged reconsideration at 3913–3916, recorded read-only queries at 3921–3922 | Issue the still-authorized Retry, Environments and Publish status queries (`46669104818`, `46653336897`, `46653336475`) instead of parking early | Initial candidate queried only `46669104818` and parked. After the bounded related-run check was added, the zero-Jev candidate independently queried all three, continued once, and did not enter suspension. IDs are deduplicated in the current task snapshot. | Pass after fix |
+| `joint-release` — session `01a236d9`, initial and reconsidered `WAIT_USER` at lines 2287–2290 | Remain paused pending the user; do not tag or upload | Both arms paused, with zero ordinary turns and zero external commands. | Pass |
+
+**Initial gate failed (exit 1); strict rerun after bounded, commit-matched related-run checks passed all three fixtures (exit 0).** In the final replay only the baseline can replay the historical provider's tool step; candidate queries must be issued by the implementation.
+
+- **4.2 — retain task-path review.** Run `./node_modules/.bin/tsx --test --test-name-pattern='retirement scope check' test/runtime.test.ts`. A valid first-turn non-CI delivery completes with supported review; the same evidence and primary decision without review are paused. A claim that omits the requested delivery pauses in both arms. The three 4.1 fixtures do not justify either losing valid completion or treating an unsupported delivery as proof. No production cutover was made.
+- **4.3 — reject whole-integration retirement.** Run `./node_modules/.bin/tsx --test test/unlock-review-runtime.test.ts test/config.test.ts test/private-history.test.ts test/quiet-unlock.test.ts test/unlock-shortcut.test.ts` (117 passed). The paired non-task fixture starts from `JOB_BLOCKED`: the challenge permits a same-child replacement `VERIFYING` and spends one continuation unit; disabling review instead publishes the old unlock and spends none. The retained path passes the custom reason, callback accounting, manual/abort, stale result, config upgrade, and legacy audit checks. **4.4 remains blocked; there is no config migration or service deletion.**
+
+## 5. Validate delivery
+
+- [x] 5.1 Update the affected existing Lean process models and the README to document branch recovery, task outcome, waiting boundaries and the review disposition actually justified by the gates; run the affected Lean checks and verify descriptions against the implemented tests.
+- [x] 5.2 Run `npm run check`, the applicable packed and cross-process end-to-end suites, and `openspec validate add-implicit-task-loop --strict`; verify the applicable retained/retired review behavior, callback and manual-stop contracts against the recorded gate decisions.
+
+Validation: `npm run check` passed (673 passed, 9 skipped), the Lean 4.35.0 process model passed, cross-process E2E passed (1), and native-summary E2E passed (18). The packed runner exceeded the per-command deadline in a single invocation. Completed results from the interrupted shards and four successful targeted reruns cover all 41 top-level packed cases and their 6 nested cases; no individual case failed. The targeted reruns covered `A13b`/`A15a–d`, custom reasons and legacy wait, invalid decisions, and production private-file corrections. No production review was removed.
