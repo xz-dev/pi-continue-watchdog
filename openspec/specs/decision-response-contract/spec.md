@@ -239,27 +239,27 @@ The fixed private inquiry guidance SHALL request a concise delivery assessment i
 - **THEN** the guidance does not discover a reviewer, send a review request, or add a reconsideration inquiry
 
 ### Requirement: Unlock review retains callback candidates
-When review is enabled, a current valid initial `unlock`/`WAIT_CALLBACK` candidate SHALL be eligible for the same pre-commit review as other stopping reasons. Neither review nor the candidate's promise of a callback establishes registration, spends a unit or creates permission. A supported or once-reconsidered callback for an implicit task SHALL enter managed suspension only after verification of an exact current registration. When required review is inconclusive the unreviewed candidate SHALL NOT itself cause suspension or release: independently established wake and authorization boundaries govern, otherwise the bounded recovery policy applies. A valid replacement decision SHALL keep its normal local completion and acceptance gates. Shared budget and existing currentness, cancellation and at-most-one reconsideration rules apply; no additional private action is introduced.
+When review is enabled, a current valid initial callback pause SHALL be reviewed before commit like any other proposed pause or final stop. Neither a supported verdict, an agent's promise, a past goal nor a background handle establishes wake registration, spends budget or creates permission. Accept a callback wait only after verifying an exact current registration; otherwise use an eligible authorized continuation or a truthful manual pause if no authorized step remains. Use the existing shared budget, current-owner checks and at-most-one reconsideration rule. A verified live wait or a genuine permission boundary still governs if review is unavailable.
 
 #### Scenario: Review supports callback waiting
-- **WHEN** review supports a current callback candidate and an implicit task's exact live wake has been registered
-- **THEN** one shared unit is charged for the committed callback suspension; no extra recovery turn or actual unlock occurs
+- **WHEN** review accepts a current callback candidate and its exact live wake is registered
+- **THEN** the committed callback suspension spends one shared unit; it does not unlock or trigger another turn
 
 #### Scenario: Review is unavailable
-- **WHEN** an enabled review cannot substantiate a callback claim and its implicit task has no verified wake but does have an eligible authorized next step
-- **THEN** the watchdog does not suspend on the claim or publish it as approved; an ordinary handoff uses the shared budget, not a second review request
+- **WHEN** required review cannot substantiate a callback and no wake is registered but an authorized verification step remains
+- **THEN** do not suspend on the candidate; apply bounded ordinary recovery
 
 #### Scenario: Main model changes its verdict
 - **WHEN** the permitted reconsideration replaces the callback claim with `JOB_DONE`
-- **THEN** existing completion gates apply without a second review; an accepted actual unlock spends no callback unit
+- **THEN** apply the normal final-stop checks without a second review or callback charge
 
 #### Scenario: Reconsidered callback remains bounded
-- **WHEN** the permitted reconsideration returns the callback pair again
-- **THEN** applicable wake checks still apply; a verified suspension spends one unit without a second review
+- **WHEN** reconsideration proposes callback waiting again
+- **THEN** require the same verified registration and charge the suspension once without another review
 
 #### Scenario: Cancelled review cannot suspend new work
-- **WHEN** main work resumes or user takeover invalidates a pending review
-- **THEN** no old suspension, fallback, publication or budget charge reaches the replacement work
+- **WHEN** new main work or user takeover invalidates pending review
+- **THEN** the old candidate produces no suspension, continuation, status or budget charge on replacement work
 
 ### Requirement: Private file correction identifies the actual rejection
 A current normally completed invalid file decision SHALL use the common inquiry rejection reason to identify the failed submission rule or safe field when known. The re-ask SHALL request one complete designated-file write using Continue's existing action/reason schema. It SHALL NOT echo raw payloads, arbitrary arguments or unintended paths, or alter result-only admission. The shared transition SHALL preserve the current same-child response bound, absence of default whole-child retries, configured native recovery, and separate consumer-authorized reconsideration. Continue's existing live status, warning policy, provider-body exclusion, final failure evidence, decision gates and accounting SHALL remain authoritative.
@@ -271,3 +271,18 @@ A current normally completed invalid file decision SHALL use the common inquiry 
 #### Scenario: Exhaustion is not another whole attempt or reconsideration
 - **WHEN** one file inquiry exhausts its three invalid answers
 - **THEN** no new child or semantic review is started for that exhaustion and the existing terminal behavior applies without publishing a raw provider body.
+
+### Requirement: Exactly three operational outcomes
+For a current owned decision the watchdog SHALL distinguish continue, pause, and final stop. Continue means dispatch one ordinary authorized agent turn. Pause means stop driving for now with a stated reason and an identifiable resume condition or responsible party. Only a matching live registration SHALL be described as an automatic wake; a pause for user input does not promise one. Final stop means end this automatic cycle with no scheduled wake; it SHALL NOT imply that all work succeeded. Real user stop/cancel, abort, terminal host fault, permission and ownership fences take precedence over any model verdict. The three outcomes SHALL NOT require a new public tool or a third private wire action. Reconsideration is an internal decision step, not an operational outcome.
+
+#### Scenario: Continue goes directly to delivery
+- **WHEN** the agent proposes a valid, authorized next action
+- **THEN** the host uses the existing fenced continuation message once with zero stop-review lookups or calls
+
+#### Scenario: Two kinds of pause
+- **WHEN** the next step requires user approval, or instead depends on an external event with a matching live host registration
+- **THEN** the former identifies the user and the needed decision without claiming a callback; the latter can wait for the registered event with the lock retained
+
+#### Scenario: A final stop is not a success certificate
+- **WHEN** the cycle ends on explicit cancellation rather than completion
+- **THEN** no continuation or wake is scheduled; cancellation is the reason, not job completion

@@ -151,7 +151,10 @@ export function createContinueWatchdogExtension(
 		registerMainUserAutoLock(pi, {
 			isCurrentMain: runtime.isCurrentMain,
 			onMainUserMessageStart(): void {
-				runtime.restartLockCycle(undefined, { notifyLocked: false });
+				runtime.restartLockCycle(undefined, {
+					notifyLocked: false,
+					userTakeover: true,
+				});
 			},
 		});
 

@@ -1,8 +1,7 @@
 # watchdog-event-timeline Specification
 
 ## Purpose
-
-Defines durable shared continuation, exhaustion, and safe failure events, quiet human-only unlock statuses, and exact-ownership projection of internal control traffic without rewriting stored history or inferring external-task progress.
+Defines durable watchdog events, a single human-visible indication of each committed halt or continuation, and exact-ownership projection of internal control traffic without rewriting stored history or inferring external progress.
 
 ## Requirements
 
@@ -105,35 +104,27 @@ A continuation SHALL start work and publish its hook only under the existing cur
 - **THEN** no exhaustion event is published solely because the numeric limit is reached
 
 ### Requirement: Quiet human-only AI unlock status
-A newly accepted AI unlock SHALL persist one theme-muted gray, human-only status with the extension name, `unlocked`, normalized reason type, and trimmed reason. It SHALL NOT use a user-message bubble or prominent custom-message box, show the inquiry or tool protocol, print an acknowledgement or timestamp, or repeat the model-facing authorization disclaimer. Actual user-facing answers and questions SHALL remain ordinary assistant output, not this control reason. Manual, shortcut, abort, terminal-error, exhaustion, decision-failure, and continuation presentation SHALL remain unchanged.
-
-For both this status and the quiet callback suspension status, the default collapsed view SHALL render exactly one content line within the available terminal width. It SHALL show the status and reason type followed by as much of the reason as fits, flatten reason line breaks for the preview, and mark width truncation with an ellipsis where space permits. The expanded view SHALL show the full reason, preserving its line breaks and wrapping within the available terminal width. Both views SHALL render terminal controls inertly.
-
-Both statuses SHALL initially follow Pi's global output expansion state, including when new entries appear while it is expanded. In Pi fullscreen mode, a primary click on a status SHALL toggle only that status in either global state, without intercepting drag selection. The next use of Pi's global output expansion action (`Ctrl+O` by default) SHALL synchronize all such statuses with the new global state. In regular terminal mode the global action SHALL still work without taking mouse input from the terminal. Expansion is presentation only and SHALL NOT be persisted or change the stored reason, notification payload, model context, or watchdog control behavior.
+A committed AI unlock SHALL persist one concise, human-only Continue watchdog status with `unlocked`, the normalized reason type and a meaningful, terminal-safe reason. For a pause that releases the lock it SHALL distinguish `paused` from a final stop. Ordinary answers and user questions remain agent messages, not status text. AI unlock and callback suspension SHALL retain their existing muted rendering, one-line width-aware collapsed preview, expandable full reason with preserved line breaks, terminal control sanitization, Pi global expansion state and fullscreen per-entry click behavior. A manual or forced end to automatic work is not exempt from the universal status requirement below.
 
 #### Scenario: Completed work
-- **WHEN** the inquiry accepts `JOB_DONE` with reason `Requested analysis delivered.` and the full status fits while collapsed
-- **THEN** one gray content line reads `Continue watchdog unlocked · JOB_DONE · Requested analysis delivered.`
-- **AND** no separate `Decision received.`, inquiry, parameter block, timestamp, or disclaimer is shown
+- **WHEN** the watchdog commits a final `JOB_DONE` unlock with reason `Requested analysis delivered.`
+- **THEN** the TUI shows one `Continue watchdog unlocked · JOB_DONE · Requested analysis delivered.` status, not an artificial user message
 
 #### Scenario: Narrow terminal and unusual reason text
-- **WHEN** a reason contains wide characters, newlines, or terminal control characters and is too long to fit on one line
-- **THEN** the collapsed status fits on one content line with an ellipsis where space permits
-- **AND** expanding it shows the full reason at the current width, keeping controls inert in both views without creating another user-facing answer
+- **WHEN** the reason has newlines, controls, or exceeds the available width
+- **THEN** collapse to one safe line, mark truncation where possible, and show the full safe reason on expansion
 
 #### Scenario: Global expansion controls existing and new statuses
-- **WHEN** the user expands output with Pi's global action and another quiet status appears
-- **THEN** both the existing statuses and the new status show their full reasons
-- **AND** toggling the global action back returns them to one line each
+- **WHEN** Pi's global expansion changes or a new status arrives while expanded
+- **THEN** old and new statuses follow the global setting without changing stored content
 
 #### Scenario: Fullscreen click toggles one status independently
-- **WHEN** the user clicks one of two quiet statuses in Pi fullscreen mode
-- **THEN** only the clicked status changes between the preview and its full reason, and clicking it again reverses that change
-- **AND** this works even while Pi is globally expanded, and the next global toggle reapplies the new global state to both statuses
+- **WHEN** a user clicks a status in fullscreen mode
+- **THEN** toggle that entry without intercepting selection; the next global expansion resynchronizes it
 
 #### Scenario: Regular terminal mode keeps the keyboard path
-- **WHEN** the user invokes Pi's global output expansion action in regular terminal mode
-- **THEN** the quiet statuses follow the new global state without taking mouse input from the terminal
+- **WHEN** Pi runs outside fullscreen mode
+- **THEN** keep global keyboard expansion without stealing terminal mouse input
 
 ### Requirement: Inquiry traffic is not user-facing content
 Owned inquiry prompts, corrective prompts, response protocol, `cw` call arguments, and acknowledgement results SHALL stay out of normal transcript presentation, including streaming and resumed rendering. Successful inquiries SHALL expose only their accepted outcome. Invalid internal attempts SHALL not dump their raw response; terminal decision failure SHALL retain one safe diagnostic. An unauthorized ordinary `cw` call SHALL retain a visible rejection so hidden internal UI does not conceal ordinary errors or misuse. Unrelated tools and assistant content SHALL not be hidden.
@@ -187,3 +178,24 @@ A newly accepted callback suspension SHALL persist one theme-muted, human-only s
 - **WHEN** a callback reason contains wide characters, newlines, or terminal controls
 - **THEN** its preview fits one line and its full reason wraps safely when expanded, without executing controls or creating another user-facing answer
 - **AND** stored and notified reason values retain the accepted content
+
+### Requirement: Every committed halt is visible and every continuation speaks once
+Whenever Continue watchdog actually ceases driving the current cycle, regardless of the code path, the attached TUI SHALL display one human-readable outcome with the plugin identity, a specific reason, and the actual resulting lock state. A final stop that releases ownership SHALL say `unlocked`; a pause SHALL say `paused` (or `waiting for callback`), identify the resume condition or who can resume, and report `locked`/lock retained or `unlocked` truthfully. This includes accepted AI outcomes, user wait, manual command or shortcut, cancellation/abort, takeover ending this cycle, terminal host error, no viable wake and exhausted allowance or recovery. A user action does not need reviewer approval. Safety-related records and semantic hooks retain their own audience; do not turn them into duplicate TUI stop lines. An existing native notice may serve as the single outcome only if it communicates all required fields. With no TUI, preserve the human-visible history record for later display without sending an extra agent turn.
+
+For every committed normal, reviewer-directed, or fallback continuation, the ordinary attributed continuation message actually delivered to the agent SHALL be visible in the TUI and SHALL be the sole continuation indication: no additional `continued`/lock line, toast, banner, or copy of its reason. Warnings about real failures may remain diagnostically distinct, not echo a continuation or announce a stop that did not commit. An internal reconsideration, stale result, duplicate settlement, or mere attempt to dispatch SHALL NOT announce an operational transition that was not committed.
+
+#### Scenario: Registered waiting versus unlocked waiting
+- **WHEN** waiting for a verified callback while holding the lock, or waiting for the user's credentials after releasing it
+- **THEN** the former shows the callback reason and retained lock (never `unlocked`); the latter shows the credential prerequisite, `paused` and `unlocked` without promising automatic resumption
+
+#### Scenario: Bypassing review does not bypass the TUI
+- **WHEN** a manual unlock, abort, terminal fault or exhausted recovery actually ends automatic work
+- **THEN** identify the reason and true lock state once on the owning timeline, even though there was no accepted reviewer answer
+
+#### Scenario: Continue, fallback and duplicate callbacks
+- **WHEN** a recovery or ordinary continuation is published and settlement arrives twice
+- **THEN** the user sees exactly the one continuation message delivered to the agent, without an extra status/notification or misleading stop line
+
+#### Scenario: No phantom stop from old ownership
+- **WHEN** a stale reviewer result arrives after takeover or an old paused record is loaded
+- **THEN** no second stop is attributed to the replacement owner; the actual end of the prior cycle has its own reason and truthful outcome

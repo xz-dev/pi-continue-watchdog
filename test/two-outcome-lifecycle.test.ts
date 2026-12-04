@@ -3,12 +3,27 @@ import test from "node:test";
 import { DEFAULT_REASON_TYPES } from "../src/config.js";
 import {
 	buildDecisionPrompt,
+	decideWatchdogDisposition,
 	isWaitCallbackReasonType,
 	prepareDecisionArguments,
 	validateDecisionArguments,
 } from "../src/decision-protocol.js";
 
 const CONTINUE_TYPES = ["WORK_REMAINS", "VERIFYING"] as const;
+
+test("two validated actions propose exactly three operational outcomes", () => {
+	for (const [action, reason, outcome] of [
+		["continue", "VERIFYING", "continue"],
+		["continue", "WAIT_USER", "continue"], // a configured continue label
+		["unlock", "wait_callback", "pause"],
+		["unlock", "WAIT_USER", "pause"],
+		["unlock", "JOB_BLOCKED", "pause"],
+		["unlock", "JOB_DONE", "stop"],
+		["unlock", "CUSTOM_WAIT", "stop"], // no inferred custom semantics
+	] as const) {
+		assert.equal(decideWatchdogDisposition(action, reason), outcome);
+	}
+});
 
 test("retired wait action is invalid regardless of its fields", () => {
 	const verdict = validateDecisionArguments(
@@ -401,6 +416,13 @@ test("callback guidance explains the retained lock and shared allowance", () => 
 		[...CONTINUE_TYPES],
 	);
 	assert.match(prompt, /WAIT_CALLBACK, when you are waiting/);
-	assert.match(prompt, /keeps the watchdog locked/);
+	assert.match(
+		prompt,
+		/retain the lock and spend a continue allowance only for a verified registration/,
+	);
+	assert.match(
+		prompt,
+		/background handle or promise alone is not a registration/,
+	);
 	assert.doesNotMatch(prompt, /"action"\s*:\s*"wait"/);
 });

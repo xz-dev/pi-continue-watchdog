@@ -81,6 +81,7 @@ import {
 	type DecisionProtocolPlan,
 	type DecisionProtocolSession,
 	type DecisionValidation,
+	decideWatchdogDisposition,
 	formatDecisionFailedNotification,
 	isWaitCallbackReasonType,
 	MALFORMED_DECISION_RESPONSE_ERROR,
@@ -92,10 +93,11 @@ import {
 import type { FatalExitAdapter } from "./fatal-exit.js";
 import {
 	bindObservedGitHubRun,
+	type GitHubRunIdentity,
 	type GitHubWatchRegistration,
-	inspectRelatedGitHubRuns,
+	parseObservedGitHubRun,
 	sameGitHubRun,
-	verifyMainAtGitHubRun,
+	validGitHubRunIdentity,
 	watchGitHubRun,
 } from "./github-run-watcher.js";
 import type {
@@ -105,14 +107,19 @@ import type {
 	ObservableAgentHub,
 } from "./hub.js";
 import {
-	captureTaskAssessmentFrame,
-	captureTaskRunEvidence,
-	draftImplicitTask,
-	isMainBranchObligation,
-	taskAssessmentPrompt,
-	unresolvedTaskScope,
+	type AuthorizedWorkEvidence,
+	buildAuthorizedVerificationStep,
+	buildExternalWakeVerificationStep,
+	captureAuthorizedWorkEvidence,
+	explicitVerificationStep,
+	hasExplicitWorkHold,
+	isExplicitWorkCancellation,
+	isExplicitWorkResumption,
 } from "./implicit-task-assessment.js";
-import { publishTaskState, readTaskBranch } from "./implicit-task-state.js";
+import {
+	IMPLICIT_TASK_MESSAGE_TYPE,
+	isTrustedTaskInput,
+} from "./implicit-task-state.js";
 import {
 	type PrivateDecisionProgress,
 	type PrivateDecisionStream,
@@ -143,7 +150,6 @@ import {
 	discoverUnlockReviewService,
 	type JudgeUsage,
 	REVIEW_PACKET_ADMISSION_BYTES,
-	type ReviewServiceLike,
 	runUnlockReview,
 	UNLOCK_REVIEW_PROJECTION_VERSION,
 	type UnlockReviewCandidate,
@@ -293,8 +299,11 @@ type WatchdogFailure = {
 		| "private-format"
 		| "review-not-submitted"
 		| "review-no-answer"
-		| "review-insufficient-evidence";
-	readonly remaining: readonly string[];
+		| "review-insufficient-evidence"
+		| "review-next-action-unverified"
+		| "external-wake-verification";
+	/** Conservative next check derived from current user authorization. */
+	readonly nextStep: string;
 };
 
 interface PendingFinalization {
@@ -302,9 +311,6 @@ interface PendingFinalization {
 	readonly active: ActiveDecision;
 	readonly cycleId: number;
 	readonly plan: DecisionProtocolPlan;
-	readonly applyTaskSnapshot?: () => boolean;
-	readonly taskScopeStopped?: boolean;
-	readonly taskPauseNotice?: string;
 	/**
 	 * True when this unlock plan came from the semantic reconsideration
 	 * inquiry; such a result is committed without another review.
@@ -313,7 +319,12 @@ interface PendingFinalization {
 	/** Set once the optional review (if any) reached a terminal disposition. */
 	reviewSettled?: boolean;
 	/** Terminal review disposition for audit/history; absent = not reviewed. */
-	reviewDisposition?: "supported" | "challenged" | "abstained" | "incomplete";
+	reviewDisposition?:
+		| "supported"
+		| "challenged"
+		| "continue"
+		| "abstained"
+		| "incomplete";
 	/**
 	 * Exact failed child's session evidence from the private inquiry result.
 	 * Undefined for non-private (main-session) decision paths.
@@ -337,7 +348,12 @@ export interface UnlockReviewRecord {
 	readonly projectionVersion: number;
 	readonly exchangeId: string;
 	readonly cycleId: number;
-	readonly outcome: "supported" | "challenged" | "abstained" | "incomplete";
+	readonly outcome:
+		| "supported"
+		| "challenged"
+		| "continue"
+		| "abstained"
+		| "incomplete";
 	readonly incompleteReason?: string;
 	/** not-submitted: refused before any business call; submitted: no usable answer. */
 	readonly incompleteStage?: "not-submitted" | "submitted";
@@ -509,7 +525,10 @@ export interface DecisionRuntime {
 	 */
 	restartLockCycle(
 		ctx?: RuntimeContext,
-		options?: { readonly notifyLocked?: boolean },
+		options?: {
+			readonly notifyLocked?: boolean;
+			readonly userTakeover?: boolean;
+		},
 	): void;
 	applyEffect(
 		effect: Exclude<ControllerEffect, { kind: "notify" }>,
@@ -641,6 +660,100 @@ function stagedVerdictArguments(validation: DecisionValidation): unknown {
 	};
 }
 
+type ObservedRunSelection =
+	| { readonly kind: "none" | "ambiguous" }
+	| { readonly kind: "found"; readonly run: GitHubRunIdentity };
+
+function runIdentityKey(run: GitHubRunIdentity): string {
+	return `${run.repository.toLowerCase()}/${run.runId}`;
+}
+
+function trustedRunUrls(text: string): GitHubRunIdentity[] {
+	const runs: GitHubRunIdentity[] = [];
+	for (const match of text.matchAll(
+		/https:\/\/github\.com\/([a-z0-9_.-]+\/[a-z0-9_.-]+)\/actions\/runs\/([1-9][0-9]{0,17})(?![a-z0-9_/-])/gi,
+	)) {
+		const run = { repository: match[1], runId: match[2] };
+		if (validGitHubRunIdentity(run)) runs.push(run);
+	}
+	return runs;
+}
+
+function jsonRowsFromToolText(text: string): unknown[] {
+	const rows: unknown[] = [];
+	const addParsed = (source: string): void => {
+		const trimmed = source.trim();
+		if (
+			trimmed.length === 0 ||
+			trimmed.length > 131_072 ||
+			(!trimmed.startsWith("{") && !trimmed.startsWith("["))
+		)
+			return;
+		try {
+			const parsed: unknown = JSON.parse(trimmed);
+			rows.push(...(Array.isArray(parsed) ? parsed : [parsed]));
+		} catch {
+			/* Partial or non-JSON text is not structured evidence. */
+		}
+	};
+	// A complete pretty-printed JSON result is structured evidence; then scan
+	// individual lines for newline-delimited rows. Prose is never interpreted.
+	addParsed(text);
+	for (const line of text.split("\n")) addParsed(line);
+	return rows;
+}
+
+/**
+ * Select one exact externally observed GitHub run without consulting a task
+ * ledger. Explicit trusted user URLs are authority; structured tool rows can
+ * corroborate or supply the revision. Multiple distinct runs stay ambiguous.
+ */
+function selectObservedGitHubRun(
+	evidence: AuthorizedWorkEvidence,
+): ObservedRunSelection {
+	const explicit = new Map<string, GitHubRunIdentity>();
+	for (const text of evidence.trustedUserText)
+		for (const run of trustedRunUrls(text))
+			explicit.set(runIdentityKey(run), run);
+	const observed = new Map<
+		string,
+		{ readonly run: GitHubRunIdentity; readonly shas: Set<string> }
+	>();
+	for (const text of evidence.toolText) {
+		for (const row of jsonRowsFromToolText(text)) {
+			const observation = parseObservedGitHubRun(row);
+			if (observation === null) continue;
+			const run: GitHubRunIdentity = {
+				repository: observation.repository,
+				runId: observation.runId,
+				...(observation.expectedHeadSha === undefined
+					? {}
+					: { expectedHeadSha: observation.expectedHeadSha }),
+			};
+			const key = runIdentityKey(run);
+			const current = observed.get(key) ?? { run, shas: new Set<string>() };
+			if (observation.expectedHeadSha !== undefined)
+				current.shas.add(observation.expectedHeadSha.toLowerCase());
+			observed.set(key, current);
+		}
+	}
+	let key: string | undefined;
+	if (explicit.size === 1) key = [...explicit.keys()][0];
+	else if (explicit.size > 1) return { kind: "ambiguous" };
+	else if (observed.size === 1) key = [...observed.keys()][0];
+	else if (observed.size > 1) return { kind: "ambiguous" };
+	if (key === undefined) return { kind: "none" };
+	const base = explicit.get(key) ?? observed.get(key)?.run;
+	if (base === undefined) return { kind: "none" };
+	const shas = observed.get(key)?.shas ?? new Set<string>();
+	if (shas.size > 1) return { kind: "ambiguous" };
+	const sha = [...shas][0];
+	return {
+		kind: "found",
+		run: sha === undefined ? base : { ...base, expectedHeadSha: sha },
+	};
+}
+
 /**
  * Compose one attachment's idle timer, decision protocol, and Pi lifecycle.
  * The process hub remains the only cross-attachment coordination seam.
@@ -699,16 +812,16 @@ export function createDecisionRuntime(
 		controller: LockDecisionController;
 		sessionId: string;
 		registration: Extract<GitHubWatchRegistration, { kind: "watching" }>;
-		recordId: string | null;
+		/** Unique correlation for this exact registered wake. */
+		wakeId: string;
+		/** True only after the callback suspension has actually committed. */
+		committed?: boolean;
 		result?: Exclude<GitHubWatchRegistration, { kind: "watching" }>;
 		dispatching: boolean;
 		announced?: boolean;
 		started?: boolean;
 	};
 	let managedWait: ManagedWait | undefined;
-	let pendingTaskPause:
-		| { sessionId: string; recordId: string; leafId: string; reason: string }
-		| undefined;
 	let pendingContinuationPublication: {
 		readonly active: ActiveDecision;
 		readonly cycleId: number;
@@ -1580,58 +1693,62 @@ export function createDecisionRuntime(
 		return true;
 	};
 
-	const flushTaskPause = (ctx: ExtensionContext): void => {
-		const pause = pendingTaskPause;
-		if (pause === undefined || !isCurrentMain() || !ctx.isIdle()) return;
-		pendingTaskPause = undefined;
+	/** Persist one host-authored terminal outcome without a model-facing body. */
+	const appendHostOutcome = (data: {
+		readonly reasonType: string;
+		readonly reason: string;
+		readonly exchangeId: string;
+		readonly cycleId: number;
+		readonly effect?: "callback-suspended" | "paused-unlocked";
+	}): boolean => {
 		try {
-			const branch = ctx.sessionManager.getBranch();
-			const current = readTaskBranch(ctx.sessionManager, branch);
-			const state = current.state;
-			const boundary = branch.findIndex((entry) => entry.id === pause.leafId);
-			if (
-				state === null ||
-				current.sessionId !== pause.sessionId ||
-				current.recordId !== pause.recordId ||
-				boundary < 0 ||
-				branch
-					.slice(boundary + 1)
-					.some(
-						(entry) =>
-							entry.type === "message" && entry.message.role === "user",
-					)
-			)
-				return;
-			publishTaskState(options.pi, ctx, current, {
-				...state,
-				revision: state.revision + 1,
-				disposition: "paused",
-				reason: pause.reason,
-			});
+			// The shared entry type is owned concurrently with its renderer. Until
+			// that interface lands, paused-unlocked is deliberate metadata carried
+			// in the same record rather than a second status/toast.
+			options.pi.appendEntry<AiUnlockEntry>(
+				AI_UNLOCK_ENTRY_TYPE,
+				data as AiUnlockEntry,
+			);
+			return true;
 		} catch {
-			// A history read failure must never delay the user's stop.
+			return false;
 		}
 	};
 
-	const requestTaskPause = (ctx: ExtensionContext, reason: string): void => {
-		try {
-			const current = readTaskBranch(ctx.sessionManager);
-			if (
-				(current.state?.disposition !== "active" &&
-					current.state?.disposition !== "waiting") ||
-				current.recordId === null ||
-				current.leafId === null
-			)
-				return;
-			pendingTaskPause = {
-				sessionId: current.sessionId,
-				recordId: current.recordId,
-				leafId: current.leafId,
+	const retireManagedWait = (wait: ManagedWait): void => {
+		if (managedWait === wait) managedWait = undefined;
+		wait.registration.cancel();
+	};
+
+	const failManagedWait = (
+		ctx: ExtensionContext,
+		wait: ManagedWait,
+		reason: string,
+	): void => {
+		if (!owns(wait.claim)) {
+			retireManagedWait(wait);
+			return;
+		}
+		retireManagedWait(wait);
+		const transition = wait.controller.unlock();
+		applyTransition(transition, ctx, {
+			claim: wait.claim,
+			suppressNotify: true,
+		});
+		if (
+			!appendHostOutcome({
+				reasonType: "WAKE_FAILED",
 				reason,
-			};
-			flushTaskPause(ctx);
-		} catch {
-			// Stop authority is independent of task history.
+				exchangeId: wait.wakeId,
+				cycleId: 0,
+				effect: "paused-unlocked",
+			})
+		) {
+			try {
+				ctx.ui.notify(reason, "warning");
+			} catch {
+				/* A headless host may reject the fallback notice. */
+			}
 		}
 	};
 
@@ -1641,7 +1758,7 @@ export function createDecisionRuntime(
 		if (
 			wait === undefined ||
 			ctx === null ||
-			wait.recordId === null ||
+			wait.committed !== true ||
 			wait.result === undefined ||
 			wait.dispatching
 		)
@@ -1657,80 +1774,37 @@ export function createDecisionRuntime(
 		}
 		if (!allIdleForClaim(wait.claim) || !ctx.isIdle() || hasPendingMessages())
 			return;
+		let result = wait.result;
+		if (
+			result.kind === "terminal" &&
+			(!sameGitHubRun(result.run, wait.registration.run) ||
+				(wait.registration.run.expectedHeadSha !== undefined &&
+					result.headSha.toLowerCase() !==
+						wait.registration.run.expectedHeadSha.toLowerCase()))
+		) {
+			result = {
+				kind: "unavailable",
+				reason:
+					"The watcher did not return its bound GitHub Actions run and revision.",
+			};
+		}
+		if (result.kind === "unavailable") {
+			failManagedWait(
+				ctx,
+				wait,
+				`${result.reason} The automatic wait ended; inspect the dependency before resuming.`,
+			);
+			return;
+		}
 		try {
-			const position = readTaskBranch(ctx.sessionManager);
-			const task = position.state;
-			if (
-				task === null ||
-				position.recordId !== wait.recordId ||
-				task.dependency?.runId !== wait.registration.run.runId ||
-				task.dependency.repository.toLowerCase() !==
-					wait.registration.run.repository.toLowerCase()
-			) {
-				cancelManagedWait();
-				return;
-			}
-			const result = wait.result;
-			if (
-				result.kind === "terminal" &&
-				(!sameGitHubRun(result.run, wait.registration.run) ||
-					(wait.registration.run.expectedHeadSha !== undefined &&
-						result.headSha.toLowerCase() !==
-							wait.registration.run.expectedHeadSha.toLowerCase()))
-			) {
-				wait.result = {
-					kind: "unavailable",
-					reason: "The watcher did not return its bound GitHub Actions run.",
-				};
-				drainManagedWait();
-				return;
-			}
-			if (result.kind === "unavailable") {
-				requestTaskPause(
-					ctx,
-					`${result.reason} This task will not resume automatically.`,
-				);
-				if (managedWait !== wait || !owns(wait.claim)) return;
-				const transition = wait.controller.unlock();
-				clearOperationalPendingWork();
-				applyTransition(transition, ctx, {
-					claim: wait.claim,
-					suppressNotify: true,
-				});
-				ctx.ui.notify(
-					`${result.reason} Still open: ${task.remaining.join("; ")}`,
-					"warning",
-				);
-				return;
-			}
-			if (task.disposition === "waiting") {
-				wait.dispatching = true;
-				const receipt = publishTaskState(options.pi, ctx, position, {
-					...task,
-					revision: task.revision + 1,
-					// A durable CI result is not proof that Pi started the next turn.
-					disposition: "paused",
-					reason: `GitHub Actions run ${result.run.runId} finished: ${result.conclusion}. Resume has not been confirmed.`,
-					ciResult: {
-						headSha: result.headSha,
-						success: result.conclusion === "success",
-					},
-				});
-				wait.dispatching = false;
-				if (receipt === null || managedWait !== wait || !owns(wait.claim))
-					return;
-				wait.recordId = receipt.recordId;
-			}
-			if (!allIdleForClaim(wait.claim) || !ctx.isIdle() || hasPendingMessages())
-				return;
 			wait.dispatching = true;
 			options.pi.sendMessage(
 				{
 					customType: "pi-continue-watchdog:managed-ci-ready",
-					display: false,
-					content: `GitHub Actions ${result.run.repository} run ${result.run.runId} concluded ${result.conclusion}. Recheck the other outstanding deliverables before deciding the task is complete. This wake grants no new authority.`,
+					display: true,
+					content: `GitHub Actions ${result.run.repository} run ${result.run.runId} concluded ${result.conclusion}. Inspect that exact result and continue only the remaining work the user already authorized. This wake grants no new authority and does not authorize publishing or cleanup.`,
 					details: {
-						taskRecordId: wait.recordId,
+						wakeId: wait.wakeId,
 						runId: result.run.runId,
 						repository: result.run.repository,
 					},
@@ -1738,7 +1812,7 @@ export function createDecisionRuntime(
 				{ triggerTurn: true },
 			);
 			// One observation can disclose an idle, unconfirmed handoff. Do not
-			// retry or expire a launch that Pi deferred until after settlement.
+			// retry or silently lose a launch that Pi deferred or failed to start.
 			setImmediate(() => {
 				if (
 					managedWait !== wait ||
@@ -1747,66 +1821,38 @@ export function createDecisionRuntime(
 					!ctx.isIdle()
 				)
 					return;
-				try {
-					const branch = readTaskBranch(ctx.sessionManager);
-					if (
-						branch.sessionId !== wait.sessionId ||
-						branch.recordId !== wait.recordId
-					)
-						return;
-					ctx.ui.notify(
-						"CI finished, but Pi has not confirmed the resume. The task remains open.",
-						"warning",
-					);
-				} catch {
-					/* The durable task is still paused. */
-				}
+				failManagedWait(
+					ctx,
+					wait,
+					"The callback result could not be started as ordinary work; inspect the dependency before resuming.",
+				);
 			});
 		} catch {
 			if (managedWait !== wait || !owns(wait.claim)) return;
-			requestTaskPause(
+			failManagedWait(
 				ctx,
-				"The CI result could not be delivered to the current task.",
+				wait,
+				"The callback result could not be delivered to the current session; inspect the dependency before resuming.",
 			);
-			const transition = wait.controller.unlock();
-			clearOperationalPendingWork();
-			applyTransition(transition, ctx, {
-				claim: wait.claim,
-				suppressNotify: true,
-			});
 		}
 	};
 
-	const settleManagedWake = (ctx: ExtensionContext, aborted: boolean): void => {
+	const settleManagedWake = (ctx: ExtensionContext): void => {
 		const wait = managedWait;
-		if (wait === undefined || !wait.started) return;
-		cancelManagedWait();
-		if (
-			aborted ||
-			!owns(wait.claim) ||
-			!ctx.isIdle() ||
-			!wait.controller.snapshot.locked
-		)
+		if (wait === undefined) return;
+		if (!wait.started) {
+			if (wait.dispatching && ctx.isIdle() && !hasPendingMessages())
+				failManagedWait(
+					ctx,
+					wait,
+					"The callback result could not be started as ordinary work; inspect the dependency before resuming.",
+				);
 			return;
-		try {
-			const branch = readTaskBranch(ctx.sessionManager);
-			const task = branch.state;
-			if (
-				branch.sessionId !== wait.sessionId ||
-				branch.recordId !== wait.recordId ||
-				task?.disposition !== "paused" ||
-				task.ciResult === undefined
-			)
-				return;
-			publishTaskState(options.pi, ctx, branch, {
-				...task,
-				revision: task.revision + 1,
-				disposition: "active",
-				reason: "Pi resumed after the GitHub Actions result.",
-			});
-		} catch {
-			/* An unobservable branch cannot prove the resume. */
 		}
+		// The wake is a one-shot host fence. Once ordinary work really started,
+		// its outcome belongs to that turn; neither success nor failure is a CI
+		// verdict or permission to publish.
+		retireManagedWait(wait);
 	};
 
 	const handleManualUnlock = (
@@ -1814,7 +1860,6 @@ export function createDecisionRuntime(
 		claim: HubMainClaim,
 	): void => {
 		if (!owns(claim)) return;
-		requestTaskPause(ctx, "Automation paused by the user.");
 		let target: CancellationTarget | null = null;
 		const active = activeDecision;
 		if (active?.privateRun !== undefined) {
@@ -1857,10 +1902,27 @@ export function createDecisionRuntime(
 		retryInquiryCleanup();
 	};
 
-	const silentlyAbandonDecision = (): void => {
+	const silentlyAbandonDecision = (
+		reason?: string,
+		active = activeDecision,
+	): void => {
+		const controller = options.controllerHolder.controller;
+		const shouldReport =
+			reason !== undefined &&
+			active !== null &&
+			owns(active.claim) &&
+			controller?.snapshot.locked === true;
 		// Unlock first so locked=false is authoritative, then clear runtime work.
-		options.controllerHolder.controller?.unlock();
+		controller?.unlock();
 		clearOperationalPendingWork();
+		if (shouldReport && active !== null && owns(active.claim))
+			appendHostOutcome({
+				reasonType: "WATCHDOG_ERROR",
+				reason,
+				exchangeId: active.exchangeId,
+				cycleId: active.protocol.currentCycleId,
+				effect: "paused-unlocked",
+			});
 	};
 
 	/**
@@ -1962,223 +2024,6 @@ export function createDecisionRuntime(
 				reportedHistoryDiagnostic = history.diagnostic;
 		} catch {
 			// Diagnostic reads never restore authority or gate execution.
-		}
-	};
-
-	/**
-	 * Append one versioned review-association entry on the owning session.
-	 * Optional persistence: failures disclose via bounded diagnostics and
-	 * never relock, charge budget, or gate the outcome path.
-	 */
-	const appendUnlockReviewRecord = (
-		recordCtx: ExtensionContext,
-		record: UnlockReviewRecord,
-	): void => {
-		if (record.outcome === "incomplete")
-			warnReviewSkipped(
-				recordCtx,
-				record.incompleteReason,
-				record.incompleteStage,
-				record.packetBytes,
-			);
-		else if (record.outcome === "abstained")
-			warnReviewSkipped(recordCtx, undefined, "answered");
-		try {
-			options.pi.appendEntry<UnlockReviewRecord>(
-				UNLOCK_REVIEW_ENTRY_TYPE,
-				record,
-			);
-		} catch {
-			try {
-				appendStatus({
-					kind: "other-error",
-					exchangeId: record.exchangeId,
-					cycleId: record.cycleId,
-					message: "Unlock review history incomplete.",
-				});
-			} catch {
-				// Diagnostics never gate execution.
-			}
-		}
-	};
-
-	/**
-	 * Apply a settled service report to its pending review. Runs only inside
-	 * deliverPending's guards: lifecycle invalidation aborts the in-flight
-	 * request, and a stale settle that lands anyway cannot publish, relock,
-	 * or charge the replacement cycle.
-	 */
-	const applyReviewOutcome = (
-		ctx: ExtensionContext,
-		state: PendingUnlockReview,
-		projection: UnlockReviewProjection,
-		report: UnlockReviewReport,
-	): void => {
-		const { active, cycleId, plan } = state;
-		const recordBase = {
-			version: 1 as const,
-			projectionVersion: UNLOCK_REVIEW_PROJECTION_VERSION,
-			exchangeId: active.exchangeId,
-			cycleId,
-			...(report.backend === undefined ? {} : { backend: report.backend }),
-			...(report.model === undefined ? {} : { model: report.model }),
-			...(projection.sourceHeadId === null
-				? {}
-				: { sourceHeadId: projection.sourceHeadId }),
-			...(projection.gaps.length === 0 ? {} : { gaps: projection.gaps.length }),
-			...(report.usage === undefined ? {} : { usage: report.usage }),
-			...(report.errorMessage === undefined
-				? {}
-				: { errorMessage: report.errorMessage }),
-			...(report.contextOverflow === true ? { contextOverflow: true } : {}),
-		};
-		const pending = pendingFinalization;
-		// Stale callback fence: the logical decision may have been replaced,
-		// invalidated, or already committed. Only a still-current candidate
-		// with the same pending finalization may proceed.
-		if (
-			pending === null ||
-			pending.active !== active ||
-			pending.cycleId !== cycleId ||
-			active.invalidated ||
-			currentConsumedDecision() !== active
-		) {
-			return;
-		}
-		pending.reviewSettled = true;
-		if (report.outcome.kind === "challenged") {
-			pending.reviewDisposition = "challenged";
-			const record: UnlockReviewRecord = {
-				...recordBase,
-				outcome: "challenged",
-			};
-			openReconsideration(ctx, active, plan, record);
-			return;
-		}
-		pending.reviewDisposition = report.outcome.kind;
-		appendUnlockReviewRecord(ctx, {
-			...recordBase,
-			outcome: report.outcome.kind,
-			...(report.outcome.kind === "incomplete"
-				? {
-						incompleteReason: report.outcome.reason,
-						incompleteStage: report.outcome.stage,
-					}
-				: {}),
-		});
-		// The still-current original candidate proceeds through the unchanged
-		// commit path; incomplete is recorded, never relabelled as approval.
-		void deliverPending(ctx).then(() => {
-			// This settlement runs detached from any agent_settled handler; the
-			// terminal user-ready publication must be scheduled here or it waits
-			// for the next external input/hub event.
-			void maybePublishUserReady();
-		});
-	};
-
-	/**
-	 * A definite challenge supersedes the initial candidate without
-	 * committing it and opens at most one separately owned reconsideration
-	 * inquiry bound to the same logical decision.
-	 */
-	const openReconsideration = (
-		ctx: ExtensionContext,
-		active: ActiveDecision,
-		plan: Extract<DecisionProtocolPlan, { readonly outcome: "unlock" }>,
-		reviewRecord: UnlockReviewRecord,
-	): void => {
-		const claim = active.claim;
-		const controller = options.controllerHolder.controller;
-		if (
-			controller === null ||
-			!owns(claim) ||
-			active.invalidated ||
-			currentConsumedDecision() !== active
-		)
-			return;
-		// The superseded initial candidate never commits. Close this decision
-		// window without attempts, then begin the replacement inquiry under
-		// the same lock cycle; only an accepted durable continuation may spend
-		// continuation budget.
-		pendingFinalization = null;
-		// Capture the local generation before any external boundary: manual
-		// unlock, takeover or restartLockCycle all run
-		// clearOperationalPendingWork which bumps localActivityGeneration, so a
-		// mismatch after the boundary proves this challenge is stale for the
-		// replacement cycle.
-		const challengeGeneration = localActivityGeneration;
-		const reconsideration = {
-			feedback: buildReconsiderationFeedback({
-				action: "unlock",
-				reasonType: plan.reasonType,
-				reason: plan.reason,
-			}),
-			rootExchangeId: active.logicalRootExchangeId,
-			challengedBy: reviewRecord,
-		};
-		// Retire the old phase BEFORE the reentrant fold dispatch: a user
-		// takeover, manual unlock or lock-cycle restart inside sendMessage must
-		// find no live review candidate and no usable challenge state. After the
-		// boundary the exact fences are rechecked; ownership alone is not proof
-		// the decision epoch survived.
-		const fold = active.inquiry.cancel();
-		active.invalidated = true;
-		activeDecision = null;
-		selfDecisionRun = { kind: "none" };
-		if (fold !== null) {
-			pendingInquiryCleanup = {
-				...fold,
-				details: {
-					...fold.details,
-					watchdogOutcome: "invalidated" as const,
-				} as InquiryFoldMessage["details"],
-			};
-			retryInquiryCleanup();
-		}
-		// Exact post-boundary fences: a restartLockCycle or takeover fired from
-		// the cleanup boundary must leave this stale challenge unable to open,
-		// charge, publish or unlock on the replacement cycle.
-		const liveController = options.controllerHolder.controller;
-		const stillCurrent =
-			liveController === controller &&
-			owns(claim) &&
-			!stopped &&
-			isCurrentMain() &&
-			liveController !== null &&
-			// Any lifecycle replacement after the boundary bumps the local
-			// generation; a mismatch strands the stale challenge.
-			localActivityGeneration === challengeGeneration &&
-			pendingFinalization === null &&
-			activeDecision === null &&
-			pendingUnlockReview === null;
-		if (!stillCurrent) {
-			// Old candidate never commits; the lock cycle stays under whatever
-			// terminal state the boundary callback produced.
-			return;
-		}
-		applyTransition(
-			controller.invalidateDecision(active.decisionId),
-			undefined,
-			{ claim },
-		);
-		const transition = controller.beginDecision(now());
-		if (!transition.applied) {
-			// Cannot open the replacement inquiry: the superseded candidate is
-			// never released; the lock cycle stays under existing accounting.
-			silentlyAbandonDecision();
-			return;
-		}
-		pendingReconsiderationForOpen = reconsideration;
-		applyTransition(transition, undefined, { claim });
-		pendingReconsiderationForOpen = undefined;
-		const newActive: ActiveDecision | null =
-			activeDecision as ActiveDecision | null;
-		if (newActive !== null && owns(claim)) {
-			const opened: ActiveDecision = newActive;
-			appendUnlockReviewRecord(ctx, {
-				...reviewRecord,
-				reconsiderExchangeId: opened.exchangeId,
-			});
 		}
 	};
 
@@ -2306,30 +2151,28 @@ export function createDecisionRuntime(
 		operation.started = true;
 		const sourceSession = ctx.sessionManager.getSessionId();
 		const sourceLeaf = ctx.sessionManager.getLeafId();
-		let taskFrame: ReturnType<typeof captureTaskAssessmentFrame> | undefined;
-		let taskRecordAtStart: string | null | undefined;
-		let taskPrompt = "";
-		try {
-			taskFrame = captureTaskAssessmentFrame(ctx.sessionManager);
-			taskRecordAtStart = taskFrame.position.recordId;
-			taskPrompt = taskAssessmentPrompt(taskFrame);
-		} catch {
-			// No task can be recovered from an unavailable branch.
-		}
-		operation.taskPublicationCurrent = (): boolean => {
-			if (taskRecordAtStart == null) return true;
-			try {
-				const session = sessionContext?.sessionManager;
-				if (session?.getSessionId() !== sourceSession) return false;
-				const branch = session.getBranch();
-				return (
-					branch.some((entry) => entry.id === sourceLeaf) &&
-					readTaskBranch(session, branch).recordId === taskRecordAtStart
-				);
-			} catch {
-				return false;
-			}
-		};
+		const evidence = captureAuthorizedWorkEvidence(ctx.sessionManager);
+		const latestInput =
+			evidence.trustedUserText.findLast((text) => text.trim()) ?? "";
+		const scopeBoundary =
+			evidence.trustedUserText.findLast(
+				(text) =>
+					hasExplicitWorkHold(text) ||
+					isExplicitWorkResumption(text) ||
+					explicitVerificationStep(text) !== undefined,
+			) ?? "";
+		const userHold = hasExplicitWorkHold(scopeBoundary);
+		const requestedVerification = explicitVerificationStep(latestInput);
+		// Provenance only identifies the speaker. A new cycle needs a usable
+		// verification request or explicit resumption before recovery can run.
+		// In a live cycle a prior accepted handoff establishes continuity,
+		// never new scope; a later user hold still wins.
+		const authorized =
+			!userHold &&
+			(requestedVerification !== undefined ||
+				isExplicitWorkResumption(latestInput) ||
+				controller.snapshot.attempt > 0);
+		const verificationStep = buildAuthorizedVerificationStep(evidence.inputs);
 		const sourceModel =
 			ctx.model === undefined
 				? undefined
@@ -2349,12 +2192,6 @@ export function createDecisionRuntime(
 			)
 				return false;
 			const branch = ctx.sessionManager.getBranch();
-			if (
-				taskRecordAtStart !== undefined &&
-				readTaskBranch(ctx.sessionManager, branch).recordId !==
-					taskRecordAtStart
-			)
-				return false;
 			const index = branch.findIndex((entry) => entry.id === sourceLeaf);
 			// Context-excluded audit/usage metadata is not a new model source.
 			return (
@@ -2364,7 +2201,7 @@ export function createDecisionRuntime(
 					.every(
 						(entry) =>
 							(entry.type === "custom_message" &&
-								entry.id === taskRecordAtStart) ||
+								entry.customType === IMPLICIT_TASK_MESSAGE_TYPE) ||
 							sessionEntryToContextMessages(entry).every(
 								(message) => convertToLlm([message]).length === 0,
 							),
@@ -2415,24 +2252,19 @@ export function createDecisionRuntime(
 						reason: decision.reason,
 						callback: isWaitCallbackReasonType(decision.matchedReasonType),
 					};
-		const waitAtReviewBoundary = managedWait;
 		let macro: UnlockReviewProjection | undefined;
 		if (config.unlockReviewEnabled) {
 			try {
 				macro = buildUnlockReviewProjection(
 					ctx.sessionManager.buildContextEntries(),
+					(entry) => isTrustedTaskInput(ctx.sessionManager, entry),
 				);
 			} catch {
 				/* Incomplete review releases the current candidate. */
 			}
 		}
 		let reviewFailure: WatchdogFailure["stage"] | undefined;
-		let reviewDisposition:
-			| "supported"
-			| "challenged"
-			| "abstained"
-			| "incomplete"
-			| undefined;
+		let reviewDisposition: UnlockReviewReport["outcome"]["kind"] | undefined;
 		try {
 			if (!ctx.model)
 				throw new Error("The main session has no selected model.");
@@ -2464,7 +2296,6 @@ export function createDecisionRuntime(
 				},
 				reasonTypes: config.reasonTypes,
 				continueReasonTypes: config.continueReasonTypes,
-				assessImplicitTask: taskPrompt !== "",
 				signal: operation.abort.signal,
 				isCurrent: current,
 				prompt: (file, feedback) =>
@@ -2475,7 +2306,6 @@ export function createDecisionRuntime(
 						file,
 					) +
 					(supplement ? `\n\n${supplement}` : "") +
-					taskPrompt +
 					(feedback ? `\n\n${feedback}` : ""),
 				correction: (error, file, rejection) =>
 					buildDecisionFileReaskPrompt(
@@ -2540,163 +2370,126 @@ export function createDecisionRuntime(
 						...observation,
 					});
 				},
-				review: config.unlockReviewEnabled
-					? async (candidate) => {
-							if (!current() || candidate.kind !== "unlock") return undefined;
-							const discovery =
-								options.reviewService !== undefined
-									? {
-											status: "available" as const,
-											service: options.reviewService,
-										}
-									: discoverUnlockReviewService();
-							const base = {
-								version: 1,
-								projectionVersion: UNLOCK_REVIEW_PROJECTION_VERSION,
-								exchangeId: active.exchangeId,
-								cycleId: active.protocol.currentCycleId,
-								childSessionId: operation.sessionId,
-							};
-							if (discovery.status !== "available" || macro === undefined) {
-								const reason =
-									discovery.status === "available" ? "error" : discovery.status;
-								reviewDisposition = "incomplete";
-								reviewFailure = "review-not-submitted";
-								warnReviewSkipped(ctx, reason);
+				review:
+					config.unlockReviewEnabled && !userHold
+						? async (candidate) => {
+								if (!current() || candidate.kind !== "unlock") return undefined;
+								const discovery =
+									options.reviewService !== undefined
+										? {
+												status: "available" as const,
+												service: options.reviewService,
+											}
+										: discoverUnlockReviewService();
+								const base = {
+									version: 1,
+									projectionVersion: UNLOCK_REVIEW_PROJECTION_VERSION,
+									exchangeId: active.exchangeId,
+									cycleId: active.protocol.currentCycleId,
+									childSessionId: operation.sessionId,
+								};
+								if (discovery.status !== "available" || macro === undefined) {
+									const reason =
+										discovery.status === "available"
+											? "error"
+											: discovery.status;
+									reviewDisposition = "incomplete";
+									reviewFailure = "review-not-submitted";
+									warnReviewSkipped(ctx, reason);
+									audit(UNLOCK_REVIEW_ENTRY_TYPE, {
+										...base,
+										outcome: "incomplete",
+										incompleteReason: reason,
+										incompleteStage: "not-submitted",
+									});
+									return undefined;
+								}
+								const plan = planFor(candidate);
+								if (plan.outcome !== "unlock") return undefined;
+								const state: PendingUnlockReview = {
+									active,
+									cycleId: active.protocol.currentCycleId,
+									plan,
+									abort: operation.abort,
+									settled: false,
+								};
+								pendingUnlockReview = state;
+								observePrivateProgress(active, { stage: "reviewing" });
+								const proposal: UnlockReviewCandidate = {
+									action: "unlock",
+									disposition:
+										decideWatchdogDisposition(
+											"unlock",
+											candidate.reasonType,
+										) === "pause"
+											? "pause"
+											: "stop",
+									reasonType: candidate.reasonType,
+									reason: candidate.reason,
+								};
+								const packet = buildReviewPacket(macro, proposal);
+								const report: UnlockReviewReport =
+									packet.kind === "inadmissible"
+										? {
+												outcome: {
+													kind: "incomplete",
+													reason: packet.reason,
+													stage: "not-submitted",
+												},
+											}
+										: await runUnlockReview(
+												discovery.service,
+												packet.request,
+												operation.abort.signal,
+											);
+								state.settled = true;
+								if (pendingUnlockReview === state) pendingUnlockReview = null;
+								if (!current()) return undefined;
+								reviewDisposition = report.outcome.kind;
+								if (report.outcome.kind === "abstained") {
+									reviewFailure = "review-insufficient-evidence";
+									warnReviewSkipped(ctx, undefined, "answered");
+								}
+								if (report.outcome.kind === "incomplete") {
+									reviewFailure =
+										report.outcome.stage === "not-submitted"
+											? "review-not-submitted"
+											: "review-no-answer";
+									warnReviewSkipped(
+										ctx,
+										report.outcome.reason,
+										report.outcome.stage,
+										packet.kind === "inadmissible" ? packet.bytes : undefined,
+									);
+								}
 								audit(UNLOCK_REVIEW_ENTRY_TYPE, {
 									...base,
-									outcome: "incomplete",
-									incompleteReason: reason,
-									incompleteStage: "not-submitted",
+									outcome: reviewDisposition,
+									...(report.outcome.kind === "incomplete"
+										? {
+												incompleteReason: report.outcome.reason,
+												incompleteStage: report.outcome.stage,
+											}
+										: {}),
+									...(packet.kind === "inadmissible" &&
+									packet.bytes !== undefined
+										? {
+												packetBytes: packet.bytes,
+												packetLimitBytes: REVIEW_PACKET_ADMISSION_BYTES,
+											}
+										: {}),
+									backend: report.backend,
+									model: report.model,
+									usage: report.usage,
+									...(report.contextOverflow === true
+										? { contextOverflow: true }
+										: {}),
 								});
-								return undefined;
+								return report.outcome.kind === "challenged"
+									? buildReconsiderationFeedback(proposal)
+									: undefined;
 							}
-							const plan = planFor(candidate);
-							if (plan.outcome !== "unlock") return undefined;
-							const state: PendingUnlockReview = {
-								active,
-								cycleId: active.protocol.currentCycleId,
-								plan,
-								abort: operation.abort,
-								settled: false,
-							};
-							pendingUnlockReview = state;
-							observePrivateProgress(active, { stage: "reviewing" });
-							const proposal = {
-								action: "unlock" as const,
-								reasonType: candidate.reasonType,
-								reason: candidate.reason,
-							};
-							const assessment = candidate.taskAssessment;
-							const frame = taskFrame;
-							const previous = frame?.position.state;
-							const inScope =
-								frame !== undefined &&
-								(previous?.disposition === "active" ||
-									previous?.disposition === "waiting" ||
-									(assessment?.scope === "track" && frame.inputs.length !== 0));
-							const dependency = assessment?.dependency ?? previous?.dependency;
-							const verifiedWake =
-								dependency !== undefined &&
-								waitAtReviewBoundary !== undefined &&
-								managedWait === waitAtReviewBoundary &&
-								waitAtReviewBoundary.controller.snapshot.callbackSuspended &&
-								waitAtReviewBoundary.sessionId === frame?.position.sessionId &&
-								waitAtReviewBoundary.recordId === frame?.position.recordId &&
-								waitAtReviewBoundary.registration.run.runId ===
-									dependency.runId &&
-								waitAtReviewBoundary.registration.run.repository.toLowerCase() ===
-									dependency.repository.toLowerCase();
-							const packet = buildReviewPacket(
-								macro,
-								proposal,
-								inScope
-									? {
-											authorityEntryIds: [
-												...new Set([
-													...(previous?.sourceEntryIds ?? []),
-													...frame.inputs.map((entry) => entry.id),
-												]),
-											],
-											inputEntryIds: frame.inputs.map((entry) => entry.id),
-											outstandingBefore: previous?.remaining ?? [],
-											remainingClaim:
-												assessment?.remaining ?? previous?.remaining ?? [],
-											constraints:
-												assessment?.constraints ?? previous?.constraints ?? [],
-											evidenceEntryIds: assessment?.evidence ?? [],
-											proposedCoverage: assessment?.verified ?? [],
-											dependency,
-											wake: {
-												registered: verifiedWake,
-												detail: verifiedWake
-													? "Matching managed wait registered at the review boundary."
-													: "No matching host-verified registration at the review boundary; other wakes are unknown.",
-											},
-										}
-									: undefined,
-							);
-							const report: UnlockReviewReport =
-								packet.kind === "inadmissible"
-									? {
-											outcome: {
-												kind: "incomplete",
-												reason: packet.reason,
-												stage: "not-submitted",
-											},
-										}
-									: await runUnlockReview(
-											discovery.service,
-											packet.request,
-											operation.abort.signal,
-										);
-							state.settled = true;
-							if (pendingUnlockReview === state) pendingUnlockReview = null;
-							if (!current()) return undefined;
-							reviewDisposition = report.outcome.kind;
-							if (report.outcome.kind === "abstained") {
-								reviewFailure = "review-insufficient-evidence";
-								warnReviewSkipped(ctx, undefined, "answered");
-							}
-							if (report.outcome.kind === "incomplete") {
-								reviewFailure =
-									report.outcome.stage === "not-submitted"
-										? "review-not-submitted"
-										: "review-no-answer";
-								warnReviewSkipped(
-									ctx,
-									report.outcome.reason,
-									report.outcome.stage,
-									packet.kind === "inadmissible" ? packet.bytes : undefined,
-								);
-							}
-							audit(UNLOCK_REVIEW_ENTRY_TYPE, {
-								...base,
-								outcome: reviewDisposition,
-								...(report.outcome.kind === "incomplete"
-									? {
-											incompleteReason: report.outcome.reason,
-											incompleteStage: report.outcome.stage,
-										}
-									: {}),
-								...(packet.kind === "inadmissible" && packet.bytes !== undefined
-									? {
-											packetBytes: packet.bytes,
-											packetLimitBytes: REVIEW_PACKET_ADMISSION_BYTES,
-										}
-									: {}),
-								backend: report.backend,
-								model: report.model,
-								usage: report.usage,
-								...(report.contextOverflow === true
-									? { contextOverflow: true }
-									: {}),
-							});
-							return report.outcome.kind === "challenged"
-								? `An independent reviewer challenged your previous unlock (${candidate.reasonType}: ${candidate.reason}). The reviewer's challenge is an opinion, not new evidence or a user decision; it may be wrong. Recheck the original permitted facts, then write the replacement result under the same file contract. The reviewer does not choose your action.`
-								: undefined;
-						}
-					: undefined,
+						: undefined,
 			});
 			operation.drained = true;
 			if (!scopeCurrent()) {
@@ -2723,14 +2516,13 @@ export function createDecisionRuntime(
 				if (!scopeCurrent()) return;
 				operation.completed = true;
 				const cycleId = active.protocol.currentCycleId;
-				const before = taskFrame?.position.state;
 				pendingFinalization = {
 					active,
 					cycleId,
 					plan: { outcome: "ignored" },
 					failure: {
 						stage: "private-execution",
-						remaining: before?.disposition === "active" ? before.remaining : [],
+						nextStep: authorized ? verificationStep : "",
 					},
 				};
 				await deliverPending(ctx);
@@ -2744,7 +2536,6 @@ export function createDecisionRuntime(
 				throw new Error("Private decision owner mismatch.");
 			operation.completed = true;
 			let plan: DecisionProtocolPlan;
-			let draft: ReturnType<typeof draftImplicitTask> = null;
 			if (result.kind === "decision-failed") {
 				controller.restoreInvalidDecisionAttempts(
 					active.decisionId,
@@ -2771,37 +2562,58 @@ export function createDecisionRuntime(
 						"The private decision no longer satisfies the active reason policy.",
 					);
 				plan = planFor(validation.decision);
+			}
+			if (userHold) {
+				const cancelled = isExplicitWorkCancellation(scopeBoundary);
+				plan = {
+					outcome: "unlock",
+					cycleId: active.protocol.currentCycleId,
+					callback: false,
+					reasonType: cancelled ? "USER_CANCELLED" : "WAIT_USER",
+					reason: cancelled
+						? "The user cancelled this work; no automatic resume is scheduled."
+						: "The latest user instruction put this work on hold. Resume only after the user reauthorizes it.",
+				};
+			}
+			let failure: WatchdogFailure | undefined;
+			if (result.kind === "decision-failed" && authorized) {
+				failure = { stage: "private-format", nextStep: verificationStep };
+			}
+			if (plan.outcome === "unlock") {
+				const permissionBoundary =
+					plan.reasonType === "WAIT_USER" || plan.reasonType === "JOB_BLOCKED";
 				if (
-					taskFrame !== undefined &&
-					result.decision.taskAssessment !== undefined
+					!permissionBoundary &&
+					plan.callback &&
+					reviewDisposition !== "continue"
 				) {
-					const assessment = result.decision.taskAssessment;
-					const previous = taskFrame.position.state;
-					const run = previous?.dependency;
-					const ci = previous?.ciResult;
-					const needsMainCheck =
-						plan.outcome === "unlock" &&
-						plan.reasonType === "JOB_DONE" &&
-						ci?.success &&
-						run !== undefined &&
-						ctx.isProjectTrusted() &&
-						(assessment.dependency === undefined ||
-							sameGitHubRun(assessment.dependency, run)) &&
-						assessment.verified.some(
-							({ deliverable }) =>
-								isMainBranchObligation(deliverable) &&
-								previous?.remaining.includes(deliverable),
-						);
-					const mainVerified = needsMainCheck
-						? await verifyMainAtGitHubRun(
-								options.pi,
-								run,
-								ci.headSha,
-								ctx.cwd,
-								operation.abort.signal,
-							)
-						: false;
-					if (!scopeCurrent()) {
+					const selection = selectObservedGitHubRun(evidence);
+					const run =
+						ctx.isProjectTrusted() && selection.kind === "found"
+							? await bindObservedGitHubRun(
+									options.pi,
+									selection.run,
+									{
+										trustedUserText: evidence.trustedUserText,
+										toolText: evidence.toolText
+											.flatMap(jsonRowsFromToolText)
+											.map((row) => JSON.stringify(row)),
+									},
+									ctx.cwd,
+									operation.abort.signal,
+								)
+							: null;
+					const registration =
+						run === null || !current()
+							? undefined
+							: await (options.watchGitHubRun ?? watchGitHubRun)(
+									options.pi,
+									run,
+									ctx.cwd,
+									operation.abort.signal,
+								);
+					if (!current()) {
+						if (registration?.kind === "watching") registration.cancel();
 						if (
 							activeDecision === active &&
 							!active.invalidated &&
@@ -2810,321 +2622,105 @@ export function createDecisionRuntime(
 							deferDecisionOnBusy(active);
 						return;
 					}
-					draft = draftImplicitTask(
-						taskFrame,
-						assessment,
-						reviewDisposition === "supported",
-						mainVerified,
-					);
-				}
-			}
-			const previousTask = taskFrame?.position.state;
-			const openTask =
-				previousTask?.disposition === "active" ||
-				previousTask?.disposition === "waiting";
-			let taskPauseNotice: string | undefined;
-			if (
-				draft === null &&
-				result.kind === "decision" &&
-				openTask &&
-				result.decision.taskAssessment?.scope !== "unchanged"
-			) {
-				taskPauseNotice = "The next task scope could not be verified.";
-				draft = {
-					...previousTask,
-					revision: previousTask.revision + 1,
-					disposition: "paused",
-					reason: taskPauseNotice,
-				};
-			}
-			const task =
-				draft ??
-				(openTask
-					? { ...previousTask, revision: previousTask.revision + 1 }
-					: null);
-			const explicitScopeStop =
-				(task ?? previousTask)?.disposition === "paused" ||
-				task?.disposition === "cancelled";
-			let watchForTask: ManagedWait | undefined;
-			let externalCheckBlocked = false;
-			if (
-				task !== null &&
-				!explicitScopeStop &&
-				plan.outcome === "unlock" &&
-				task.dependency !== undefined &&
-				task.ciResult === undefined &&
-				plan.reasonType !== "WAIT_USER" &&
-				taskFrame !== undefined &&
-				ctx.isProjectTrusted() &&
-				config.reasonTypes.some(isWaitCallbackReasonType)
-			) {
-				const runEvidence = captureTaskRunEvidence(
-					ctx.sessionManager,
-					taskFrame,
-				);
-				const run = await bindObservedGitHubRun(
-					options.pi,
-					task.dependency,
-					runEvidence,
-					ctx.cwd,
-					operation.abort.signal,
-				);
-				const canVerify = config.continueReasonTypes.some(
-					(item) => item.toUpperCase() === "VERIFYING",
-				);
-				const related =
-					run !== null && current() && canVerify && task.remaining.length > 1
-						? await inspectRelatedGitHubRuns(
-								options.pi,
-								run,
-								runEvidence.latestReport,
-								task.queriedRunIds ?? [],
-								ctx.cwd,
-								operation.abort.signal,
-							)
-						: null;
-				const registered =
-					run === null || related !== null || !current()
-						? undefined
-						: await (options.watchGitHubRun ?? watchGitHubRun)(
-								options.pi,
-								run,
-								ctx.cwd,
-								operation.abort.signal,
-							);
-				const mismatched =
-					run !== null &&
-					registered !== undefined &&
-					registered.kind !== "unavailable" &&
-					(!sameGitHubRun(run, registered.run) ||
-						(run.expectedHeadSha !== undefined &&
-							(registered.kind === "terminal"
-								? registered.headSha
-								: registered.run.expectedHeadSha
-							)?.toLowerCase() !== run.expectedHeadSha.toLowerCase()));
-				if (mismatched && registered?.kind === "watching") registered.cancel();
-				const registration = mismatched ? undefined : registered;
-				if (!current()) {
-					if (registration?.kind === "watching") registration.cancel();
-					if (
-						activeDecision === active &&
-						!active.invalidated &&
-						owns(active.claim)
-					)
-						deferDecisionOnBusy(active);
-					return;
-				}
-				if (related?.kind === "checked") {
-					const reason = `Inspected related GitHub Actions runs (${related.summary}). Verify the remaining authorized work before waiting.`;
-					plan = {
-						outcome: "continue",
-						cycleId: plan.cycleId,
-						reasonType: "VERIFYING",
-						reason,
-					};
-					draft = {
-						...task,
-						disposition: "active",
-						reason,
-						queriedRunIds: [
-							...new Set([...(task.queriedRunIds ?? []), ...related.runIds]),
-						],
-						...(related.primaryResult === undefined
-							? {}
-							: {
-									ciResult: {
-										headSha: related.primaryResult.headSha,
-										success: related.primaryResult.conclusion === "success",
-									},
-								}),
-					};
-				} else if (registration?.kind === "watching") {
-					const wait: ManagedWait = {
-						claim: active.claim,
-						controller,
-						sessionId: sourceSession,
-						registration,
-						recordId: null,
-						dispatching: false,
-					};
-					managedWait = wait;
-					watchForTask = wait;
-					const remember = (
-						observation: NonNullable<ManagedWait["result"]>,
-					): void => {
-						if (managedWait !== wait) return;
-						wait.result = observation;
-						drainManagedWait();
-					};
-					void registration.completion.then(remember, () =>
-						remember({
-							kind: "unavailable",
-							reason: "The watcher failed to deliver its run result.",
-						}),
-					);
-					const reason = `Waiting for GitHub Actions ${registration.run.repository} run ${registration.run.runId}.`;
-					plan = {
-						...plan,
-						reasonType: "WAIT_CALLBACK",
-						reason,
-						callback: true,
-					};
-					draft = { ...task, disposition: "waiting", reason };
-				} else if (registration?.kind === "terminal" && canVerify) {
-					const reason = `GitHub Actions run ${registration.run.runId} already concluded ${registration.conclusion}; verify the remaining work.`;
-					plan = {
-						outcome: "continue",
-						cycleId: plan.cycleId,
-						reasonType: "VERIFYING",
-						reason,
-					};
-					draft = {
-						...task,
-						disposition: "active",
-						reason,
-						ciResult: {
-							headSha: registration.headSha,
-							success: registration.conclusion === "success",
-						},
-					};
-				} else {
-					externalCheckBlocked =
-						related?.kind === "unavailable" ||
-						registration?.kind === "unavailable" ||
-						mismatched;
-					const missing =
-						related?.kind === "unavailable"
-							? related.reason
-							: registration?.kind === "unavailable"
-								? registration.reason
-								: run === null
-									? "Cannot verify the exact GitHub Actions run from authorized branch evidence. Supply the exact run URL or an attributable run result."
-									: mismatched
-										? "The watcher returned a different run or revision. Verify the exact intended run before resuming."
-										: "The run result did not establish a safe automatic next step. Verify the remaining work before resuming.";
-					taskPauseNotice = `${missing} This task will not resume automatically.`;
-					draft = { ...task, disposition: "paused", reason: taskPauseNotice };
-				}
-			}
-			if (
-				watchForTask === undefined &&
-				taskPauseNotice === undefined &&
-				task !== null &&
-				!explicitScopeStop &&
-				plan.outcome === "unlock"
-			) {
-				const acceptsReview =
-					!config.unlockReviewEnabled ||
-					reviewDisposition === "supported" ||
-					(reviewDisposition === "challenged" && result.reconsidered);
-				if (plan.callback) {
-					// Managed waits need an owned registration, not the model's promise.
-					taskPauseNotice =
-						"No current verified dependency is available to register a wake. Identify the exact dependency or resume the remaining authorized work manually.";
-					draft = { ...task, disposition: "paused", reason: taskPauseNotice };
-				} else if (plan.reasonType === "JOB_DONE") {
-					if (
-						task.remaining.length !== 0 ||
-						draft === null ||
-						task.evidenceEntryIds.length === 0 ||
-						(task.dependency !== undefined &&
-							task.ciResult?.success !== true) ||
-						(!openTask && reviewDisposition !== "supported") ||
-						!acceptsReview
-					) {
-						taskPauseNotice =
-							"Completion is unverified. The task remains open.";
-						draft = {
-							...task,
-							remaining:
-								task.remaining.length > 0 && acceptsReview
-									? task.remaining
-									: taskFrame
-										? [
-												...new Set([
-													...unresolvedTaskScope(taskFrame),
-													...task.remaining,
-												]),
-											]
-										: task.remaining,
-							disposition: "paused",
-							reason: taskPauseNotice,
+					const exact =
+						run !== null &&
+						registration !== undefined &&
+						registration.kind !== "unavailable" &&
+						sameGitHubRun(run, registration.run) &&
+						(run.expectedHeadSha === undefined ||
+							run.expectedHeadSha.toLowerCase() ===
+								(registration.kind === "terminal"
+									? registration.headSha
+									: registration.run.expectedHeadSha
+								)?.toLowerCase());
+					if (registration?.kind === "watching" && exact) {
+						const wait: ManagedWait = {
+							claim: active.claim,
+							controller,
+							sessionId: sourceSession,
+							registration,
+							wakeId: active.exchangeId,
+							dispatching: false,
+						};
+						managedWait = wait;
+						void registration.completion.then(
+							(value) => {
+								if (managedWait !== wait) return;
+								wait.result = value;
+								drainManagedWait();
+							},
+							() => {
+								if (managedWait !== wait) return;
+								wait.result = {
+									kind: "unavailable",
+									reason:
+										"The watcher failed to deliver the registered result.",
+								};
+								drainManagedWait();
+							},
+						);
+						plan = {
+							...plan,
+							reason: `Waiting for GitHub Actions ${registration.run.repository} run ${registration.run.runId}.`,
+						};
+					} else if (registration?.kind === "terminal" && exact && authorized) {
+						plan = {
+							outcome: "continue",
+							cycleId: plan.cycleId,
+							reasonType: "VERIFYING",
+							reason: `Verify remaining authorized work against GitHub Actions ${registration.run.repository} run ${registration.run.runId} (${registration.conclusion}); this does not authorize publication or cleanup.`,
 						};
 					} else {
-						draft = { ...task, disposition: "completed", reason: plan.reason };
+						if (registration?.kind === "watching") registration.cancel();
+						// A credential gate is not something to retry in a recovery turn.
+						if (
+							registration?.kind === "unavailable" &&
+							registration.cause === "authentication-required"
+						) {
+							plan = {
+								...plan,
+								callback: false,
+								reasonType: "WAIT_USER",
+								reason: registration.reason,
+							};
+						} else {
+							failure = {
+								stage: reviewFailure ?? "external-wake-verification",
+								nextStep: authorized ? buildExternalWakeVerificationStep() : "",
+							};
+						}
 					}
-				} else {
-					draft = { ...task, disposition: "paused", reason: plan.reason };
+				} else if (!permissionBoundary && reviewDisposition === "continue") {
+					const nextStep = requestedVerification;
+					if (nextStep !== undefined && ctx.isProjectTrusted()) {
+						plan = {
+							outcome: "continue",
+							cycleId: plan.cycleId,
+							reasonType: "VERIFYING",
+							reason: nextStep,
+						};
+					} else {
+						failure = {
+							stage: "review-next-action-unverified",
+							nextStep: authorized ? verificationStep : "",
+						};
+					}
+				} else if (!permissionBoundary && reviewFailure !== undefined) {
+					failure = {
+						stage: reviewFailure,
+						nextStep: authorized ? verificationStep : "",
+					};
 				}
-			} else if (
-				task !== null &&
-				!explicitScopeStop &&
-				plan.outcome === "invalid"
-			) {
-				draft = {
-					...task,
-					disposition: "paused",
-					reason: "The private decision did not settle with a valid outcome.",
-				};
 			}
-			const taskDraft = draft;
-			const failureStage =
-				result.kind === "decision-failed"
-					? "private-format"
-					: plan.outcome === "unlock" &&
-							(plan.reasonType === "JOB_DONE" || plan.callback) &&
-							watchForTask === undefined &&
-							!externalCheckBlocked
-						? reviewFailure
-						: undefined;
-			const remaining =
-				previousTask?.disposition === "active" ? previousTask.remaining : [];
 			pendingFinalization = {
 				active,
-				...(!explicitScopeStop &&
-				failureStage !== undefined &&
-				remaining.length > 0
-					? { failure: { stage: failureStage, remaining } }
-					: {}),
 				cycleId: active.protocol.currentCycleId,
 				plan,
+				failure,
 				reconsidered: result.reconsidered,
 				reviewSettled: true,
 				reviewDisposition,
 				session: result.session,
-				taskScopeStopped: explicitScopeStop || taskPauseNotice !== undefined,
-				taskPauseNotice:
-					taskPauseNotice === undefined ||
-					taskDraft === null ||
-					taskDraft.remaining.length === 0
-						? taskPauseNotice
-						: `${taskPauseNotice}\nStill open: ${taskDraft.remaining.join("; ")}`,
-				...(taskDraft === null
-					? {}
-					: {
-							applyTaskSnapshot: () => {
-								const before = readTaskBranch(ctx.sessionManager);
-								if (before.recordId !== taskRecordAtStart) return false;
-								const receipt = publishTaskState(
-									options.pi,
-									ctx,
-									before,
-									taskDraft,
-								);
-								if (receipt === null) {
-									if (
-										watchForTask !== undefined &&
-										managedWait === watchForTask
-									)
-										cancelManagedWait();
-									return false;
-								}
-								taskRecordAtStart = receipt.recordId;
-								if (watchForTask !== undefined)
-									watchForTask.recordId = receipt.recordId;
-								return true;
-							},
-						}),
 			};
 			await deliverPending(ctx);
 			drainManagedWait();
@@ -3137,7 +2733,9 @@ export function createDecisionRuntime(
 				cycleId: active.protocol.currentCycleId,
 				message: "Private decision execution failed; no outcome was accepted.",
 			});
-			silentlyAbandonDecision();
+			silentlyAbandonDecision(
+				"The private decision could not be completed. Review the watchdog diagnostic before resuming.",
+			);
 		} finally {
 			operation.drained = true;
 			if (
@@ -3316,7 +2914,9 @@ export function createDecisionRuntime(
 					message: originalErrorMessage(error),
 				});
 			}
-			silentlyAbandonDecision();
+			silentlyAbandonDecision(
+				"The watchdog could not open the private decision. Inspect its diagnostic before resuming.",
+			);
 		}
 	};
 
@@ -3569,12 +3169,25 @@ export function createDecisionRuntime(
 	 */
 	const restartLockCycle = (
 		ctx?: RuntimeContext,
-		restartOptions?: { readonly notifyLocked?: boolean },
+		restartOptions?: {
+			readonly notifyLocked?: boolean;
+			readonly userTakeover?: boolean;
+		},
 	): void => {
 		const claim = getMainClaim();
 		const controller = currentController(claim);
 		if (claim === null || controller === null || !owns(claim)) return;
 
+		const before = controller.snapshot;
+		const interrupted =
+			activeDecision ?? pendingContinuationPublication?.active;
+		const reportTakeover =
+			restartOptions?.userTakeover === true &&
+			before.locked &&
+			((interrupted !== undefined && interrupted !== null) ||
+				before.decisionOpen ||
+				before.attempt > 0 ||
+				before.decisionFailed);
 		const unlockTransition = controller.unlock();
 		if (stopIfStale(claim)) return;
 
@@ -3586,6 +3199,16 @@ export function createDecisionRuntime(
 			claim,
 		});
 		if (stopIfStale(claim)) return;
+		if (reportTakeover && unlockTransition.applied) {
+			appendHostOutcome({
+				reasonType: "USER_TAKEOVER",
+				reason:
+					"New user input ended the previous automatic cycle. It does not resume on its own.",
+				exchangeId: interrupted?.exchangeId ?? `takeover-${publicationCycle}`,
+				cycleId: interrupted?.protocol.currentCycleId ?? 0,
+			});
+			if (stopIfStale(claim)) return;
+		}
 
 		const lockTransition = controller.lock();
 		if (stopIfStale(claim)) return;
@@ -3698,11 +3321,6 @@ export function createDecisionRuntime(
 			if (!exhaustionEventPublished) {
 				if (exhaustionEventPublicationInFlight) return;
 				exhaustionEventPublicationInFlight = true;
-				if (sessionContext !== null)
-					requestTaskPause(
-						sessionContext,
-						"The continuation budget was exhausted.",
-					);
 				try {
 					const exhaustedEvent = createExhaustedWatchdogEvent({
 						occurredAtMs: now(),
@@ -4415,7 +4033,10 @@ export function createDecisionRuntime(
 					publicationCycle === pending.publicationCycle &&
 					lifecycleGeneration === pending.lifecycleGeneration
 				)
-					silentlyAbandonDecision();
+					silentlyAbandonDecision(
+						"The continuation could not be delivered. Check the active session before resuming.",
+						pending.active,
+					);
 				return false;
 			};
 			let receipt: () => boolean | undefined;
@@ -4505,138 +4126,6 @@ export function createDecisionRuntime(
 			return false;
 		}
 
-		// Optional AI-unlock review: only a current, valid, initial unlock
-		// candidate from a non-reconsideration inquiry is eligible, exactly
-		// once per logical decision, before its effect is committed. Every
-		// other outcome and a reconsidered result skip this branch entirely.
-		if (
-			plan.outcome === "unlock" &&
-			config.unlockReviewEnabled &&
-			!active.isReconsideration &&
-			pending.reconsidered !== true &&
-			active.logicalRootExchangeId === active.exchangeId &&
-			pending.reviewSettled !== true
-		) {
-			if (pendingUnlockReview === null) {
-				const service: ReviewServiceLike | undefined = options.reviewService;
-				const discovery =
-					service !== undefined
-						? ({ status: "available", service } as const)
-						: discoverUnlockReviewService();
-				if (discovery.status !== "available") {
-					pending.reviewSettled = true;
-					pending.reviewDisposition = "incomplete";
-					appendUnlockReviewRecord(ctx, {
-						version: 1,
-						projectionVersion: UNLOCK_REVIEW_PROJECTION_VERSION,
-						exchangeId: active.exchangeId,
-						cycleId,
-						outcome: "incomplete",
-						incompleteReason: discovery.status,
-						incompleteStage: "not-submitted",
-					});
-				} else {
-					let snapshotEntries: ReturnType<
-						typeof ctx.sessionManager.buildContextEntries
-					>;
-					try {
-						snapshotEntries = ctx.sessionManager.buildContextEntries();
-					} catch {
-						pending.reviewSettled = true;
-						pending.reviewDisposition = "incomplete";
-						appendUnlockReviewRecord(ctx, {
-							version: 1,
-							projectionVersion: UNLOCK_REVIEW_PROJECTION_VERSION,
-							exchangeId: active.exchangeId,
-							cycleId,
-							outcome: "incomplete",
-							incompleteReason: "error",
-							incompleteStage: "not-submitted",
-							errorMessage: "macro snapshot projection failed",
-						});
-						return deliverPending(ctx);
-					}
-					// Synchronous snapshot call can be reentrant: a host callback
-					// may have demoted, unlocked or replaced the lock cycle. Recheck
-					// exact fences before installing a new pending review.
-					if (
-						pendingFinalization !== pending ||
-						active.invalidated ||
-						currentConsumedDecision() !== active ||
-						!readyToFinalize()
-					) {
-						return false;
-					}
-					let projection: UnlockReviewProjection;
-					try {
-						projection = buildUnlockReviewProjection(snapshotEntries);
-					} catch {
-						pending.reviewSettled = true;
-						pending.reviewDisposition = "incomplete";
-						appendUnlockReviewRecord(ctx, {
-							version: 1,
-							projectionVersion: UNLOCK_REVIEW_PROJECTION_VERSION,
-							exchangeId: active.exchangeId,
-							cycleId,
-							outcome: "incomplete",
-							incompleteReason: "error",
-							incompleteStage: "not-submitted",
-							errorMessage: "macro snapshot projection failed",
-						});
-						return deliverPending(ctx);
-					}
-					const packet = buildReviewPacket(projection, {
-						action: "unlock",
-						reasonType: plan.reasonType,
-						reason: plan.reason,
-					});
-					if (packet.kind === "inadmissible") {
-						pending.reviewSettled = true;
-						pending.reviewDisposition = "incomplete";
-						appendUnlockReviewRecord(ctx, {
-							version: 1,
-							projectionVersion: UNLOCK_REVIEW_PROJECTION_VERSION,
-							exchangeId: active.exchangeId,
-							cycleId,
-							outcome: "incomplete",
-							incompleteReason: packet.reason,
-							incompleteStage: "not-submitted",
-							...(packet.bytes === undefined
-								? {}
-								: {
-										packetBytes: packet.bytes,
-										packetLimitBytes: REVIEW_PACKET_ADMISSION_BYTES,
-									}),
-						});
-						return deliverPending(ctx);
-					}
-					const reviewState: PendingUnlockReview = {
-						active,
-						cycleId,
-						plan,
-						abort: new AbortController(),
-						settled: false,
-					};
-					pendingUnlockReview = reviewState;
-					observePrivateProgress(active, { stage: "reviewing" });
-					void (async () => {
-						const report = await runUnlockReview(
-							discovery.service,
-							packet.request,
-							reviewState.abort.signal,
-						);
-						if (reviewState.settled) return;
-						reviewState.settled = true;
-						if (pendingUnlockReview === reviewState) pendingUnlockReview = null;
-						applyReviewOutcome(ctx, reviewState, projection, report);
-					})();
-					// The pending review is one business operation per logical
-					// decision; settlement callbacks re-enter via applyReviewOutcome.
-					return false;
-				}
-			}
-			if (pendingUnlockReview !== null) return false;
-		}
 		// Exact claim carried by this decision exchange — not a live re-lookup.
 		const claim = active.claim;
 		if (options.processDomain !== undefined) {
@@ -4664,38 +4153,13 @@ export function createDecisionRuntime(
 			return false;
 		}
 		if (currentConsumedDecision() !== active) return false;
-		if (failure === undefined && pending.applyTaskSnapshot !== undefined) {
-			if (
-				!pending.applyTaskSnapshot() ||
-				!readyToFinalize() ||
-				currentConsumedDecision() !== active
-			) {
-				deferDecisionOnBusy(active);
-				return false;
-			}
-		}
-		if (failure === undefined && pending.taskScopeStopped) {
-			const controller = currentController(claim);
-			if (controller === null) return false;
-			const transition = controller.unlock();
-			clearOperationalPendingWork();
-			applyTransition(transition, ctx, { claim, suppressNotify: true });
-			if (pending.taskPauseNotice && owns(claim)) {
-				try {
-					ctx.ui.notify(pending.taskPauseNotice, "warning");
-				} catch {
-					/* A headless host may not render notices. */
-				}
-			}
-			return false;
-		}
 		const controllerAtCommit = options.controllerHolder.controller;
 		const publicationCycleAtCommit = publicationCycle;
 		const lifecycleAtCommit = lifecycleGeneration;
 		const controllerBeforeCommit = controllerAtCommit?.snapshot;
 		const recover =
 			failure !== undefined &&
-			failure.remaining.length > 0 &&
+			failure.nextStep.length > 0 &&
 			failureRecoveryStreak < 3 &&
 			controllerBeforeCommit?.locked === true &&
 			!controllerBeforeCommit.exhausted &&
@@ -4725,18 +4189,16 @@ export function createDecisionRuntime(
 						? "All three watchdog recovery turns were used."
 						: controllerBeforeCommit?.exhausted
 							? "The continuation budget was exhausted."
-							: null;
+							: "No safe authorized next step is available.";
 				silentlyAbandonDecision();
-				if (stopReason !== null && owns(claim)) {
-					try {
-						ctx.ui.notify(
-							`${stopReason} Last failure: ${failure.stage}. Still open: ${failure.remaining.join("; ")}`,
-							"warning",
-						);
-					} catch {
-						/* Headless hosts may reject UI. */
-					}
-				}
+				if (owns(claim))
+					appendHostOutcome({
+						reasonType: "WATCHDOG_RECOVERY",
+						reason: `${stopReason} Last failure: ${failure.stage}. ${failure.nextStep || "Resume when new evidence or authorization is available."}`,
+						exchangeId: active.exchangeId,
+						cycleId,
+						effect: "paused-unlocked",
+					});
 				return false;
 			}
 		}
@@ -4748,7 +4210,7 @@ export function createDecisionRuntime(
 						reasonType: "WATCHDOG_RECOVERY",
 						reason:
 							`Watchdog failed (${failure.stage}); no stop decision was accepted. ` +
-							`Reconcile and advance only outstanding authorized work: ${failure.remaining.join("; ")}. ` +
+							`${failure.nextStep} ` +
 							"Stop at a user approval, permission, or verified wait boundary.",
 						transition: controllerAtCommit.recordValidContinue(
 							active.decisionId,
@@ -4772,7 +4234,9 @@ export function createDecisionRuntime(
 				finalization.reaskPrompt === undefined ||
 				!active.protocol.advanceAfterReask(cycleId)
 			) {
-				silentlyAbandonDecision();
+				silentlyAbandonDecision(
+					"The decision correction could not be prepared. Inspect the watchdog diagnostic before resuming.",
+				);
 				return false;
 			}
 			if (stopIfStale(claim) || !readyToFinalize()) {
@@ -4807,7 +4271,9 @@ export function createDecisionRuntime(
 								controllerBeforeCommit.lastInvalidDecisionError,
 							).applied === true;
 						if (!cycleRolledBack || !controllerRolledBack) {
-							silentlyAbandonDecision();
+							silentlyAbandonDecision(
+								"The interrupted correction could not be restored. Resume after checking the previous result.",
+							);
 							return false;
 						}
 					}
@@ -4825,7 +4291,9 @@ export function createDecisionRuntime(
 						message: originalErrorMessage(error),
 					});
 				}
-				silentlyAbandonDecision();
+				silentlyAbandonDecision(
+					"The corrected decision inquiry could not be delivered. Inspect the watchdog diagnostic before resuming.",
+				);
 				return false;
 			}
 			if (stopIfStale(claim)) return false;
@@ -4866,7 +4334,9 @@ export function createDecisionRuntime(
 					message: error,
 				})
 			) {
-				silentlyAbandonDecision();
+				silentlyAbandonDecision(
+					"The terminal decision diagnostic could not be recorded. Resume after checking the previous result.",
+				);
 				return false;
 			}
 			if (stopIfStale(claim)) return false;
@@ -4986,6 +4456,8 @@ export function createDecisionRuntime(
 		// replacement), and the human-visible outcome is one UI-only status
 		// entry excluded from model context by the host. No shared unlock body
 		// is sent to the model.
+		if (finalization.outcome === "callback" && managedWait?.claim === claim)
+			managedWait.committed = true;
 		pendingTerminalPublication = {
 			publication: createSharedPublication(
 				claim,
@@ -5013,7 +4485,9 @@ export function createDecisionRuntime(
 					cycleId: finalization.cycleId,
 					...(finalization.outcome === "callback"
 						? { effect: "callback-suspended" as const }
-						: {}),
+						: decideWatchdogDisposition("unlock", reasonType) === "pause"
+							? { effect: "paused-unlocked" as const }
+							: {}),
 				},
 				receipt: null,
 				sending: false,
@@ -5568,25 +5042,6 @@ export function createDecisionRuntime(
 		return idle;
 	};
 
-	const resumeSelectedTask = (ctx: ExtensionContext): void => {
-		const claim = getMainClaim();
-		if (claim === null || !owns(claim) || !probePiAgentState(ctx).idle) return;
-		try {
-			const task = readTaskBranch(ctx.sessionManager).state;
-			if (task?.disposition === "waiting" && managedWait === undefined) {
-				requestTaskPause(
-					ctx,
-					"The previous watcher is no longer registered. This task will not resume automatically.",
-				);
-				return;
-			}
-			if (task?.disposition !== "active") return;
-		} catch {
-			return;
-		}
-		restartLockCycle(ctx, { notifyLocked: false });
-	};
-
 	const registerLifecycle = (): void => {
 		options.pi.on("session_start", async (_event, ctx: ExtensionContext) => {
 			unsubscribeTerminalInput?.();
@@ -5655,7 +5110,6 @@ export function createDecisionRuntime(
 			// timers, dispatch, or staged actions. A read failure or unsupported
 			// record stays diagnostic; nothing is repaired, migrated, or staged.
 			reportReviewHistory(ctx);
-			if (!stopped) resumeSelectedTask(ctx);
 			if (ctx.mode === "tui" && sessionContext === ctx && !stopped) {
 				unsubscribeTerminalInput = ctx.ui.onTerminalInput((data) => {
 					const active = activeDecision;
@@ -5674,10 +5128,19 @@ export function createDecisionRuntime(
 					if (!controller?.snapshot.decisionOpen) return undefined;
 					// Native main Escape sees this session as idle. Revoke only the
 					// exact private operation; ordinary/main continuation keys pass through.
-					requestTaskPause(ctx, "Automation paused by the user.");
 					const transition = controller.unlock();
 					clearOperationalPendingWork();
-					applyTransition(transition, ctx, { claim: active.claim });
+					applyTransition(transition, ctx, {
+						claim: active.claim,
+						suppressNotify: true,
+					});
+					if (transition.applied && owns(active.claim))
+						appendHostOutcome({
+							reasonType: "USER_ABORT",
+							reason: "Stopped the watchdog decision with Escape.",
+							exchangeId: active.exchangeId,
+							cycleId: active.protocol.currentCycleId,
+						});
 					return { consume: true };
 				});
 			}
@@ -5685,17 +5148,23 @@ export function createDecisionRuntime(
 
 		options.pi.on("session_tree", (event, ctx) => {
 			if (event.oldLeafId === event.newLeafId) return;
-			pendingTaskPause = undefined;
 			const claim = getMainClaim();
 			const controller = currentController(claim);
 			if (claim === null || controller === null || !owns(claim)) return;
+			const previous = activeDecision;
+			const wasLocked = controller.snapshot.locked;
 			localActivityGeneration += 1;
 			clearOperationalPendingWork();
-			applyTransition(controller.unlock(), ctx, {
-				claim,
-				suppressNotify: true,
-			});
-			resumeSelectedTask(ctx);
+			const transition = controller.unlock();
+			applyTransition(transition, ctx, { claim, suppressNotify: true });
+			if (wasLocked && transition.applied && owns(claim))
+				appendHostOutcome({
+					reasonType: "BRANCH_CHANGED",
+					reason:
+						"Branch selection ended the previous automatic cycle. History does not restore the lock or schedule a resume.",
+					exchangeId: previous?.exchangeId ?? `branch-${publicationCycle}`,
+					cycleId: previous?.protocol.currentCycleId ?? 0,
+				});
 		});
 
 		options.pi.on("before_agent_start", (event, ctx) => {
@@ -5709,22 +5178,14 @@ export function createDecisionRuntime(
 				wait?.dispatching &&
 				owns(wait.claim) &&
 				isDeepStrictEqual(event.message.details, {
-					taskRecordId: wait.recordId,
+					wakeId: wait.wakeId,
 					runId: wait.registration.run.runId,
 					repository: wait.registration.run.repository,
 				})
 			) {
-				try {
-					const branch = readTaskBranch(ctx.sessionManager);
-					if (
-						branch.sessionId === wait.sessionId &&
-						branch.recordId === wait.recordId
-					) {
-						wait.announced = true;
-						return;
-					}
-				} catch {
-					/* No launch authority after an unobservable branch change. */
+				if (ctx.sessionManager.getSessionId() === wait.sessionId) {
+					wait.announced = true;
+					return;
 				}
 			}
 			// The host honors abort during startup before the first provider request.
@@ -5902,11 +5363,8 @@ export function createDecisionRuntime(
 			observeLiveState(ctx);
 		});
 
-		options.pi.on("agent_settled", async (event, ctx: ExtensionContext) => {
-			settleManagedWake(ctx, event.aborted === true);
-			if (event.aborted && isCurrentMain())
-				requestTaskPause(ctx, "Automation stopped by the user.");
-			flushTaskPause(ctx);
+		options.pi.on("agent_settled", async (_event, ctx: ExtensionContext) => {
+			settleManagedWake(ctx);
 			retryInquiryCleanup();
 			confirmContinuationPublication(true);
 			watchdogOwnedRun = null;
@@ -6043,11 +5501,6 @@ export function createDecisionRuntime(
 			if (!owns(claim) || currentController(claim)?.snapshot.locked !== false)
 				return;
 			pendingUnlock = { STOP_KIND: "ERROR_UNLOCK" };
-			if (sessionContext !== null)
-				requestTaskPause(
-					sessionContext,
-					"Ordinary work stopped after a terminal error.",
-				);
 		},
 		consumeDecisionAbortSuppression,
 		restartLockCycle,

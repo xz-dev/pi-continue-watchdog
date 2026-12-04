@@ -328,6 +328,184 @@ function toolResult(
 	} as never);
 }
 
+test("stop review sends only ordered trusted intent and the last ten correlated main loops", async (t) => {
+	const { manager } = await fixture(t);
+	const goal = user(manager, "Verify release provenance.");
+	const injected = user(manager, "INJECTED_NOT_USER_INTENT");
+	const amendment = user(manager, "Do not publish or clean up.");
+	let captured: JudgeRequest | undefined;
+	const project = () =>
+		buildUnlockReviewProjection(
+			manager.buildContextEntries(),
+			(entry) => entry.id !== injected,
+		);
+	const candidate: UnlockReviewCandidate = {
+		action: "unlock",
+		disposition: "pause",
+		reasonType: "WAIT_USER",
+		reason: "Need signing approval.",
+	};
+	for (let count = 0; count <= 11; count++) {
+		if ([0, 2, 10, 11].includes(count)) {
+			const request = buildUnlockReviewRequest(project(), candidate);
+			assert.ok(Array.isArray(request.state.loops));
+			assert.equal(request.state.loops.length, Math.min(10, count));
+		}
+		if (count === 11) break;
+		if (count !== 9) {
+			assistant(manager, `visible ${count}`);
+			continue;
+		}
+		assistant(manager, "", {
+			content: [
+				{ type: "text", text: "parallel" },
+				{ type: "thinking", thinking: "HIDDEN_THINKING_SENTINEL" },
+				toolCallBlock("exec", "bash", {
+					command: "npm test",
+					token: "SECRET_ARG_SENTINEL",
+				}),
+				toolCallBlock("inspect", "inspect", { id: 42 }),
+				toolCallBlock("pending", "inspect", { id: 43 }),
+			],
+		});
+		toolResult(manager, {
+			toolCallId: "inspect",
+			toolName: "inspect",
+			details: {
+				status: "completed",
+				error: { message: "ERROR_MESSAGE_SENTINEL" },
+				output: "OUTPUT_SENTINEL",
+			},
+			text: "STDOUT_SENTINEL",
+		});
+		toolResult(manager, {
+			toolCallId: "exec",
+			toolName: "bash",
+			isError: true,
+			text: "STDERR_SENTINEL exit 17",
+			details: { exitCode: 1 },
+		});
+		toolResult(manager, {
+			toolCallId: "unmatched",
+			toolName: "exec",
+			details: { exitCode: 15 },
+			text: "UNMATCHED_SENTINEL",
+		});
+	}
+	const request = buildUnlockReviewRequest(project(), candidate);
+	const report = await runUnlockReview(
+		{
+			async judge(value) {
+				captured = value;
+				return {
+					stopReason: "stop",
+					backend: "llm",
+					model: "stop-review-test",
+					answers: {
+						[UNLOCK_REVIEW_QUESTION_ID]: {
+							type: "choice",
+							choice: "continue",
+							probabilities: { continue: 1 },
+							confidence: 1,
+						},
+					},
+					dropped: [],
+				};
+			},
+		},
+		request,
+		new AbortController().signal,
+	);
+	assert.equal(report.outcome.kind, "continue");
+	assert.ok(captured);
+	assert.deepEqual(captured.state.goal, [
+		{ entryId: goal, text: "Verify release provenance." },
+		{ entryId: amendment, text: "Do not publish or clean up." },
+	]);
+	assert.ok(Array.isArray(captured.state.loops));
+	assert.deepEqual(captured.state.loops[8]?.tools, [
+		{
+			name: "bash",
+			arguments: { command: "npm test", token: "[redacted]" },
+			result: { isError: true, exitCode: 1 },
+		},
+		{
+			name: "inspect",
+			arguments: { id: 42 },
+			result: { isError: false, status: "completed" },
+		},
+		{ name: "inspect", arguments: { id: 43 } },
+	]);
+	assert.equal(captured.state.loops[0]?.text, "visible 1");
+	assert.doesNotMatch(
+		JSON.stringify(captured.state),
+		/SENTINEL|INJECTED_NOT_USER_INTENT|exit 17/,
+	);
+});
+
+test("stop review excludes sibling and owned turns before windowing and rejects oversized requests", async (t) => {
+	const { manager } = await fixture(t);
+	const root = user(manager, "Keep the test read-only.");
+	const chosen = assistant(manager, "visible active branch reply");
+	manager.branch(root);
+	assistant(manager, "SIBLING_SENTINEL");
+	manager.branch(chosen);
+	manager.appendMessage({
+		role: "bashExecution",
+		command: "EXCLUDED_COMMAND_SENTINEL",
+		output: "EXCLUDED_OUTPUT_SENTINEL",
+		exitCode: 0,
+		cancelled: false,
+		truncated: false,
+		excludeFromContext: true,
+		timestamp: 1,
+	});
+	const control = createDecisionPromptMessage({
+		exchangeId: "private",
+		cycleId: 1,
+		decisionPrompt: "INQUIRY_SENTINEL",
+	});
+	assistant(manager, "CONTROL_SENTINEL", {
+		details: { piInquiry: control.details },
+	});
+	const project = () =>
+		buildUnlockReviewProjection(manager.buildContextEntries(), () => true);
+	const candidate: UnlockReviewCandidate = {
+		action: "unlock",
+		disposition: "stop",
+		reasonType: "JOB_DONE",
+		reason: "Reviewed.",
+	};
+	const request = buildUnlockReviewRequest(project(), candidate);
+	assert.deepEqual(request.state.loops, [
+		{ entryId: chosen, text: "visible active branch reply", tools: [] },
+	]);
+	assert.doesNotMatch(JSON.stringify(request), /SENTINEL/);
+	assistant(manager, "x".repeat(100 * 1024));
+	const tooLarge = buildReviewPacket(project(), candidate);
+	assert.equal(tooLarge.kind, "inadmissible");
+	assert.equal(tooLarge.reason, "oversize");
+});
+
+test("stop review never restores the compacted user goal from a summary", async (t) => {
+	const { manager } = await fixture(t);
+	user(manager, "DISCARDED_GOAL_SENTINEL");
+	const kept = assistant(manager, "A retained delivery.");
+	manager.appendCompaction("DERIVED_GOAL_SENTINEL", kept, 100);
+	const request = buildUnlockReviewRequest(
+		buildUnlockReviewProjection(manager.buildContextEntries(), () => true),
+		{
+			action: "unlock",
+			disposition: "stop",
+			reasonType: "JOB_DONE",
+			reason: "Consider ending.",
+		},
+	);
+	assert.equal(request.state.goalAvailable, false);
+	assert.deepEqual(request.state.goal, []);
+	assert.doesNotMatch(JSON.stringify(request), /GOAL_SENTINEL/);
+});
+
 const QUESTIONNAIRE_CALL = "call_abc123|fc_deadbeef";
 const QUESTIONNAIRE_ARGS = {
 	questions: [

@@ -1,0 +1,35 @@
+## Context
+
+`continue-on-watchdog-failure` reproduced two Procward stops and began fixing how a task ledger drives recovery. This change keeps those replays but replaces that design: a goal describes what the user asked for, not whether the watchdog is allowed to end a turn. The current private decision protocol, Jev v2 review service, ownership checks, verified callback registration, committed continuation message and human-only timeline renderer already exist. Keep them; change the decisions they own.
+
+## Goals / Non-Goals
+
+**Goals:** One decision about what happens next; one bounded packet when an agent asks to end automatic work; one truthful human indication of the committed outcome. Avoid asking a human to type `continue` merely because a check failed.
+
+**Non-goals:** A general task manager, keeping a model-generated delivery checklist in sync, parsing textual logs to establish CI truth, fetching old transcripts to fill the ten-loop window, new retry budgets, or granting tools/agents authority to publish or delete anything. No automatic restart of an archived or human-stopped session.
+
+## Decisions
+
+1. **Separate the proposed disposition from the committed transition.** Map the existing private action/reason pairs to `continue`, `pause(reason, resume condition)` or `stop(reason)`. A user-input pause can release the lock; a verified callback pause retains it. A blocker with a stated manual prerequisite is a pause, not a success verdict. Explicit user cancellation and authoritative host terminal outcomes bypass semantic review. Preserve trusted config, `unlockReviewEnabled`, existing custom reason validation, private retry limits, local lock/authorization guards and shared accounting. Do not introduce another public action or infer special permissions from an unknown reason label. The three outcomes are sufficient; reconsideration is not a fourth state.
+2. **Use user intent as reference material.** Replace private `task_assessment` generation and ledger-driven finalization with selection of applicable original user inputs, preserving amendments and source order. Reuse active-branch and input-provenance checks. Goal selection must never silently drop a restriction or turn a model paraphrase into permission. If an essential goal fragment is unavailable after compaction, mark the gap and apply the review failure policy when necessary; do not bypass compaction by exporting old raw text. A valid ordinary continuation does not need a goal object. Leave historical task messages readable but inert.
+3. **Project by loop and by field meaning.** Freeze the current eligible main context at the proposal boundary. Group one visible model response with its calls and match returns by call identity (not list position); take the latest ten groups in chronological order. Interleaved private calls, extension controls and sibling data do not consume slots. The goal may predate that window. Send allowed arguments, subject to privacy rules, and a small typed projection of actual results: e.g. host `isError`, a provided numeric exit code, controlled status enum, or counts. Never forward the raw result object: arbitrary nested text, stderr, stack traces, output and file contents remain excluded even if encoded as JSON. Unknown tools still expose their safe call envelope and supplied host status. Do not manufacture fields from prose. For a secret-bearing argument, use existing redaction/omission; if a material safe packet will not fit, record non-submission, not a misleading truncated approval.
+4. **Keep reviewer decisions distinct.** Ask the existing service for a validated typed choice: accept this proposal, challenge/request one reconsideration, continue, or explicitly abstain for insufficient evidence. Abstention and unusable replies take the failure path, not the semantic continue path. For direct continue, convey a concrete authorized next action; if no such action can be established, honor a real boundary or use bounded recovery only when eligible. On challenge, the same private decision owner may return a new reason or continue once; do not loop Jev. Review-disabled mode omits Jev but never disables host checks or TUI visibility. A supported verdict is not itself proof of a callback or of CI success.
+5. **Publish from the actual transition, not the candidate.** Reuse the existing owner/cycle/receipt to render one durable, human-readable pause or stop, only after commit. Provide safe host-authored reasons for manual unlock, abort, budget exhaustion, owner termination or technical failure when no agent reason exists. Reuse the quiet status renderer with readable full reason on expansion; distinguish with actual resulting lock state. The existing continuation body, seen by both user and agent, is the entire continue indication: no extra `notify`, status line or mirrored acknowledgement. Keep an ordinary assistant reply, genuine error diagnostic, and external semantic hook distinct from duplicate outcome presentation. A failed dispatch never produces a false continue/success status.
+
+| Committed outcome | Example of what the user sees |
+| --- | --- |
+| Final stop | `Continue watchdog unlocked · JOB_DONE · Requested review delivered.` |
+| Pause, human needed | `Continue watchdog paused · unlocked · WAIT_USER · Approve signing to resume.` |
+| Pause, owned callback | `Continue watchdog waiting for callback · locked · WAIT_CALLBACK · Waiting for run 42.` |
+| Ordinary or fallback continue | The actual agent-directed message with the next authorized action; no additional TUI indication. |
+
+## Risks / Trade-offs
+
+- Ten loops may not prove an external result → missing facts stay unknown; the agent can use a recovery turn to check them. A tool invocation alone is not evidence of success.
+- Losing the old ledger could drop its accidental safeguards → keep authorization, verified wake, ownership, terminal error and budget as host checks independent of the goal. Exercise the two archived reproductions and negative control cases.
+- A forced exit may already produce UI output → reuse or enrich the owning outcome rather than append another; test both attached and headless/reopen paths. A stale observer never reports an unlock for the replacement owner.
+- Repeated technical failures could spin or end silently → reuse the three-consecutive-publication streak, not a new counter. Emit a reasoned pause on the fourth failure (or sooner at a hard boundary); never count ordinary progress as a streak reset.
+
+## Migration Plan
+
+Archive the prior plan as **superseded, 2/9 tasks complete**, without syncing its deltas. Keep the partial runtime, test and Lean working-tree edits untouched during planning; at apply, inspect them hunk by hunk and reuse only what satisfies the new contract. Existing task records and old review history provide neither a goal nor a live control decision. Preserve historical rendering and known verdict decoding; associate new review records with their new input/decision format so an old cached answer is not reused for a different packet. No migration of old sessions and no unilateral rollback of user changes.

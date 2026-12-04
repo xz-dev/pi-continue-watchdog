@@ -68,7 +68,7 @@ def current (observation : CurrentnessObservation) : Bool :=
 -- Version two removed transport-observation completeness and unresolved tracking:
 -- acceptance is the strict final-answer contract alone.
 inductive NativeAcceptedAnswer where
-  | supported | challenged | insufficient
+  | supported | challenged | continueWork | insufficient
   deriving DecidableEq, Repr
 
 inductive ServiceStop where
@@ -80,7 +80,7 @@ inductive IncompleteReason where
   deriving DecidableEq, Repr
 
 inductive Disposition where
-  | supported | challenged | abstained
+  | supported | challenged | continueWork | abstained
   | notSubmitted (reason : IncompleteReason)
   | incomplete (reason : IncompleteReason) -- submitted without a usable answer
   deriving DecidableEq, Repr
@@ -105,6 +105,7 @@ def classify (result : ServiceResult) : Disposition :=
       | none => .incomplete .malformed
       | some .supported => .supported
       | some .challenged => .challenged
+      | some .continueWork => .continueWork
       | some .insufficient => .abstained
 
 -- Review sees only captured parent evidence and the initial candidate claim, with exact ownership association. Unavailable, inadmissible or foreign-parent snapshots fall back locally.
@@ -243,9 +244,9 @@ def localRun (operation : Operation) (observations : Observations) : PrivateRun 
           | some .challenged =>
             let replacement := inquire operation.owner.child 3 observations.replacement
             ⟨initial, some report, some replacement, terminalOf replacement.outcome⟩
-          | some .supported | some .abstained | some (.notSubmitted _) | some (.incomplete _) =>
-            -- Release the claim from the private operation, not necessarily its
-            -- unlock effect. The live parent gate may route tracked recovery.
+          | some .supported | some .continueWork | some .abstained | some (.notSubmitted _) | some (.incomplete _) =>
+            -- The private result remains a proposal. The parent handles review-directed
+            -- continuation and failures with the actual authorization/receipt fences.
             ⟨initial, some report, none, some (.decision candidate)⟩
       else ⟨initial, none, none, some (.decision candidate)⟩
     | other => ⟨initial, none, none, terminalOf other⟩
@@ -326,9 +327,34 @@ def accept (state : ParentState) (terminal : Option TerminalOutcome)
         { state with terminalApplied := true, locked := false, effect := some .unlock }
     | _ => state
 
--- Apply only the terminal handoff; cancellation revokes authority, optional audits are non-gating, and recovery restores history without live resources.
+-- Eligibility of the next action and the wake are independent host observations.
+-- Neither the review goal nor a historical task disposition selects an effect.
 def applyTerminal (state : ParentState) (result : PrivateRun)
-    (receipt : ReceiptObservation) : ParentState := accept state (terminalHandoff result) receipt
+    (receipt : ReceiptObservation) (authorizedNext : Option String) (verifiedWake : Bool) : ParentState :=
+  match terminalHandoff result with
+  | some (.decision candidate) =>
+    match result.review.bind ReviewRun.disposition with
+    | some .continueWork =>
+      match authorizedNext with
+      | some reason => accept state (some (.decision ⟨.continueWork, "WORK_REMAINS", reason⟩)) receipt
+      | none => state
+    | some .abstained | some (.notSubmitted _) | some (.incomplete _) =>
+      -- Ordinary failure recovery is modeled in watchdog-failure-recovery.idea.lean.
+      state
+    | _ =>
+      if candidate.action == .waitCallback && !verifiedWake then state
+      else accept state (some (.decision candidate)) receipt
+  | _ => state
+
+-- Grouping/provenance checks precede this boundary. A parallel call does not consume a loop.
+structure ReviewLoop where
+  assistant : String
+  callIds : List String
+
+def reviewWindow (eligible : List ReviewLoop) : List ReviewLoop := eligible.drop (eligible.length - 10)
+
+theorem at_most_ten_loops (eligible : List ReviewLoop) : (reviewWindow eligible).length ≤ 10 := by
+  simp only [reviewWindow, List.length_drop]; omega
 
 def cancel (state : ParentState) : ParentState := { state with current := false }
 

@@ -213,11 +213,23 @@ function createHarness(options?: {
 	const clock = new FakeClock();
 	const sent: Harness["sent"] = [];
 	const entries: Harness["entries"] = [];
+	const verifiedCallback = config.reasonTypes.includes("WAIT_CALLBACK");
 	const branch: Harness["branch"] = [
 		{
 			id: "source-root",
 			type: "message",
-			message: { role: "user", content: [], timestamp: 0 },
+			message: {
+				role: "user",
+				content: verifiedCallback
+					? [
+							{
+								type: "text",
+								text: "Verify https://github.com/example/owned/actions/runs/141 after it completes.",
+							},
+						]
+					: [],
+				timestamp: 0,
+			},
 		},
 	];
 	const driver = createPrivateDriver();
@@ -376,6 +388,16 @@ function createHarness(options?: {
 		initialConfig: config,
 		clock,
 		executePrivateDecision: driver.execute,
+		...(verifiedCallback
+			? {
+					watchGitHubRun: async (_pi, run) => ({
+						kind: "watching" as const,
+						run,
+						completion: new Promise<never>(() => {}),
+						cancel() {},
+					}),
+				}
+			: {}),
 		createExchangeId: (() => {
 			let n = 0;
 			return () => `exchange-${++n}`;
@@ -657,7 +679,7 @@ test("a valid AI unlock is the only path that performs real discovery", async ()
 
 // ---------- 2.x service contract ----------
 
-test("reviewed unlock publishes user-ready without waiting for another settle or input", async () => {
+test("a detached review publishes either a supported user-ready signal or an incomplete halt without new input", async () => {
 	// Regression: the async review settlement runs detached from any
 	// agent_settled handler. Before the fix, the terminal user-ready hook
 	// stayed pending until the next external input/hub event fired
@@ -688,7 +710,7 @@ test("reviewed unlock publishes user-ready without waiting for another settle or
 		assert.equal(harness.controller.snapshot.locked, false, setup.label);
 		assert.equal(
 			hooks.filter((name) => name === "user-ready").length,
-			1,
+			setup.label === "supported" ? 1 : 0,
 			setup.label,
 		);
 	}
@@ -1962,14 +1984,14 @@ test("F5 runtime: captured fixed request excludes native private bodies and sour
 	assert.equal(harness.controller.snapshot.locked, false);
 });
 
-test("F5 runtime: unsupported content skips legal challenge and publishes current original once", async () => {
+test("F5 runtime: unsupported content skips review and never approves the original stop", async () => {
 	const harness = createHarness({
 		reviewResult: async () => reviewResult("challenged"),
 	});
 	const message = {
 		role: "user",
 		content: [
-			{ type: "text", text: "public request" },
+			{ type: "text", text: "Verify the requested attachment synopsis." },
 			{ type: "image", data: "PRIVATE_IMAGE_BYTES", mimeType: "image/png" },
 		],
 		timestamp: 0,
@@ -1980,8 +2002,9 @@ test("F5 runtime: unsupported content skips legal challenge and publishes curren
 	await flush(harness);
 	await harness.fire("agent_settled", { type: "agent_settled" });
 	assert.equal(harness.reviewCalls.length, 0);
-	assert.equal(harness.controller.snapshot.locked, false);
-	assert.equal(harness.controller.snapshot.attempt, 0);
+	assert.equal(harness.controller.snapshot.locked, true);
+	assert.equal(harness.controller.snapshot.attempt, 1);
+	assert.equal(harness.triggeredTurns, 1);
 	assert.equal(
 		harness.driver.children.flatMap((child) => child.prompts).length,
 		1,
@@ -1990,7 +2013,7 @@ test("F5 runtime: unsupported content skips legal challenge and publishes curren
 		harness.entries.filter(
 			(row) => row.type === "pi-continue-watchdog:ai-unlock",
 		).length,
-		1,
+		0,
 	);
 	const record = harness.entries.find(
 		(row) => row.type === UNLOCK_REVIEW_ENTRY_TYPE,
@@ -2060,14 +2083,13 @@ test("F5/F6 runtime: reentrant replacement during zero-call incomplete admission
 	);
 });
 
-function orderedEvidenceText(request: JudgeRequest): string[] {
-	const { userMessages, deliveries } = request.state.evidence as {
-		userMessages: { index: number; text: string }[];
-		deliveries: { index: number; text: string }[];
+function evidenceText(request: JudgeRequest) {
+	const goal = request.state.goal as readonly { text: string }[];
+	const loops = request.state.loops as readonly { text: string }[];
+	return {
+		goal: goal.map(({ text }) => text),
+		replies: loops.map(({ text }) => text),
 	};
-	return [...userMessages, ...deliveries]
-		.sort((left, right) => left.index - right.index)
-		.map(({ text }) => text);
 }
 
 test("F4 runtime: ordered packet evidence survives backend overflow", async () => {
@@ -2080,9 +2102,9 @@ test("F4 runtime: ordered packet evidence survives backend overflow", async () =
 			}),
 	});
 	const texts = [
-		"EARLY_AUTHORITY",
+		"Verify the package checks (EARLY_AUTHORITY).",
 		`MIDDLE_FULL_DELIVERY${"z".repeat(10_000)}`,
-		"LATE_PERMISSION_LIMIT",
+		"Verify only the package checks; do not publish (LATE_PERMISSION_LIMIT).",
 	];
 	for (const [index, text] of texts.entries()) {
 		const message = {
@@ -2100,13 +2122,17 @@ test("F4 runtime: ordered packet evidence survives backend overflow", async () =
 	const actual = harness.reviewCalls[0];
 	assert.ok(actual);
 	assert.equal(actual.evidence, undefined);
-	assert.deepEqual(orderedEvidenceText(actual), texts);
-	assert.equal(harness.controller.snapshot.locked, false);
+	assert.deepEqual(evidenceText(actual), {
+		goal: [texts[0], texts[2]],
+		replies: [texts[1]],
+	});
+	assert.equal(harness.controller.snapshot.locked, true);
+	assert.equal(harness.triggeredTurns, 1);
 	assert.equal(
 		harness.entries.filter(
 			(entry) => entry.type === "pi-continue-watchdog:ai-unlock",
 		).length,
-		1,
+		0,
 	);
 	assert.equal(
 		harness.driver.children.flatMap((child) => child.prompts).length,
@@ -2287,8 +2313,9 @@ test("review freezes parent macro evidence before private correction/reconsidera
 	await harness.settle(harness.answer("CANDIDATE_CLAIM_ONLY"));
 	const request = harness.reviewCalls[0];
 	assert.ok(request);
-	const evidence = orderedEvidenceText(request);
-	assert.deepEqual(evidence, texts);
+	const { goal, replies } = evidenceText(request);
+	assert.deepEqual(goal, [texts[0], texts[2]]);
+	assert.deepEqual(replies, [texts[1]]);
 	const json = JSON.stringify(request);
 	for (const privateValue of [
 		"MUTATED_AFTER_CAPTURE",
@@ -2298,7 +2325,7 @@ test("review freezes parent macro evidence before private correction/reconsidera
 	])
 		assert.equal(json.includes(privateValue), false, privateValue);
 	assert.equal(
-		evidence.some((text) => text.includes("CANDIDATE_CLAIM_ONLY")),
+		[...goal, ...replies].some((text) => text.includes("CANDIDATE_CLAIM_ONLY")),
 		false,
 	);
 	assert.ok(json.includes("CANDIDATE_CLAIM_ONLY"));

@@ -99,9 +99,11 @@ export interface AiUnlockEntry {
 	/**
 	 * Applied effect. Absent on legacy records, which always meant an actual
 	 * unlock (including old WAIT_CALLBACK unlocks). New callback results record
-	 * `callback-suspended`: the lock was retained.
+	 * `callback-suspended`: the lock was retained. A committed user-input pause
+	 * records `paused-unlocked`: the lock was released without ending the goal,
+	 * and resumption waits on the user rather than a registered callback.
 	 */
-	readonly effect?: "callback-suspended";
+	readonly effect?: "callback-suspended" | "paused-unlocked";
 }
 
 /** Quiet status text for an accepted lock-retaining callback wait. */
@@ -110,6 +112,18 @@ export function formatCallbackSuspensionEntryText(
 	reasonType: string,
 ): string {
 	return `Continue watchdog waiting for callback (lock retained) · ${reasonType} · ${reason}`;
+}
+
+/**
+ * Quiet status text for a committed user-input pause that released the lock.
+ * The true resulting lock state is `unlocked`; resumption requires the user,
+ * so the text never promises automatic resumption.
+ */
+export function formatPausedUnlockedEntryText(
+	reason: string,
+	reasonType: string,
+): string {
+	return `Continue watchdog paused · unlocked · ${reasonType} · ${reason}`;
 }
 
 /**
@@ -384,9 +398,12 @@ export function createAiUnlockEntryRenderer(): EntryRenderer<AiUnlockEntry> {
 	return (entry, { expanded }, theme) => {
 		const fields = getAiUnlockFields(entry);
 		if (fields === null) return undefined;
-		const text = fields.callback
-			? formatCallbackSuspensionEntryText(fields.reason, fields.reasonType)
-			: formatUnlockEntryText(fields.reason, fields.reasonType);
+		const text =
+			fields.effect === "callback-suspended"
+				? formatCallbackSuspensionEntryText(fields.reason, fields.reasonType)
+				: fields.effect === "paused-unlocked"
+					? formatPausedUnlockedEntryText(fields.reason, fields.reasonType)
+					: formatUnlockEntryText(fields.reason, fields.reasonType);
 		const preview = sanitizeTuiText(text).replace(/\n+/g, " ");
 		const previous = views.get(entry);
 		// Pi also rebuilds entries without changing the global setting.
@@ -418,7 +435,7 @@ export function createAiUnlockEntryRenderer(): EntryRenderer<AiUnlockEntry> {
 function getAiUnlockFields(entry: unknown): {
 	readonly reasonType: string;
 	readonly reason: string;
-	readonly callback: boolean;
+	readonly effect: "callback-suspended" | "paused-unlocked" | undefined;
 } | null {
 	if (typeof entry !== "object" || entry === null) return null;
 	const data = (entry as { readonly data?: unknown }).data;
@@ -432,10 +449,19 @@ function getAiUnlockFields(entry: unknown): {
 	) {
 		return null;
 	}
+	// An unrecognized applied effect can come only from a newer writer; never
+	// render it as a plain unlock, because the true lock state is unknown here.
+	if (
+		fields.effect !== undefined &&
+		fields.effect !== "callback-suspended" &&
+		fields.effect !== "paused-unlocked"
+	) {
+		return null;
+	}
 	return {
 		reasonType: fields.reasonType,
 		reason: fields.reason,
-		callback: fields.effect === "callback-suspended",
+		effect: fields.effect,
 	};
 }
 
@@ -451,6 +477,13 @@ export function normaliseHumanUnlockReason(args: string): string | undefined {
 	const characters = Array.from(trimmed);
 	return characters.slice(0, 500).join("");
 }
+
+/**
+ * Safe host-authored reason for a manual command or shortcut unlock invoked
+ * without a user reason. Every committed imperative halt persists exactly one
+ * durable human-only outcome; a blank argument never omits the record.
+ */
+export const MANUAL_UNLOCK_FALLBACK_REASON = "manual unlock";
 
 const TIMELINE_TYPES = new Set([
 	MANUAL_LOCK_ENTRY_TYPE,
@@ -510,7 +543,7 @@ function timelineLine(entry: TimelineBranchEntry): string | null {
 	if (entry.customType === HUMAN_UNLOCK_ENTRY_TYPE)
 		return `${data?.reasonType ? "AI unlock" : "human unlock"} · ${String(data?.reason ?? "")}`;
 	if (entry.customType === AI_UNLOCK_ENTRY_TYPE)
-		return `${data?.effect === "callback-suspended" ? "callback wait" : "AI unlock"} · ${String(data?.reasonType ?? "")} · ${String(data?.reason ?? "")}`;
+		return `${data?.effect === "callback-suspended" ? "callback wait" : data?.effect === "paused-unlocked" ? "pause" : "AI unlock"} · ${String(data?.reasonType ?? "")} · ${String(data?.reason ?? "")}`;
 	if (data?.kind === "decision-failed")
 		return `decision-failed · ${String(data.message ?? "")}`;
 	return null;
@@ -609,7 +642,6 @@ async function applyControllerEffects(
 	effects: readonly ControllerEffect[],
 	runtime: MainCommandRuntime,
 	ctx: ExtensionCommandContext,
-	unlockReason: string | undefined,
 	claim: HubMainClaim | null,
 ): Promise<void> {
 	for (const effect of effects) {
@@ -621,8 +653,9 @@ async function applyControllerEffects(
 			return;
 		}
 		if (effect.kind === "notify") {
-			// A reason is persisted as the sole visible unlock output below.
-			if (effect.notification === "unlocked" && unlockReason !== undefined) {
+			// The persisted unlock entry is the sole visible unlock output; the
+			// transient notification would duplicate that one durable presentation.
+			if (effect.notification === "unlocked") {
 				continue;
 			}
 			ctx.ui.notify(notificationFor(effect));
@@ -726,7 +759,8 @@ export async function handleUnlock(
 ): Promise<void> {
 	const control = currentControllerClaim(runtime);
 	if (control === null) return;
-	// Unlock first (locked=false authoritative), then cleanup, effects, notify last.
+	// Unlock first (locked=false authoritative), then cleanup, effects, and
+	// the single durable outcome entry last.
 	const transition = control.controller.unlock();
 	if (
 		control.claim !== null &&
@@ -741,19 +775,16 @@ export async function handleUnlock(
 		runtime.clearOperationalPendingWork();
 	}
 
-	const reason = normaliseHumanUnlockReason(args);
-	await applyControllerEffects(
-		transition.effects,
-		runtime,
-		ctx,
-		reason,
-		control.claim,
-	);
+	// One durable muted entry is the sole unlock presentation: the persisted
+	// record survives headless operation and later reopen, so the transient
+	// unlock notification is always skipped as a duplicate.
+	const reason =
+		normaliseHumanUnlockReason(args) ?? MANUAL_UNLOCK_FALLBACK_REASON;
+	await applyControllerEffects(transition.effects, runtime, ctx, control.claim);
 	if (
-		reason !== undefined &&
-		(control.claim === null ||
-			runtime.isCurrentMainClaim === undefined ||
-			runtime.isCurrentMainClaim(control.claim))
+		control.claim === null ||
+		runtime.isCurrentMainClaim === undefined ||
+		runtime.isCurrentMainClaim(control.claim)
 	) {
 		// appendEntry writes a CustomEntry, which Pi excludes from LLM context.
 		pi.appendEntry<HumanUnlockEntry>(HUMAN_UNLOCK_ENTRY_TYPE, { reason });

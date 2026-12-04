@@ -424,7 +424,7 @@ test("accepted wait entry renders its seconds and reason", () => {
 	]);
 });
 
-test("Examples 2-3 RED: same-state human lock/unlock are unconditional and notify exactly", async () => {
+test("Examples 2-3 RED: same-state human lock/unlock are unconditional, lock notifies and unlock persists exactly one durable entry", async () => {
 	const harness = createHarness();
 
 	await harness.invoke(LOCK_CONTINUE_WATCHDOG_COMMAND);
@@ -437,11 +437,11 @@ test("Examples 2-3 RED: same-state human lock/unlock are unconditional and notif
 
 	await harness.invoke(UNLOCK_CONTINUE_WATCHDOG_COMMAND);
 	await harness.invoke(UNLOCK_CONTINUE_WATCHDOG_COMMAND);
+	// The durable entry is the sole unlock presentation: no transient toast
+	// duplicates it, even for a same-state repeated unlock.
 	assert.deepEqual(harness.notifications, [
 		"Continue watchdog locked",
 		"Continue watchdog locked",
-		"Continue watchdog unlocked",
-		"Continue watchdog unlocked",
 	]);
 	assert.equal(harness.controller.snapshot.locked, false);
 	assert.equal(
@@ -449,6 +449,21 @@ test("Examples 2-3 RED: same-state human lock/unlock are unconditional and notif
 			(entry) => entry.customType === "pi-continue-watchdog:manual-lock",
 		).length,
 		2,
+	);
+	assert.deepEqual(
+		harness.entries.filter(
+			(entry) => entry.customType === "pi-continue-watchdog:unlock",
+		),
+		[
+			{
+				customType: "pi-continue-watchdog:unlock",
+				data: { reason: "manual unlock" },
+			},
+			{
+				customType: "pi-continue-watchdog:unlock",
+				data: { reason: "manual unlock" },
+			},
+		],
 	);
 });
 
@@ -481,10 +496,7 @@ test("Examples 2-3 RED: command transitions reset exhausted or decision-failed s
 	assert.equal(harness.controller.snapshot.locked, false);
 	assert.equal(harness.controller.snapshot.attempt, 1);
 	assert.deepEqual(harness.effects, []);
-	assert.deepEqual(harness.timeline, [
-		"cleanup:locked=false",
-		"notify:Continue watchdog unlocked",
-	]);
+	assert.deepEqual(harness.timeline, ["cleanup:locked=false"]);
 
 	await harness.invoke(LOCK_CONTINUE_WATCHDOG_COMMAND);
 	assert.equal(harness.controller.snapshot.attempt, 0);
@@ -498,7 +510,6 @@ test("Examples 2-3 RED: command transitions reset exhausted or decision-failed s
 	assert.deepEqual(harness.timeline, [
 		"cleanup:locked=false",
 		"restoreDecisionTools",
-		"notify:Continue watchdog unlocked",
 	]);
 
 	// Manual lock delegates once to the runtime fresh-cycle seam and notifies once.
@@ -511,19 +522,28 @@ test("Examples 2-3 RED: command transitions reset exhausted or decision-failed s
 	]);
 });
 
-test("Example 3 RED: blank reason notifies, while a trimmed reason only persists muted TUI-only data", async () => {
+test("Example 3 RED: blank reason persists the host-authored fallback, while a trimmed reason only persists muted TUI-only data", async () => {
 	const harness = createHarness();
 
 	await harness.invoke(UNLOCK_CONTINUE_WATCHDOG_COMMAND, " \n\t ");
-	assert.deepEqual(harness.notifications, ["Continue watchdog unlocked"]);
-	assert.equal(harness.entries.length, 0);
+	assert.deepEqual(harness.notifications, []);
+	assert.deepEqual(harness.entries, [
+		{
+			customType: "pi-continue-watchdog:unlock",
+			data: { reason: "manual unlock" },
+		},
+	]);
 
 	await harness.invoke(
 		UNLOCK_CONTINUE_WATCHDOG_COMMAND,
 		"  Waiting for input  ",
 	);
-	assert.deepEqual(harness.notifications, ["Continue watchdog unlocked"]);
+	assert.deepEqual(harness.notifications, []);
 	assert.deepEqual(harness.entries, [
+		{
+			customType: "pi-continue-watchdog:unlock",
+			data: { reason: "manual unlock" },
+		},
 		{
 			customType: "pi-continue-watchdog:unlock",
 			data: { reason: "Waiting for input" },
@@ -532,14 +552,14 @@ test("Example 3 RED: blank reason notifies, while a trimmed reason only persists
 
 	const renderer = harness.entryRenderers.get(HUMAN_UNLOCK_ENTRY_TYPE);
 	assert.ok(renderer);
-	const rendered = renderer({ data: harness.entries[0].data }).render(10_000);
+	const rendered = renderer({ data: harness.entries[1].data }).render(10_000);
 	assert.equal(
 		rendered.join("\n"),
 		"Continue watchdog unlocked · Waiting for input",
 	);
 	entryThemeColors.splice(0);
 	createHumanUnlockEntryRenderer()(
-		{ data: harness.entries[0].data } as never,
+		{ data: harness.entries[1].data } as never,
 		{ expanded: false } as never,
 		ENTRY_THEME as never,
 	)?.render(10_000);
@@ -749,6 +769,112 @@ test("quiet AI unlock and callback wait fit one line until expanded", () => {
 	}
 });
 
+test("paused-unlocked quiet status reports paused · unlocked with the true reason", () => {
+	const renderer = createAiUnlockEntryRenderer();
+	const entry: CustomEntry<AiUnlockEntry> = {
+		type: "custom",
+		id: "pause",
+		parentId: null,
+		timestamp: new Date(0).toISOString(),
+		customType: AI_UNLOCK_ENTRY_TYPE,
+		data: {
+			reason: "Approve signing to resume.",
+			reasonType: "WAIT_USER",
+			exchangeId: "exchange",
+			cycleId: 1,
+			effect: "paused-unlocked",
+		},
+	};
+	const component = renderer(
+		entry,
+		quietStopRenderOptions(false),
+		ENTRY_THEME as never,
+	);
+	assert.ok(component);
+	assert.deepEqual(component.render(200), [
+		"Continue watchdog paused · unlocked · WAIT_USER · Approve signing to resume.",
+	]);
+	// The user-input pause never claims a retained lock or automatic resumption.
+	const text = component.render(200).join("\n");
+	assert.doesNotMatch(text, /lock retained/);
+	assert.doesNotMatch(text, /waiting for callback/);
+});
+
+test("paused-unlocked quiet status keeps one-line collapse and expansion width safety", () => {
+	const renderer = createAiUnlockEntryRenderer();
+	const reason = "界e\u0301界\n\nnext\u001b[31m\u0007";
+	const entry: CustomEntry<AiUnlockEntry> = {
+		type: "custom",
+		id: "pause-wide",
+		parentId: null,
+		timestamp: new Date(0).toISOString(),
+		customType: AI_UNLOCK_ENTRY_TYPE,
+		data: {
+			reason,
+			reasonType: "WAIT_USER",
+			exchangeId: "exchange",
+			cycleId: 1,
+			effect: "paused-unlocked",
+		},
+	};
+	const prefix = "Continue watchdog paused · unlocked · WAIT_USER · ";
+	const collapsed = renderer(
+		entry,
+		quietStopRenderOptions(false),
+		ENTRY_THEME as never,
+	);
+	assert.ok(collapsed);
+	const width = visibleWidth(prefix) + 5;
+	assert.deepEqual(collapsed.render(width), [`${prefix}界e\u0301…`]);
+	assert.deepEqual(collapsed.render(120), [`${prefix}界e\u0301界 next?[31m?`]);
+	for (const tinyWidth of [1, 2, 8]) {
+		const preview = collapsed.render(tinyWidth);
+		assert.equal(preview.length, 1);
+		assert.ok(visibleWidth(preview[0]) <= tinyWidth);
+	}
+
+	const expanded = renderer(
+		entry,
+		quietStopRenderOptions(true),
+		ENTRY_THEME as never,
+	);
+	assert.ok(expanded);
+	assert.deepEqual(expanded.render(width), [
+		`${prefix}界e\u0301界`,
+		"",
+		"next?[31m?",
+	]);
+	for (const tinyWidth of [1, 2, 8]) {
+		for (const line of expanded.render(tinyWidth)) {
+			assert.ok(visibleWidth(line) <= tinyWidth);
+			assert.ok(!/^\p{Mark}/u.test(line));
+		}
+	}
+	assert.equal(entry.data?.reason, reason);
+});
+
+test("unknown applied effects never render as a plain unlock", () => {
+	const renderer = createAiUnlockEntryRenderer();
+	const entry: CustomEntry<AiUnlockEntry> = {
+		type: "custom",
+		id: "unknown-effect",
+		parentId: null,
+		timestamp: new Date(0).toISOString(),
+		customType: AI_UNLOCK_ENTRY_TYPE,
+		data: {
+			reason: "Mysterious future outcome.",
+			reasonType: "WAIT_USER",
+			exchangeId: "exchange",
+			cycleId: 1,
+			...({ effect: "paused-locked" } as object),
+		},
+	};
+	assert.equal(
+		renderer(entry, quietStopRenderOptions(false), ENTRY_THEME as never),
+		undefined,
+	);
+});
+
 test("quiet stop clicks override only their entry until the next global toggle", () => {
 	const render = createAiUnlockEntryRenderer();
 	const unlock = quietStopEntry("First line\nSecond line", false);
@@ -837,6 +963,16 @@ test("continue timeline includes the six default key event kinds from the branch
 				reason: "complete",
 			}),
 			entry("pi-continue-watchdog:unlock", { reason: "human stop" }),
+			entry("pi-continue-watchdog:ai-unlock", {
+				reasonType: "WAIT_USER",
+				reason: "approve signing",
+				effect: "paused-unlocked",
+			}),
+			entry("pi-continue-watchdog:ai-unlock", {
+				reasonType: "WAIT_CALLBACK",
+				reason: "run 42",
+				effect: "callback-suspended",
+			}),
 			entry("pi-continue-watchdog:status", {
 				kind: "decision-failed",
 				message: "invalid XML",
@@ -848,6 +984,8 @@ test("continue timeline includes the six default key event kinds from the branch
 			"wait · 300s · CI running",
 			"AI unlock · complete",
 			"human unlock · human stop",
+			"pause · WAIT_USER · approve signing",
+			"callback wait · WAIT_CALLBACK · run 42",
 			"decision-failed · invalid XML",
 		].join("\n"),
 	);

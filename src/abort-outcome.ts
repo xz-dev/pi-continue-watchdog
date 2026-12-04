@@ -125,9 +125,7 @@ export function inspectTerminalAssistantOutcome(
 	return "non-aborted";
 }
 
-const UNLOCKED_NOTIFICATION = "Continue watchdog unlocked";
-const ERROR_UNLOCKED_NOTIFICATION =
-	"Continue watchdog unlocked · run ended in error";
+const ABORT_AUTO_UNLOCK_REASON = "run aborted (automatic unlock)";
 const ERROR_AUTO_UNLOCK_REASON = "run ended in error (automatic unlock)";
 
 async function applyUnlockEffects(
@@ -135,49 +133,40 @@ async function applyUnlockEffects(
 	runtime: MainAbortUnlockRuntime,
 	ctx: ExtensionContext,
 	claim: HubMainClaim,
-	notification: string = UNLOCKED_NOTIFICATION,
 ): Promise<void> {
 	for (const effect of transition.effects) {
 		if (!runtime.isCurrentMainClaim(claim)) return;
 		if (effect.kind === "notify") {
-			// Automatic unlocks always use their exact fixed notification.
-			if (effect.notification === "unlocked") {
-				ctx.ui.notify(notification);
-			}
+			// The persisted human-only entry is the single durable outcome of an
+			// automatic unlock; a transient toast would duplicate that presentation
+			// and could never survive headless operation or later reopen.
 			continue;
 		}
 		await runtime.applyEffect(effect, ctx);
 	}
 }
 
-/** Shared authoritative unlock → cleanup → effects → notify sequence. */
+/** Shared authoritative unlock → cleanup → effects → durable entry sequence. */
 async function performAutoUnlock(
 	pi: ExtensionAPI,
 	runtime: MainAbortUnlockRuntime,
 	ctx: ExtensionContext,
 	claim: HubMainClaim,
 	options: {
-		readonly notification: string;
-		readonly entryReason?: string;
+		readonly entryReason: string;
 		readonly stopKind?: "ERROR_UNLOCK";
 	},
 ): Promise<void> {
 	const controller = runtime.controller;
 	if (controller === null || !runtime.isCurrentMainClaim(claim)) return;
 	// Unlock first (locked=false authoritative), then operational cleanup,
-	// restore tools, and notify last.
+	// restore tools, and persist the single human-only outcome last.
 	const transition = controller.unlock();
 	if (!runtime.isCurrentMainClaim(claim)) return;
 	runtime.clearOperationalPendingWork();
 	if (options.stopKind === "ERROR_UNLOCK") runtime.retainErrorUnlock(claim);
-	await applyUnlockEffects(
-		transition,
-		runtime,
-		ctx,
-		claim,
-		options.notification,
-	);
-	if (options.entryReason !== undefined && runtime.isCurrentMainClaim(claim)) {
+	await applyUnlockEffects(transition, runtime, ctx, claim);
+	if (runtime.isCurrentMainClaim(claim)) {
 		pi.appendEntry<HumanUnlockEntry>(HUMAN_UNLOCK_ENTRY_TYPE, {
 			reason: options.entryReason,
 		});
@@ -247,13 +236,12 @@ export function registerMainAbortUnlock(
 		);
 		if (outcome === "aborted") {
 			await performAutoUnlock(pi, runtime, ctx, active.claim, {
-				notification: UNLOCKED_NOTIFICATION,
+				entryReason: ABORT_AUTO_UNLOCK_REASON,
 			});
 			return;
 		}
 		if (outcome === "error") {
 			await performAutoUnlock(pi, runtime, ctx, active.claim, {
-				notification: ERROR_UNLOCKED_NOTIFICATION,
 				entryReason: ERROR_AUTO_UNLOCK_REASON,
 				stopKind: "ERROR_UNLOCK",
 			});

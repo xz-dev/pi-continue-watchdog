@@ -104,6 +104,7 @@ interface SemanticHarness {
 	fire(name: string, event: unknown): Promise<void>;
 	openDecision(): Promise<void>;
 	startDecision(): Promise<void>;
+	beginVerifiedCallback(): Promise<void>;
 	readonly driver: PrivateDriver;
 	readonly registeredTools: string[];
 	answerContinue(): string;
@@ -206,6 +207,7 @@ function deferredDomain() {
 }
 
 function createSemanticHarness(options?: {
+	readonly userInput?: string;
 	readonly config?: Partial<ContinueWatchdogConfig>;
 	readonly hasUI?: boolean;
 	readonly processDomain?: ProcessDomainCoordinator;
@@ -244,6 +246,24 @@ function createSemanticHarness(options?: {
 		decisionThinkingCapExclude:
 			options?.config?.decisionThinkingCapExclude ?? [],
 	};
+	const verifiedCallback = config.reasonTypes.includes("WAIT_CALLBACK");
+	const callbackRun = { repository: "example/owned", runId: "141" };
+	let closeCallback!: () => void;
+	const completion = new Promise<{
+		kind: "terminal";
+		run: typeof callbackRun;
+		headSha: string;
+		conclusion: "success";
+	}>((resolve) => {
+		closeCallback = () =>
+			resolve({
+				kind: "terminal",
+				run: callbackRun,
+				headSha: "a".repeat(40),
+				conclusion: "success",
+			});
+	});
+	let callbackMessage: unknown;
 	const hub = createObservableAgentHub();
 	const controller = createLockDecisionController(config);
 	const holder = { controller };
@@ -269,7 +289,11 @@ function createSemanticHarness(options?: {
 			type: "message",
 			message: {
 				role: "user",
-				content: "Finish requested work.",
+				content:
+					options?.userInput ??
+					(verifiedCallback
+						? "Verify https://github.com/example/owned/actions/runs/141."
+						: "Finish requested work."),
 				timestamp: 1,
 			},
 		},
@@ -312,6 +336,8 @@ function createSemanticHarness(options?: {
 			delivery?: { triggerTurn?: boolean },
 		): void {
 			const customType = message.customType ?? "unknown";
+			if (customType === "pi-continue-watchdog:managed-ci-ready")
+				callbackMessage = message;
 			sentTypes.push(customType);
 			options?.onSend?.(customType, hub);
 			if (customType === options?.sendThrows) throw new Error("send failed");
@@ -383,6 +409,16 @@ function createSemanticHarness(options?: {
 		clock,
 		createExchangeId: () => `exchange-semantic-${driver.operations.length + 1}`,
 		executePrivateDecision: driver.execute,
+		...(verifiedCallback
+			? {
+					watchGitHubRun: async (_pi, run) => ({
+						kind: "watching" as const,
+						run,
+						completion,
+						cancel() {},
+					}),
+				}
+			: {}),
 	});
 	runtime.registerLifecycle();
 
@@ -401,6 +437,18 @@ function createSemanticHarness(options?: {
 				ctx,
 			);
 		}
+	};
+	harness.beginVerifiedCallback = async () => {
+		closeCallback();
+		await Promise.resolve();
+		assert.ok(callbackMessage);
+		await harness.fire("before_agent_start", {
+			type: "before_agent_start",
+			messageType: "custom",
+			message: callbackMessage,
+		});
+		harness.streaming = true;
+		await harness.fire("agent_start", { type: "agent_start" });
 	};
 	harness.openDecision = async () => {
 		const index = driver.operations.length;
@@ -635,8 +683,8 @@ test("exhausted publishes exact STOP_KIND once after continuation settles", asyn
 	);
 });
 
-test("decisionFailed publishes exact STOP_KIND once after three private responses", async () => {
-	const failed = createSemanticHarness();
+test("decisionFailed publishes exact STOP_KIND once after three private responses without an actionable request", async () => {
+	const failed = createSemanticHarness({ userInput: "" });
 	await startIdle(failed);
 	await failed.openDecision();
 	for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -686,7 +734,7 @@ test("retired wait submissions publish no waiting hook and charge no attempt", a
 });
 
 test("three retired wait submissions decision-fail without any waiting hook", async () => {
-	const harness = createSemanticHarness();
+	const harness = createSemanticHarness({ userInput: "" });
 	await startIdle(harness);
 	await harness.openDecision();
 	for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -761,7 +809,7 @@ test("WAIT_CALLBACK publishes its own stop kind while the lock is retained", asy
 			values: {
 				STOP_KIND: "WAIT_CALLBACK",
 				REASON_TYPE: "WAIT_CALLBACK",
-				REASON: "Waiting for the subagent callback.",
+				REASON: "Waiting for GitHub Actions example/owned run 141.",
 			},
 		},
 	]);
@@ -816,9 +864,8 @@ test("final callback unit waits first and reports exhaustion after callback work
 	await settleOnly(harness);
 	assert.equal(harness.received.length, 2);
 
-	// Actual callback work runs without replenishing, then settles: EXHAUSTED once.
-	harness.streaming = true;
-	await harness.fire("agent_start", { type: "agent_start" });
+	// A matching registered wake runs without replenishing, then settles: EXHAUSTED once.
+	await harness.beginVerifiedCallback();
 	assert.equal(harness.snapshotController().attempt, 2);
 	await harness.fire("agent_end", {
 		type: "agent_end",

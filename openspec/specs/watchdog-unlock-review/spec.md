@@ -1,7 +1,7 @@
 # watchdog-unlock-review Specification
 
 ## Purpose
-Provide an independent review of AI unlock reasons, on by default, using the owning session's permitted macro-level evidence, without making third-party availability a prerequisite for the existing watchdog behavior.
+Provides on-by-default review of proposed AI pauses and final stops using the user’s goal, a bounded projection of the current session’s recent loops, and the proposed reason. Unavailable review does not itself justify stopping or grant authority to continue.
 
 ## Requirements
 
@@ -23,48 +23,6 @@ The watchdog SHALL retain `unlockReviewEnabled`, default `true`, with existing t
 #### Scenario: Human cancellation bypasses review
 - **WHEN** manual unlock, abort or ordinary main-run terminal error occurs
 - **THEN** the existing stop path does not wait for third-party approval or trigger failure continuation
-
-### Requirement: Macro evidence preserves effective conversation and source roles
-The watchdog SHALL freeze review facts at the qualified parent boundary and select evidence by the candidate's stopping claim and governing user scope. The packet SHALL distinguish the candidate, applicable user authority and subsequent changes, outstanding obligations, ordinary delivery claims, attributable observations, known contrary evidence and, for a wait, verified wake status and remaining authorized actions. It SHALL preserve source identity, relative order and uncertainty for relevant permitted facts. It SHALL NOT export unrelated conversation simply because it is recent, rely solely on the candidate's citations, promote assistant reports or native summaries to proof, or mistake injected instructions for new user permission. Selection SHALL respect active ancestry, compaction and context exclusions.
-
-#### Scenario: Long workflow, small stopping question
-- **WHEN** unrelated or repeated OpenSpec workflow text and many unrelated tool envelopes surround a decision to wait on one CI run
-- **THEN** the reviewer receives the governing authorization, remaining acceptance checks, observed CI state, and actual wake status, not verbatim unrelated templates or a last-N suffix
-
-#### Scenario: An older delivery is absent from the latest reply
-- **WHEN** a relevant earlier delivery remains in effective context but the latest reply omits it
-- **THEN** the labelled earlier report is still visible to the reviewer rather than mistaken for missing work
-
-#### Scenario: A later restriction changes the scope
-- **WHEN** a candidate omits an earlier relevant delivery or relies on permission later narrowed by the user
-- **THEN** the reviewer can distinguish the earlier delivery, the earlier permission and the later restriction in order even when the candidate did not cite them
-
-#### Scenario: Compaction and a sibling verdict
-- **WHEN** compaction summarized earlier work and a sibling has a later verdict
-- **THEN** use only eligible retained summary and current branch facts, not discarded raw history or sibling judgments
-
-#### Scenario: A private retry wrote a candidate
-- **WHEN** the child corrects a malformed result and submits a valid candidate
-- **THEN** only its labelled claim accompanies permitted parent evidence; the private correction and file exchanges are not treated as delivery or permission
-
-### Requirement: Tool reduction does not erase questionnaire answers
-The watchdog SHALL preserve relevant public question/answer text in order and distinguish tool-reported answers from ordinary conversation. It SHALL represent material tool findings through minimal allowlisted observations attributable to eligible results (e.g. run identity/status and a background handle), not solely a successful call envelope. It SHALL NOT export arbitrary commands, arguments, raw logs or file contents. A successful call, background handle and assistant promise SHALL NOT be represented as proof of task completion, consent or registered wake. Unknown or unavailable facts SHALL remain unknown.
-
-#### Scenario: Independent check of the waiting claim
-- **WHEN** the tool reports CI in progress with eight of thirteen checks passed and a second tool returns a background handle with no verified wake registration
-- **THEN** review can distinguish both tool observations, the assistant's claim of automatic resumption, and the lack of confirmed registration without reading the raw tool bodies
-
-#### Scenario: Ordinary text Q&A
-- **WHEN** the assistant asks a relevant scope question in ordinary conversation and the user answers it
-- **THEN** both remain in order with their original meaning and source
-
-#### Scenario: Questionnaire answer is kept
-- **WHEN** a relevant public questionnaire succeeded
-- **THEN** the reviewer receives its question and answer attributed to the tool; later restrictions still govern
-
-#### Scenario: Cancelled questionnaire
-- **WHEN** a relevant questionnaire failed or was cancelled
-- **THEN** only its status is available, never an invented user answer
 
 ### Requirement: Review privacy and factual completeness are explicit
 The external review packet SHALL exclude private thinking, raw hidden controls, system prompts, skill catalogs, raw binary material, private locators and host-excluded shell content, including identifying metadata of excluded sources. A minimal permitted domain observation is not permission to export its raw source. The shared service retains its existing secret redaction; no separate generic redactor is required. When a necessary permitted fact cannot be represented or the complete relevant packet exceeds the local admission bound, watchdog SHALL report a **not submitted** reason and make zero `judge` calls. It SHALL NOT silently crop facts, increase the cap to fit the procward replay, substitute a prior judgment or add a summarization call to manufacture admission. Backend rejection of an already submitted request SHALL remain distinguishable from local rejection.
@@ -139,32 +97,6 @@ Each review's disposition and actual service identity SHALL be appended as one c
 - **WHEN** a session contains old review records with transport-attempt or observation fields
 - **THEN** the upgrade leaves them intact and does not restore pending calls, checkpoints, locks or execution authority from them
 
-### Requirement: Final judgment replaces transport accounting as the acceptance condition
-The watchdog SHALL accept a review outcome only from a live `stop` result whose required answer is present, correctly typed (`choice`) and one of the legal `supported`/`challenged`/`insufficient_evidence` labels, with the required id absent from `dropped` and `contextOverflow` not set. It SHALL NOT require `reviewVersion`, `unresolved`, checkpoint progress, `observationCoverage`, attempt counts or any transport-observation completeness. Removed observation completeness SHALL NOT be replaced by a fabricated successful-observation marker; a missing or absent usage report SHALL remain absent and SHALL NOT be reported as zero. Only a valid definite challenge SHALL allow the existing single semantic reconsideration; it SHALL not itself choose a replacement action or create user authority.
-
-#### Scenario: Valid challenge without attempt observations
-- **WHEN** a current version-two judgment returns the legal required `challenged` choice and no transport diagnostics
-- **THEN** watchdog permits at most its existing one reconsideration after local validation, without manufacturing observation evidence
-
-#### Scenario: Unsupported evidence or malformed result
-- **WHEN** necessary permitted facts are unavailable or the returned required answer is missing/malformed
-- **THEN** review is incomplete, not a challenge or approval, and the still-current original candidate follows existing policy
-
-#### Scenario: Cancellation wins
-- **WHEN** the user takes over or manually unlocks while judgment is pending
-- **THEN** owned work is cancelled and neither its late answer nor an incomplete-result fallback resurrects the old candidate
-
-### Requirement: Task outcome review tests completion and recoverability
-While secondary review is retained and enabled for the path, the watchdog SHALL ask the existing judgment service whether the proposed outcome follows from the authorized outstanding deliverables, current acceptance evidence and, where relevant, the verified wake or reason for an incomplete pause. In all modes, including after a verified retirement, the watchdog SHALL NOT treat a correct explanation for stopping or an isolated passing check as proof of overall completion. The watchdog MAY use a bounded, attributable task-specific projection of the owning branch at the qualified boundary instead of exporting unrelated conversation, but SHALL include the complete necessary permitted facts within that scope. Missing necessary evidence, unsupported content, or an over-capacity request SHALL be treated as incomplete; facts SHALL NOT be cropped to obtain a passing review. Existing privacy and ownership guards SHALL remain in force in both paths; configured review disabling, timeouts and bounded reconsideration SHALL continue to apply wherever secondary review is retained.
-
-#### Scenario: Blocker is plausible but waiting is recoverable
-- **WHEN** CI is pending and its status is accurately stated, but an authorized tracked wake is available and there are unfinished deliverables
-- **THEN** that explanation alone cannot certify task completion or justify a final stop instead of evaluating the wake path
-
-#### Scenario: Completion evidence is incomplete
-- **WHEN** a candidate claims `JOB_DONE` after CI passes but required downstream work is unverified or necessary review context does not fit
-- **THEN** completion is not accepted, and absent evidence is not turned into a positive verdict by trimming the request
-
 ### Requirement: Retiring secondary review requires behavioral evidence for its scope
 Before removing or changing the default use of Jev on the implicit-task path, the implementation SHALL demonstrate the following three outcomes with a paired replay of identical pre-decision branch evidence, permissions and dependency events. The candidate path SHALL perform zero Jev lookups and calls and receive no recorded verdict, reconsideration feedback or later conversation as input. The pass condition SHALL be the expected observable action and subsequent task state, not agreement with the baseline reviewer. A missing case, unexpected action, or inconclusive result SHALL block retirement for that scope; it SHALL NOT change production review behavior. A successful task-path gate SHALL NOT by itself authorize removing review on untracked or legacy unlock paths.
 
@@ -200,3 +132,40 @@ A supported current result SHALL release the candidate only to existing local ac
 #### Scenario: Late service result
 - **WHEN** takeover or stale ownership invalidates the pending candidate
 - **THEN** no verdict, fallback turn, budget charge or stopping effect reaches the replacement work
+
+### Requirement: Stop review receives the goal, ten main-agent loops and the proposed reason
+For each eligible initial AI pause or final stop, the reviewer SHALL receive the user-sourced goal (or a stated gap), the proposed disposition and reason, and at most the latest ten eligible loops from the active main-agent branch, ordered oldest to newest. A loop is one main-agent model reply with its visible assistant text and associated tool calls, arguments and available structured returns. Parallel calls in one reply count as one loop; a reply without calls also counts. Use all available if fewer than ten. Exclude watchdog/private/reviewer exchanges, hidden thinking, sibling branches, and host-excluded material. Do not fetch earlier loops to fill an evidence gap, or substitute transcript summaries or raw tool outputs. The frozen boundary, privacy and packet admission limits still apply.
+
+#### Scenario: Eleven loops with parallel calls
+- **WHEN** eleven eligible replies precede a proposed pause, the tenth reply contains three calls, and private control turns are interleaved
+- **THEN** include replies two through eleven and the three correlated calls within their one reply; no control turn, sibling or older loop enters the window
+
+#### Scenario: Short or incomplete window
+- **WHEN** only two eligible replies remain after compaction and one call has not returned
+- **THEN** include two loops, identify the unreturned call as pending or unknown, and do not reconstruct missing history
+
+### Requirement: Tool results retain structured values but never returned prose
+The tool portion SHALL include eligible call names and arguments (with existing privacy exclusions), and attributable, safe structured result fields where actually supplied. Decide by field purpose, not JSON type: an enum string such as `status: completed`, a boolean error flag, a numeric exit code or a typed count may pass; stdout, stderr, logs, exception messages, textual content blocks, file bodies, arbitrary strings, binary attachments and unrecognized nested payloads SHALL NOT. Do not derive return values by parsing or summarizing returned text. Correlate results to their calls; absence is not success. A field named `details`, `result` or `output` being a JSON object does not authorize copying it wholesale. Apply secret and host-exclusion rules to both arguments and returns.
+
+#### Scenario: Nonzero exit with verbose diagnostics
+- **WHEN** a `bash` call with a visible command returns a structured `exitCode: 1` plus error text, stdout and stderr
+- **THEN** the reviewer sees the call, permitted arguments and exit code, but none of the returned text and no inferred explanation for the failure
+
+#### Scenario: Nested payload, text only or missing metadata
+- **WHEN** one result contains a typed status and a nested free-text error, another only an error flag and prose saying `exit 17`, and another has not returned
+- **THEN** preserve the first status and second flag only; no nested message, invented exit code or successful result for the third call appears
+
+### Requirement: Review only a proposed end and distinguish three decisions
+An ordinary continue SHALL NOT call the reviewer. For a valid current initial pause/final-stop proposal, enabled review SHALL accept the proposed disposition, request one reconsideration with feedback, or direct normal continuation of existing authorized work. A reconsidered proposal still needs the host's ordinary authorization, lock and wake checks; do not recursively review it. Unsupported, malformed, dropped, oversized, unavailable, stale and explicit insufficient-evidence results SHALL NOT count as approval. Require a live valid terminal typed answer, the required answer not dropped, and no context overflow before using a verdict. Preserve available usage as reported, not fabricated. Apply bounded recovery on a current eligible technical failure; stale, superseded and human stop paths have no review effects. Direct continuation from a valid verdict is not a failed check.
+
+#### Scenario: Review returns continue instead of requesting another reason
+- **WHEN** the reviewer finds a concrete outstanding authorized action and returns a valid continue decision
+- **THEN** emit one ordinary continuation with that next step, no extra inquiry, stopping status or new authority
+
+#### Scenario: Reconsider the reason once
+- **WHEN** the reviewer requests reconsideration of a proposed final stop
+- **THEN** the decision-maker may return a revised reason or choose to continue; no unlock or pause is announced while reconsideration is pending
+
+#### Scenario: Forced stop is not conditional on model approval
+- **WHEN** the user explicitly stops the watchdog, or a terminal host fence disallows further work
+- **THEN** honor the boundary without consulting review or falling back to another turn

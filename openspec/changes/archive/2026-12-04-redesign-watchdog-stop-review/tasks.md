@@ -1,0 +1,27 @@
+## 1. Establish the baseline and the three outcomes
+
+- [x] 1.1 Inventory the superseded change's uncommitted runtime, test and Lean edits without reverting unrelated work. Run the two offline Procward replays and record the observed inquiry, review, lock, wake, handoff and user-visible outcome for each; do not operate on a real release.
+  - Apply baseline (working tree on `9fb2dcc`): `src/runtime.ts` has partial wake-failure classification and recovery ordering; `test/runtime.test.ts` has two sanitized replays and a context filter; `watchdog-failure-recovery.idea.lean` models a missing target. The two `Procward stop replay` tests passed offline. In the manual-continue case the inquiry runs, review is not submitted, no wake registers, three recovery messages are delivered, then the lock releases with a visible exhaustion warning. In the SDK-completion case inquiry and supported review run, no wake or handoff is registered, the lock releases, and the old paused snapshot remains with no new pause notice. The latter is the remaining silent-stop regression, not successful acceptance.
+- [x] 1.2 Map existing private action/reason pairs and forced host boundaries to continue, pause and final stop. Verify with a decision-table test including `WAIT_USER`, verified/unverified `WAIT_CALLBACK`, `JOB_DONE`, cancellation, a blocked prerequisite, disabled review and a valid custom reason. Reconsideration must not commit a fourth outcome.
+
+## 2. Replace the implicit ledger and build the stop-review packet
+
+- [x] 2.1 Replace private task assessment as a control source with current-branch user intent used only at stop review. Test original wording, ordered amendments/withdrawal, legacy paused records, unavailable goals, provenance filtering and compaction; a stale ledger or absent goal must not veto normal continuation or create permission.
+- [x] 2.2 Project the latest ten eligible main-agent loops at the frozen decision boundary. Test 0, 2, 10 and 11 loops, parallel calls, reply-only loops, interleaved private exchanges, unmatched results and sibling entries; inspect the actual judge request for order, count, reason and goal.
+- [x] 2.3 Project eligible tool names, redacted arguments and allowlisted structured return values by field meaning. Test numeric exit code versus text-only error, enum strings versus text bodies, nested free text, secrets, opaque objects, host-excluded calls and oversized packets; assert forbidden sentinels are absent at the judge boundary and no values are inferred from returned prose.
+
+## 3. Wire stop-only review and failure recovery
+
+- [x] 3.1 Reuse the shared judge and private decision owner for accept, one reconsideration, explicit continue and insufficient evidence. Verify zero judge calls for continue/forced stop, one for an eligible initial stop, no recursive review, no authority from a verdict, and no operational effect from stale results or invalid service replies.
+- [x] 3.2 Route eligible technical failures to the existing fenced ordinary continuation. Drive four consecutive failed checks with sufficient budget: verify exactly three published handoffs, one unit each, and one visible pause on the fourth. Cover a smaller shared allowance, a valid intervening decision, mixed failure stages, human stop, permission boundary, rejected publication and duplicate settlement.
+- [x] 3.3 Run both Procward replays through the new state machine. Confirm no manual `continue` is needed for an authorized verification step and no silent stop occurs after a correlated completion. Verify that only a registered wake suspends, a terminal result wakes at most once, and no CI result authorizes publishing or cleanup.
+
+## 4. Prove TUI behavior and compatibility
+
+- [x] 4.1 At the commit/render boundary verify exactly one reasoned TUI outcome for final stop, user-input pause, callback pause, command/shortcut unlock, cancel/abort, terminal error, takeover and exhausted recovery. Assert actual `locked`/`unlocked` wording, resume condition where applicable, width-safe collapsed/expanded text, and replay after headless operation without sending the agent a stop message.
+- [x] 4.2 For ordinary, reviewer-directed and fallback continuations, assert the agent receives one attributed message and the TUI displays that same message once, with no second status line or toast. Assert no phantom notification for provisional, stale, duplicate or uncommitted transitions.
+- [x] 4.3 Update the existing behavior documentation and affected Lean process models. Run the affected Lean checks, `npm run check`, focused packed TUI/replay coverage and `openspec validate redesign-watchdog-stop-review --strict`; record commands and results in the implementation handoff.
+  - `npm run check`: lint and typecheck passed; 711 tests passed, 9 skipped, 0 failed; build succeeded.
+  - `elan run leanprover/lean4:v4.35.0 lean <file>` passed for `docs/programming-thinking/unlock-review-boundary.idea.lean` and `docs/programming-thinking/watchdog-failure-recovery.idea.lean`.
+  - `TMPDIR=/var/tmp ./node_modules/.bin/tsx --test --test-name-pattern 'packed native abort hides|packed idle settlement opens|packed decision unlock ends|packed next ordinary request after AI unlock' test/e2e/packed.test.ts`: 6 passed, 0 failed. Both offline Procward replays and the authorized-work/answered-question comparison passed in the TypeScript gate. No live Procward release operations were performed.
+  - `openspec validate redesign-watchdog-stop-review --strict` and `git diff --check` passed.

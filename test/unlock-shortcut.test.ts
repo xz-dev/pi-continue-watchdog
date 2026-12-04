@@ -22,6 +22,7 @@ interface ShortcutHarness {
 	readonly shortcuts: Map<string, ShortcutHandler>;
 	readonly commands: Map<string, ShortcutHandler>;
 	readonly notifications: string[];
+	readonly entries: Array<{ customType: string; data: unknown }>;
 	readonly handlers: Map<string, LifecycleHandler[]>;
 	readonly controller: ReturnType<typeof createLockDecisionController>;
 	readonly ctx: ExtensionContext;
@@ -38,6 +39,7 @@ function createHarness(
 	const shortcuts = new Map<string, ShortcutHandler>();
 	const commands = new Map<string, ShortcutHandler>();
 	const notifications: string[] = [];
+	const entries: Array<{ customType: string; data: unknown }> = [];
 	let aborts = 0;
 	const config: ContinueWatchdogConfig = {
 		...BUILT_IN_CONFIG,
@@ -78,7 +80,9 @@ function createHarness(
 		): void {
 			shortcuts.set(key, handler);
 		},
-		appendEntry(): void {},
+		appendEntry(customType: string, data: unknown): void {
+			entries.push({ customType, data });
+		},
 	} as unknown as ExtensionAPI;
 
 	createContinueWatchdogExtension({ hub, controller, config })(pi);
@@ -111,6 +115,7 @@ function createHarness(
 		shortcuts,
 		commands,
 		notifications,
+		entries,
 		handlers,
 		controller,
 		ctx,
@@ -150,18 +155,30 @@ test("shortcut while locked performs the identical unlock as the command without
 	assert.ok(handler);
 	await handler(harness.ctx as unknown as ExtensionCommandContext);
 	assert.equal(harness.controller.snapshot.locked, false);
-	// Same unconditional notification the slash command produces.
-	assert.deepEqual(harness.notifications, ["Continue watchdog unlocked"]);
+	// Same single durable outcome the slash command persists; no duplicate toast.
+	assert.deepEqual(harness.notifications, []);
+	assert.deepEqual(harness.entries, [
+		{
+			customType: "pi-continue-watchdog:unlock",
+			data: { reason: "manual unlock" },
+		},
+	]);
 });
 
-test("shortcut while unlocked matches command behavior: unconditional unlock notification", async () => {
+test("shortcut while unlocked matches command behavior: unconditional durable outcome", async () => {
 	const harness = createHarness("alt+u", { locked: false });
 	await startSession(harness);
 	const handler = harness.shortcuts.get("alt+u");
 	assert.ok(handler);
 	await handler(harness.ctx as unknown as ExtensionCommandContext);
 	assert.equal(harness.controller.snapshot.locked, false);
-	assert.deepEqual(harness.notifications, ["Continue watchdog unlocked"]);
+	assert.deepEqual(harness.notifications, []);
+	assert.deepEqual(harness.entries, [
+		{
+			customType: "pi-continue-watchdog:unlock",
+			data: { reason: "manual unlock" },
+		},
+	]);
 });
 
 test("shortcut and slash command share ownership-aware cancellation while ordinary runs stay alive", async () => {
@@ -178,7 +195,13 @@ test("shortcut and slash command share ownership-aware cancellation while ordina
 		await invoke(harness.ctx as unknown as ExtensionCommandContext);
 		assert.equal(harness.controller.snapshot.locked, false);
 		assert.equal(harness.aborts(), 0);
-		assert.deepEqual(harness.notifications, ["Continue watchdog unlocked"]);
+		assert.deepEqual(harness.notifications, []);
+		assert.equal(
+			harness.entries.filter(
+				(entry) => entry.customType === "pi-continue-watchdog:unlock",
+			).length,
+			1,
+		);
 	}
 });
 
@@ -193,5 +216,11 @@ test("shortcut during a pending decision clears the decision like the command", 
 	await handler(harness.ctx as unknown as ExtensionCommandContext);
 	assert.equal(harness.controller.snapshot.locked, false);
 	assert.equal(harness.controller.snapshot.decisionOpen, false);
-	assert.deepEqual(harness.notifications, ["Continue watchdog unlocked"]);
+	assert.deepEqual(harness.notifications, []);
+	assert.deepEqual(harness.entries, [
+		{
+			customType: "pi-continue-watchdog:unlock",
+			data: { reason: "manual unlock" },
+		},
+	]);
 });

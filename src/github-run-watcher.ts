@@ -38,6 +38,7 @@ export interface GitHubRunTerminal {
 type WatchUnavailable = {
 	readonly kind: "unavailable";
 	readonly reason: string;
+	readonly cause?: "authentication-required";
 };
 type WatchOutcome = GitHubRunTerminal | WatchUnavailable;
 export type GitHubWatchRegistration =
@@ -321,7 +322,7 @@ async function inspectRun(
 	run: GitHubRunIdentity,
 	cwd: string,
 	signal: AbortSignal,
-): Promise<RunObservation | null> {
+): Promise<RunObservation | WatchUnavailable | null> {
 	if (signal.aborted) return null;
 	try {
 		const result = await pi.exec(
@@ -342,13 +343,16 @@ async function inspectRun(
 				maxBuffer: 32_768,
 			},
 		);
-		if (
-			signal.aborted ||
-			result.code !== 0 ||
-			result.killed ||
-			result.truncated
-		)
-			return null;
+		if (signal.aborted || result.killed || result.truncated) return null;
+		// gh documents 4 as authentication required. Other failures (including
+		// transport errors and malformed results) do not establish this boundary.
+		if (result.code === 4)
+			return {
+				kind: "unavailable",
+				cause: "authentication-required",
+				reason: "Inspecting this run requires GitHub authentication.",
+			};
+		if (result.code !== 0) return null;
 		const value: unknown = JSON.parse(result.stdout);
 		if (typeof value !== "object" || value === null) return null;
 		const row = value as Record<string, unknown>;
@@ -452,8 +456,9 @@ export async function inspectRelatedGitHubRuns(
 		);
 		if (observed === null)
 			return unavailable(
-				"A related GitHub Actions status could not be verified with the current credentials and commit binding.",
+				"A related GitHub Actions status could not be verified for the bound run and revision.",
 			);
+		if (observed.kind === "unavailable") return observed;
 		expectedHeadSha ??= observed.headSha;
 		runIds.push(runId);
 		results.push(
@@ -485,9 +490,9 @@ export async function watchGitHubRun(
 	const before = await inspectRun(pi, run, cwd, signal);
 	if (before === null)
 		return unavailable(
-			"The GitHub Actions run could not be verified using the current credentials.",
+			"The GitHub Actions status could not be verified for the bound run and revision.",
 		);
-	if (before.kind === "terminal") return before;
+	if (before.kind !== "pending") return before;
 	let process: WatchProcess;
 	try {
 		process = start(
@@ -508,7 +513,7 @@ export async function watchGitHubRun(
 						"The GitHub Actions watcher stopped before a verified conclusion.",
 					);
 				const after = await inspectRun(pi, run, cwd, signal);
-				return after?.kind === "terminal"
+				return after?.kind === "terminal" || after?.kind === "unavailable"
 					? after
 					: unavailable(
 							"The watcher exited without a verified GitHub Actions conclusion.",

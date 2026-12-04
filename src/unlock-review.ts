@@ -21,12 +21,13 @@ import { parseObservedGitHubRun } from "./github-run-watcher.js";
 import {
 	getJudgmentService,
 	type JsonObject,
+	type JsonValue,
 	type JudgeRequest,
 	type JudgmentService,
 } from "./judgment-client.js";
 
 /** Bump when the review packet layout or rubric identity changes. */
-export const UNLOCK_REVIEW_PROJECTION_VERSION = 4;
+export const UNLOCK_REVIEW_PROJECTION_VERSION = 5;
 /** Stable id of the single accepted review question. */
 export const UNLOCK_REVIEW_QUESTION_ID = "unlock_supported";
 
@@ -42,6 +43,7 @@ export type UnlockReviewRowKind =
 
 export interface UnlockReviewCandidate {
 	readonly action: "unlock";
+	readonly disposition?: "pause" | "stop";
 	readonly reasonType: string;
 	readonly reason: string;
 }
@@ -183,6 +185,10 @@ export interface UnlockReviewProjection {
 	/** Effective-context head row id; null when no rows were projected. */
 	readonly sourceHeadId: string | null;
 	readonly compactionBoundaryId: string | null;
+	readonly stopReview?: {
+		readonly goal: readonly JsonObject[];
+		readonly loops: readonly JsonObject[];
+	};
 }
 
 interface WireLike {
@@ -258,6 +264,89 @@ function toolCalls(wire: WireLike): { id: string; name: string }[] {
 	);
 }
 
+function safeReviewArguments(value: unknown, depth = 0): JsonValue {
+	if (typeof value === "string") {
+		return /\bBearer\s+|--(?:token|password|secret|api[-_]?key)\b|\b\w*(?:TOKEN|SECRET|PASSWORD|API_?KEY)\s*=|-----BEGIN .*PRIVATE KEY-----/i.test(
+			value,
+		)
+			? "[redacted]"
+			: value;
+	}
+	if (
+		typeof value === "boolean" ||
+		(typeof value === "number" && Number.isFinite(value))
+	)
+		return value;
+	if (depth > 10) return null;
+	if (Array.isArray(value))
+		return value.map((item) => safeReviewArguments(item, depth + 1));
+	if (!isObject(value)) return null;
+	return Object.fromEntries(
+		Object.entries(value).map(([key, item]) => [
+			key,
+			/token|secret|pass(?:word|phrase)|api.?key|authoriz|cookie|credential|private.?key/i.test(
+				key,
+			)
+				? "[redacted]"
+				: safeReviewArguments(item, depth + 1),
+		]),
+	);
+}
+
+const REVIEW_RETURN_STATUSES = new Set([
+	"queued",
+	"pending",
+	"in_progress",
+	"completed",
+	"success",
+	"failure",
+	"error",
+	"aborted",
+	"cancelled",
+	"skipped",
+	"returned",
+	"timed_out",
+]);
+const REVIEW_RETURN_COUNTS = [
+	"count",
+	"totalCount",
+	"passCount",
+	"failCount",
+	"pendingCount",
+	"jobCount",
+] as const;
+
+function safeReviewReturn(wire: WireLike): JsonObject {
+	const result: JsonObject = {};
+	if (typeof wire.isError === "boolean") result.isError = wire.isError;
+	for (const fields of [wire, wire.details]) {
+		if (!isObject(fields)) continue;
+		if (
+			typeof fields.exitCode === "number" &&
+			Number.isSafeInteger(fields.exitCode) &&
+			fields.exitCode >= 0 &&
+			fields.exitCode <= 255
+		) {
+			result.exitCode = fields.exitCode;
+		}
+		for (const key of ["status", "conclusion"]) {
+			const value = fields[key];
+			if (typeof value === "string" && REVIEW_RETURN_STATUSES.has(value))
+				result[key] = value;
+		}
+		for (const key of REVIEW_RETURN_COUNTS) {
+			const value = fields[key];
+			if (
+				typeof value === "number" &&
+				Number.isSafeInteger(value) &&
+				value >= 0
+			)
+				result[key] = value;
+		}
+	}
+	return result;
+}
+
 /**
  * Build the complete permitted macro snapshot from the session's effective
  * (compaction-aware) context entries.
@@ -275,6 +364,7 @@ function toolCalls(wire: WireLike): { id: string; name: string }[] {
  */
 export function buildUnlockReviewProjection(
 	contextEntries: readonly SessionEntry[],
+	trustedUser?: (entry: SessionEntry) => boolean,
 ): UnlockReviewProjection {
 	const pairs: Array<{ entry: SessionEntry; wire: WireLike }> = [];
 	for (const entry of contextEntries) {
@@ -323,6 +413,59 @@ export function buildUnlockReviewProjection(
 	for (const { wire } of permitted)
 		for (const call of toolCalls(wire))
 			callCounts.set(call.id, (callCounts.get(call.id) ?? 0) + 1);
+	if (trustedUser !== undefined) {
+		const goal: JsonObject[] = [];
+		const gaps: UnlockReviewGap[] = [];
+		const loops: JsonObject[] = [];
+		const calls = new Map<string, JsonObject>();
+		for (const { entry, wire } of permitted) {
+			if (wire.role === "user" && trustedUser(entry)) {
+				const { text } = reviewUserText(wire.content);
+				if (text.trim()) goal.push({ entryId: entry.id, text });
+				if (hasUnsupportedContent(wire.content))
+					gaps.push({ entryId: entry.id, reason: "unsupported-content" });
+			} else if (wire.role === "assistant") {
+				const tools: JsonObject[] = [];
+				for (const block of Array.isArray(wire.content) ? wire.content : []) {
+					if (
+						!isObject(block) ||
+						block.type !== "toolCall" ||
+						typeof block.id !== "string" ||
+						typeof block.name !== "string"
+					)
+						continue;
+					const call: JsonObject = {
+						name: block.name,
+						arguments: safeReviewArguments(block.arguments),
+					};
+					tools.push(call);
+					if (callCounts.get(block.id) === 1) calls.set(block.id, call);
+				}
+				loops.push({
+					entryId: entry.id,
+					text: textOfContent(wire.content),
+					tools,
+				});
+			} else if (
+				wire.role === "toolResult" &&
+				typeof wire.toolCallId === "string"
+			) {
+				const call = calls.get(wire.toolCallId);
+				if (call !== undefined && call.name === wire.toolName) {
+					if (call.result === undefined) call.result = safeReviewReturn(wire);
+					else call.result = null; // duplicate returns make the attribution ambiguous
+				}
+			}
+		}
+		return {
+			projectionVersion: UNLOCK_REVIEW_PROJECTION_VERSION,
+			rows: [],
+			gaps,
+			sourceHeadId: (loops.at(-1)?.entryId as string | undefined) ?? null,
+			compactionBoundaryId,
+			stopReview: { goal, loops: loops.slice(-10) },
+		};
+	}
 	const priorCalls = new Map<string, { entryId: string; name: string }>();
 	const resultIds = new Set<string>();
 
@@ -538,6 +681,47 @@ export function buildReviewPacket(
 	candidate: UnlockReviewCandidate,
 	task?: UnlockTaskReview,
 ): ReviewPacketResult {
+	if (projection.stopReview !== undefined) {
+		const { goal, loops } = projection.stopReview;
+		const state: JsonObject = {
+			projectionVersion: UNLOCK_REVIEW_PROJECTION_VERSION,
+			goal,
+			goalAvailable: goal.length > 0,
+			loops,
+			candidate: {
+				disposition: candidate.disposition ?? "stop",
+				reasonType: candidate.reasonType,
+				reason: candidate.reason,
+			},
+			gaps: projection.gaps.map(({ entryId, reason }) => ({ entryId, reason })),
+		};
+		const bytes = Buffer.byteLength(JSON.stringify(state), "utf8");
+		if (bytes > REVIEW_PACKET_ADMISSION_BYTES)
+			return { kind: "inadmissible", reason: "oversize", bytes };
+		return {
+			kind: "ready",
+			bytes,
+			request: {
+				state,
+				questions: {
+					[UNLOCK_REVIEW_QUESTION_ID]: {
+						type: "choice",
+						instructions:
+							"Review the proposed pause or final stop against the user goal and recent loops. Tool calls and partial result metadata do not establish completion, a verified wake or user permission. Missing facts remain unknown.",
+						criteria: {
+							supported:
+								"Accept the proposed pause or final stop for its stated reason.",
+							challenged: "Reconsider the proposed disposition or reason once.",
+							continue:
+								"A concrete already-authorized next action remains; prefer ordinary continuation.",
+							insufficient_evidence:
+								"The available evidence does not settle the proposed end.",
+						},
+					},
+				},
+			},
+		};
+	}
 	const authorities = new Set(task?.authorityEntryIds ?? []);
 	const inputs = new Set(task?.inputEntryIds ?? []);
 	const authorityRows =
@@ -780,6 +964,7 @@ export type UnlockReviewIncompleteReason =
 export type UnlockReviewOutcome =
 	| { readonly kind: "supported" }
 	| { readonly kind: "challenged" }
+	| { readonly kind: "continue" }
 	/**
 	 * A valid verdict that explicitly cannot settle the question. Distinct
 	 * from an incomplete review: the model answered and abstained.
@@ -931,7 +1116,11 @@ export async function runUnlockReview(
 		const answer = result.answers[UNLOCK_REVIEW_QUESTION_ID];
 		if (!isObject(answer) || answer.type !== "choice")
 			return incomplete("malformed", "submitted", result);
-		if (answer.choice === "supported" || answer.choice === "challenged") {
+		if (
+			answer.choice === "supported" ||
+			answer.choice === "challenged" ||
+			answer.choice === "continue"
+		) {
 			return { outcome: { kind: answer.choice }, ...diagnosticsOf(result) };
 		}
 		if (answer.choice === "insufficient_evidence")

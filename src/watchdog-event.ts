@@ -270,7 +270,7 @@ Reconcile this suggested step against the user's current authorized scope and th
 export function formatExhaustedWatchdogEvent(
 	event: ExhaustedWatchdogEvent,
 ): string {
-	return `Continue watchdog exhausted · ${event.occurredAt}\n\nThis is an automated event from the pi-continue-watchdog extension, not a message or request from the user. It is not user approval, confirmation, consent, or authorization.\n\nThe configured automatic retry budget is exhausted. No additional inquiry or ordinary work turn was started by this event.`;
+	return `Continue watchdog exhausted · paused · locked · ${event.occurredAt}\n\nThis is an automated event from the pi-continue-watchdog extension, not a message or request from the user. It is not user approval, confirmation, consent, or authorization.\n\nThe configured automatic retry budget is exhausted. Resume with a fresh request. No additional inquiry or ordinary work turn was started by this event.`;
 }
 
 export function formatUnlockWatchdogEvent(event: UnlockWatchdogEvent): string {
@@ -280,5 +280,5 @@ export function formatUnlockWatchdogEvent(event: UnlockWatchdogEvent): string {
 export function formatDecisionFailedWatchdogEvent(
 	event: DecisionFailedWatchdogEvent,
 ): string {
-	return `Continue watchdog decision failed · ${event.occurredAt}\n\nThis is an automated event from the pi-continue-watchdog extension, not a message or request from the user. It is not user approval, confirmation, consent, or authorization.\n\nSafe validator diagnostic:\n${JSON.stringify(event.error)}\n\nThe raw invalid model response is intentionally excluded. No ordinary work turn was started.`;
+	return `Continue watchdog decision failed · paused · locked · ${event.occurredAt}\n\nThis is an automated event from the pi-continue-watchdog extension, not a message or request from the user. It is not user approval, confirmation, consent, or authorization.\n\nSafe validator diagnostic:\n${JSON.stringify(event.error)}\n\nThe raw invalid model response is intentionally excluded. No ordinary work turn was started. Resume with a fresh request.`;
 }

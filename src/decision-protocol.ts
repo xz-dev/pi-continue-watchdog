@@ -170,6 +170,22 @@ export function isWaitCallbackReasonType(matchedReasonType: string): boolean {
 	return matchedReasonType.toUpperCase() === "WAIT_CALLBACK";
 }
 
+/** Classify a validated proposal, not a committed transition or permission to wait. */
+export function decideWatchdogDisposition(
+	action: "continue" | "unlock",
+	reasonType: string,
+): "continue" | "pause" | "stop" {
+	if (action === "continue") return "continue";
+	switch (reasonType.toUpperCase()) {
+		case "WAIT_CALLBACK":
+		case "WAIT_USER":
+		case "JOB_BLOCKED":
+			return "pause";
+		default:
+			return "stop";
+	}
+}
+
 export interface DecisionProtocolSessionOptions {
 	readonly controller: LockDecisionController;
 	readonly decisionId: number;
@@ -542,9 +558,9 @@ ${deliveryBoundary}
 Choose the outcome using these rules in order:
 1. If all requested and authorized work is complete, submit unlock. For reason_type, ${jobDoneGuidance}.
 2. Submit continue only if at least one concrete requested and authorized next action can be performed immediately for a still-incomplete deliverable without additional user input, approval, confirmation, authorization, credentials, or another user action. reason_content must name that immediately executable action, not a user-blocked action. Do not repeat an already-delivered answer, invent optional follow-up work, or treat a suggested future workflow step as unfinished work.
-3. If you are waiting for another agent or program to call back and wake this session, and no independent authorized action remains, submit unlock with reason_type ${callbackGuidance}. That result keeps the watchdog locked and quietly paused until the callback starts work, and it uses one continue allowance. Do not describe work lacking a callback as a future callback.
+3. If you are waiting for another agent or program to call back and wake this session, and no independent authorized action remains, submit unlock with reason_type ${callbackGuidance}. Name the expected event and why it can wake this session. The host may retain the lock and spend a continue allowance only for a verified registration. A background handle or promise alone is not a registration.
 4. If no authorized action can proceed now because a specific user decision, approval, confirmation, authorization, credentials, or other user action is required, submit unlock. For reason_type, ${waitUserGuidance}. Name the exact outstanding requirement in reason_content.
-5. Otherwise, if work cannot proceed for a blocker that is neither user action nor an expected callback, submit unlock. For reason_type, ${jobBlockedGuidance}.
+5. Otherwise, if work cannot proceed for a blocker that is neither user action nor an expected callback, submit unlock. For reason_type, ${jobBlockedGuidance}. State the missing prerequisite and what must change for the user to resume; do not claim success.
 
 There is no wait action and no watchdog timer: ${transport} accepts only continue and unlock. Elapsed time alone never establishes task progress or completion.
 

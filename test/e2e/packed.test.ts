@@ -873,7 +873,22 @@ test("packed native abort hides only the owned assistant notice through real Pi 
 					notifications.filter(
 						(value) => value === "Continue watchdog unlocked",
 					).length,
-					1,
+					0,
+					"the durable abort status replaces the old unlock toast",
+				);
+				const halts = session.sessionManager
+					.getBranch()
+					.filter(
+						(entry) =>
+							entry.type === "custom" &&
+							entry.customType === "pi-continue-watchdog:unlock",
+					);
+				assert.equal(halts.length, 1);
+				const [halt] = halts;
+				assert.ok(halt?.type === "custom");
+				assert.match(
+					JSON.stringify(halt.data),
+					/run aborted \(automatic unlock\)/,
 				);
 				assert.equal(
 					terminal.length,
@@ -966,7 +981,10 @@ test("packed ordinary and private requests expose no watchdog result function", 
 test("packed idle settlement opens one inquiry before continuation", {
 	timeout: 300_000,
 }, async (t) => {
-	const fixture = await makePackedFixture(t, { withSemanticProbe: true });
+	const fixture = await makePackedFixture(t, {
+		withSemanticProbe: true,
+		watchdogConfig: { unlockReviewEnabled: false },
+	});
 	const { baseUrl, requests } = await startMockServer(t, [
 		{ kind: "text", text: "First ordinary answer." },
 		{ kind: "cw", action: "continue", reasonType: "WORK_REMAINS" },
@@ -987,11 +1005,17 @@ test("packed idle settlement opens one inquiry before continuation", {
 		// The accepted continue publishes one ordinary continuation turn.
 		await waitFor(() => requests.length >= 3, 15_000, "continuation request");
 		const continuationRequest = requests[2];
-		const continuationMessage = continuationRequest.messages.find(
+		const continuationMessages = continuationRequest.messages.filter(
 			(message) =>
 				message.role === "user" &&
 				contentText(message).includes("Continue watchdog · continue ·"),
 		);
+		assert.equal(
+			continuationMessages.length,
+			1,
+			"only the actual handoff reaches the agent",
+		);
+		const [continuationMessage] = continuationMessages;
 		assert.ok(continuationMessage, "expected continuation body in request 3");
 		const body = contentText(continuationMessage);
 		assert.match(body, new RegExp(continuePrompt));
@@ -1680,6 +1704,28 @@ test("packed decision unlock ends the cycle and publishes typed user-ready once"
 			REASON_TYPE: "WAIT_USER",
 			REASON: "Need deploy approval.",
 		});
+		const haltRecords = session.sessionManager
+			.getBranch()
+			.filter(
+				(entry) =>
+					entry.type === "custom" &&
+					entry.customType === "pi-continue-watchdog:ai-unlock",
+			);
+		assert.equal(
+			haltRecords.length,
+			1,
+			"one durable TUI status for the user-input pause",
+		);
+		const [halt] = haltRecords;
+		assert.ok(halt?.type === "custom");
+		const pause = halt.data as {
+			effect?: string;
+			reasonType?: string;
+			reason?: string;
+		};
+		assert.equal(pause.effect, "paused-unlocked");
+		assert.equal(pause.reasonType, "WAIT_USER");
+		assert.equal(pause.reason, "Need deploy approval.");
 		// The decision turn terminated on the tool result: no extra request.
 		assert.equal(requests.length, 2);
 		await new Promise((resolve) => setTimeout(resolve, 12_000));
@@ -2167,7 +2213,10 @@ test("packed A15d later read-only restriction overrides earlier grant", {
 test("packed next ordinary request after AI unlock has no unlock text or control exchange", {
 	timeout: 360_000,
 }, async (t) => {
-	const fixture = await makePackedFixture(t, { withSemanticProbe: true });
+	const fixture = await makePackedFixture(t, {
+		withSemanticProbe: true,
+		watchdogConfig: { unlockReviewEnabled: false },
+	});
 	const { baseUrl, requests } = await startMockServer(t, [
 		{ kind: "text", text: "Deploy work done." },
 		{

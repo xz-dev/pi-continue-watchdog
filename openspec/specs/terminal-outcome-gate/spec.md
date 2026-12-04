@@ -73,37 +73,28 @@ The implementation's behavior documentation and affected executable process mode
 - **THEN** rule 8, acceptance examples, and affected process-model claims agree with the two-action, three-effect lifecycle and shared plugin budget
 - **AND** their verification reports distinguish actual source behavior, formal assumptions, and observed host-request evidence
 
-### Requirement: Lock release does not complete an implicit task
-For a tracked implicit task, the terminal outcome gate SHALL distinguish releasing the watchdog lock from completing the task. `JOB_DONE` SHALL take effect as task completion only after the implicit-task acceptance checks pass. `JOB_BLOCKED`, `WAIT_USER`, manual stop, budget exhaustion, and ordinary terminal error after native retries SHALL retain the unresolved task as an incomplete disposition rather than report it done. Explicit cancellation SHALL close the task as cancelled, not completed. Existing immediate human unlock/abort and terminal-error release behavior SHALL remain immediate, without initiating another review or automatic retry solely because work is still open.
-
-#### Scenario: Plausible blocker while work remains
-- **WHEN** a current inquiry proposes `JOB_BLOCKED` and the blocker is real but not all authorized deliverables are done
-- **THEN** a true blocked unlock may stop automatic work only as an explicit incomplete pause, never as task completion
-- **AND** a viable authorized wake is evaluated as waiting instead of a terminal blocker
-
-#### Scenario: Terminal provider fault after native retries
-- **WHEN** Pi authoritatively settles a locked turn with a terminal error while a task has incomplete deliverables
-- **THEN** the current immediate error-unlock behavior remains unchanged and the task can be recovered as paused on its branch
-- **AND** no inquiry or retry starts from that error settlement
-
 ### Requirement: Bounded ordinary recovery from watchdog failure
-For a settled current Continue watchdog failure (private execution failure, exhausted private format correction, or required review without a usable stopping basis), the watchdog SHALL prioritize an ordinary main-session continuation of existing authorized work over stopping on that failure alone. It SHALL publish at most three consecutive failure continuations in the same live work cycle. A fourth consecutive failure SHALL stop automatic work, report that the three recovery turns were used and show unresolved scope and the safe cause. A lower remaining `maxContinue` allowance SHALL stop recovery sooner. The handoff SHALL identify its extension origin, actual failure stage and outstanding next step without claiming a model verdict, exposing private diagnostics to the model or increasing authority.
+When a current logical watchdog decision or required stop review fails to produce a usable stopping basis, the host SHALL prefer an ordinary, already authorized main-agent continuation to an automatic stop. Eligibility SHALL come from the current live work, user authorization, budget and host fences, not the presence of an inferred goal, a list of remaining items or a previous task disposition. Distinguish a failure to establish a proposed wait with a safe authorized next step from a genuine permission barrier or lack of any safe next step. Each eligible failure SHALL publish at most one ordinary handoff with its cause and next step; a failed decision and failed wake verification in the same logical attempt are one failure. With sufficient shared allowance, failures one through three SHALL each continue; the fourth SHALL pause, expose the safe cause, exhausted streak and remaining next step if known, and report the actual lock state. A lower remaining `maxContinue` allowance wins earlier.
 
-Only a durably published handoff SHALL spend one shared unit and advance the streak once. An accepted valid non-fallback decision SHALL clear the streak without replenishing shared allowance. Starting genuine new user work retains existing fresh-cycle rules. A new inquiry ID, task-revision increment, ordinary progress, fallback publication/settlement or native provider retry SHALL NOT reset the streak. A fallback SHALL use the existing fenced ordinary continuation delivery path, not a new wire action, watchdog retry, timer or restored historical lock. Duplicate settlement and publication failure SHALL NOT duplicate turns, hooks or charges. Manual stop, abort, takeover, stale owner, exhaustion, a real permission boundary and a verified callback suspension SHALL NOT be converted into fallback work.
+Only a durably published handoff SHALL spend a shared unit and increment the streak. A valid accepted non-fallback decision clears only the streak; fresh genuine user work retains its existing cycle rules. Inquiry IDs, routine progress, native retries, callback evidence, and technical failures moving between stages SHALL NOT refresh the allowance. Duplicate delivery, stale owner, failed publication, human stop/cancel, abort, verified wait, and terminal main-agent error SHALL NOT be converted into an extra turn. Independent host boundaries take effect without waiting for model review.
 
 #### Scenario: Three recovery turns, then stop
-- **GIVEN** sufficient shared budget, a live owner and unfinished authorized work
-- **WHEN** four consecutive logical watchdog checks fail, each after the preceding ordinary turn settles
-- **THEN** checks one, two and three each start one ordinary main turn and collectively spend three units; check four starts none and visibly leaves the task incomplete
+- **GIVEN** sufficient shared allowance and a safe already authorized next step
+- **WHEN** four consecutive eligible watchdog checks fail
+- **THEN** the first three each send exactly one ordinary continuation, even without an active task snapshot; the fourth starts no turn and records one visible incomplete pause and cause
 
 #### Scenario: A real decision resets only the streak
-- **WHEN** two failure continuations are followed by a valid accepted non-fallback continuation, then another eligible failure
-- **THEN** the latter failure is the first of a new streak, subject to the unchanged remaining shared budget
+- **WHEN** two recovery turns are followed by an accepted non-fallback continuation and another eligible failure
+- **THEN** this starts a new streak against the remaining shared budget
 
 #### Scenario: A tighter budget or cancellation wins
-- **WHEN** only one unit remains before the first fallback, or the human stops before publication
-- **THEN** at most one ordinary recovery turn starts in the former case and none in the latter; no later settlement restores permission or reports completion
+- **WHEN** only one unit remains, or a human cancels before publication
+- **THEN** at most one turn is delivered in the first case and none in the second; never describe a budget pause as completed work
 
 #### Scenario: Delivery must commit once
-- **WHEN** the same failed decision is observed twice or publication is rejected before commitment
-- **THEN** one successful handoff emits ordinary continuation effects once, and an uncommitted one starts no work, spends no unit and cannot recursively retry itself
+- **WHEN** one failed stop encounters two technical causes, is observed twice, or its publication is rejected
+- **THEN** the same durably published continuation can spend at most one unit, and an uncommitted publication spends none or creates no second turn
+
+#### Scenario: A cached pause is not a boundary
+- **WHEN** an owned ordinary turn with new attributable evidence settles and a legacy record still says `paused`
+- **THEN** evaluate the current proposal, not the cached disposition; finish with a real handoff, a verified pause, or a visible reason for stopping, never a silent unlock

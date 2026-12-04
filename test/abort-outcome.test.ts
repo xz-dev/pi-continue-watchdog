@@ -353,7 +353,7 @@ test("pure: boundary capture and suffix terminal outcomes", () => {
 	);
 });
 
-test("aborted terminal unlock restores tools then notifies bare text", async () => {
+test("aborted terminal unlock restores tools then persists exactly one durable outcome", async () => {
 	const harness = createAbortHarness({ locked: true });
 	harness.append(user("u0"));
 	await harness.start();
@@ -369,7 +369,15 @@ test("aborted terminal unlock restores tools then notifies bare text", async () 
 	assert.equal(harness.controller.snapshot.locked, false);
 	assert.equal(harness.controller.snapshot.decisionOpen, false);
 	assert.equal(harness.controller.snapshot.attempt, 1);
-	assert.deepEqual(harness.notifications, ["Continue watchdog unlocked"]);
+	// One durable human-only entry with the host-authored reason and the true
+	// lock state; no transient toast duplicates that single presentation.
+	assert.deepEqual(harness.notifications, []);
+	assert.deepEqual(harness.entries, [
+		{
+			customType: "pi-continue-watchdog:unlock",
+			data: { reason: "run aborted (automatic unlock)" },
+		},
+	]);
 	assert.deepEqual(
 		harness.effects.map((effect) => effect.kind),
 		["restoreDecisionTools"],
@@ -377,7 +385,6 @@ test("aborted terminal unlock restores tools then notifies bare text", async () 
 	assert.deepEqual(harness.timeline, [
 		"cleanup:locked=false",
 		"restoreDecisionTools",
-		"notify:Continue watchdog unlocked",
 	]);
 });
 
@@ -393,9 +400,15 @@ test("user-preempted decision abort does not unlock or notify", async () => {
 	assert.ok(bound.attachment);
 	const handlers = new Map<string, LifecycleHandler[]>();
 	const notifications: string[] = [];
+	const entries: Array<{ customType: string; data: unknown }> = [];
 	const sessionManager = createSessionManager();
 	let remainingSuppressions = 1;
-	registerMainAbortUnlock(multiOn(handlers), {
+	const pi = Object.assign(multiOn(handlers), {
+		appendEntry(customType: string, data: unknown): void {
+			entries.push({ customType, data });
+		},
+	});
+	registerMainAbortUnlock(pi, {
 		isCurrentMain() {
 			const claim = hub.mainClaimFor(bound.attachment);
 			return claim !== null && hub.isCurrentMain(claim);
@@ -435,16 +448,30 @@ test("user-preempted decision abort does not unlock or notify", async () => {
 	sessionManager.append(assistant("a2", "aborted"));
 	await fireHandlers(handlers, "agent_settled", { type: "agent_settled" }, ctx);
 	assert.equal(controller.snapshot.locked, false);
-	assert.deepEqual(notifications, ["Continue watchdog unlocked"]);
+	assert.deepEqual(notifications, []);
+	// The later unrelated abort retains normal semantics: exactly one durable
+	// outcome entry and no transient duplicate.
+	assert.deepEqual(entries, [
+		{
+			customType: "pi-continue-watchdog:unlock",
+			data: { reason: "run aborted (automatic unlock)" },
+		},
+	]);
 });
 
-test("already-unlocked abort still notifies bare text", async () => {
+test("already-unlocked abort still persists the unconditional durable outcome", async () => {
 	const harness = createAbortHarness({ locked: false });
 	await harness.start();
 	harness.append(assistant("a1", "aborted"));
 	await harness.settle();
 	assert.equal(harness.controller.snapshot.locked, false);
-	assert.deepEqual(harness.notifications, ["Continue watchdog unlocked"]);
+	assert.deepEqual(harness.notifications, []);
+	assert.deepEqual(harness.entries, [
+		{
+			customType: "pi-continue-watchdog:unlock",
+			data: { reason: "run aborted (automatic unlock)" },
+		},
+	]);
 });
 
 test("terminal error settle auto-unlocks with a distinct record and no decision", async () => {
@@ -460,14 +487,13 @@ test("terminal error settle auto-unlocks with a distinct record and no decision"
 	harness.append(assistant("a1", "error"));
 	await harness.settle();
 
-	// Auto unlock: decision cleared, attempt accounting preserved, one
-	// distinct notification, and a human-unlock-style entry marked automatic.
+	// Auto unlock: decision cleared, attempt accounting preserved, and exactly
+	// one durable human-unlock-style entry marked automatic, with no duplicate
+	// transient notification.
 	assert.equal(harness.controller.snapshot.locked, false);
 	assert.equal(harness.controller.snapshot.decisionOpen, false);
 	assert.equal(harness.controller.snapshot.attempt, 1);
-	assert.deepEqual(harness.notifications, [
-		"Continue watchdog unlocked · run ended in error",
-	]);
+	assert.deepEqual(harness.notifications, []);
 	assert.deepEqual(harness.entries, [
 		{
 			customType: "pi-continue-watchdog:unlock",
@@ -477,7 +503,6 @@ test("terminal error settle auto-unlocks with a distinct record and no decision"
 	assert.deepEqual(harness.timeline, [
 		"cleanup:locked=false",
 		"restoreDecisionTools",
-		"notify:Continue watchdog unlocked · run ended in error",
 	]);
 });
 
@@ -488,8 +513,12 @@ test("terminal error settle while unlocked stays unconditional", async () => {
 	harness.append(assistant("a1", "error"));
 	await harness.settle();
 	assert.equal(harness.controller.snapshot.locked, false);
-	assert.deepEqual(harness.notifications, [
-		"Continue watchdog unlocked · run ended in error",
+	assert.deepEqual(harness.notifications, []);
+	assert.deepEqual(harness.entries, [
+		{
+			customType: "pi-continue-watchdog:unlock",
+			data: { reason: "run ended in error (automatic unlock)" },
+		},
 	]);
 });
 
@@ -548,13 +577,19 @@ test("non-aborted matrix and no-assistant / missing-boundary stay locked", async
 	assert.equal(missing.controller.snapshot.locked, true);
 });
 
-test("duplicate settle does not notify twice", async () => {
+test("duplicate settle does not present the outcome twice", async () => {
 	const harness = createAbortHarness({ locked: true });
 	await harness.start();
 	harness.append(assistant("a1", "aborted"));
 	await harness.settle();
 	await harness.settle();
-	assert.deepEqual(harness.notifications, ["Continue watchdog unlocked"]);
+	assert.deepEqual(harness.notifications, []);
+	assert.equal(
+		harness.entries.filter(
+			(entry) => entry.customType === "pi-continue-watchdog:unlock",
+		).length,
+		1,
+	);
 });
 
 test("demotion/detach/reclaim and child capture stay inert", async () => {
@@ -673,7 +708,13 @@ test("supersede, terminal last assistant, and suffix-only inspection", async () 
 	finalAborted.append(custom("c2"));
 	await finalAborted.settle();
 	assert.equal(finalAborted.controller.snapshot.locked, false);
-	assert.deepEqual(finalAborted.notifications, ["Continue watchdog unlocked"]);
+	assert.deepEqual(finalAborted.notifications, []);
+	assert.equal(
+		finalAborted.entries.filter(
+			(entry) => entry.customType === "pi-continue-watchdog:unlock",
+		).length,
+		1,
+	);
 
 	const noStart = createAbortHarness({ locked: true });
 	noStart.append(assistant("a1", "aborted"));
@@ -752,8 +793,13 @@ test("extension registers hooks, clears on shutdown, and unlocks through settle"
 		unlock.ctx,
 	);
 	assert.equal(unlockController.snapshot.locked, false);
-	assert.deepEqual(unlock.notifications, ["Continue watchdog unlocked"]);
-	assert.deepEqual(unlock.entries, []);
+	assert.deepEqual(unlock.notifications, []);
+	assert.deepEqual(unlock.entries, [
+		{
+			customType: "pi-continue-watchdog:unlock",
+			data: { reason: "run aborted (automatic unlock)" },
+		},
+	]);
 	assert.deepEqual(unlock.received, []);
 });
 
@@ -781,9 +827,7 @@ test("extension unlocks terminal error then publishes ERROR_UNLOCK once at idle"
 		harness.ctx,
 	);
 	assert.equal(controller.snapshot.locked, false);
-	assert.deepEqual(harness.notifications, [
-		"Continue watchdog unlocked · run ended in error",
-	]);
+	assert.deepEqual(harness.notifications, []);
 	assert.deepEqual(harness.entries, [
 		{
 			customType: "pi-continue-watchdog:unlock",

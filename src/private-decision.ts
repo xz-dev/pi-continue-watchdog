@@ -16,10 +16,6 @@ import {
 	type ValidDecision,
 	validateDecisionArguments,
 } from "./decision-protocol.js";
-import {
-	parseTaskAssessment,
-	type TaskAssessment,
-} from "./implicit-task-assessment.js";
 
 /**
  * Continue's policy adapter over the shared private inquiry core
@@ -74,9 +70,7 @@ export interface PrivateDecisionProgress {
 }
 
 /** Terminal result of one logical private decision. */
-export type PrivateDecisionCandidate = ValidDecision & {
-	readonly taskAssessment?: TaskAssessment;
-};
+export type PrivateDecisionCandidate = ValidDecision;
 export type PrivateDecisionResult =
 	PrivateInquiryResult<PrivateDecisionCandidate>;
 
@@ -93,7 +87,6 @@ export interface PrivateDecisionOptions {
 	readonly fork: Omit<PrivateForkInput, "agentDir" | "resultFile">;
 	readonly reasonTypes: readonly string[];
 	readonly continueReasonTypes: readonly string[];
-	readonly assessImplicitTask?: boolean;
 	/** Cancellation signal for the whole logical decision. */
 	readonly signal?: AbortSignal;
 	/**
@@ -162,7 +155,6 @@ export function runPrivateDecision(
 	const {
 		reasonTypes,
 		continueReasonTypes,
-		assessImplicitTask,
 		review,
 		onProgress,
 		onResponse,
@@ -170,20 +162,7 @@ export function runPrivateDecision(
 	} = options;
 	return runPrivateInquiry<PrivateDecisionCandidate>({
 		...rest,
-		...(onResponse === undefined
-			? {}
-			: {
-					onResponse(observation) {
-						if (observation.outcome.kind !== "valid")
-							return onResponse(observation);
-						const { taskAssessment: _taskAssessment, ...decision } =
-							observation.outcome.decision;
-						onResponse({
-							...observation,
-							outcome: { kind: "valid", decision },
-						});
-					},
-				}),
+		...(onResponse === undefined ? {} : { onResponse }),
 		...(onProgress === undefined
 			? {}
 			: {
@@ -218,17 +197,9 @@ export function runPrivateDecision(
 				continueReasonTypes,
 				true,
 			);
-			if (!validation.valid) return validation;
-			const taskAssessment = assessImplicitTask
-				? parseTaskAssessment(payload)
-				: null;
-			return {
-				valid: true,
-				value:
-					taskAssessment === null
-						? validation.decision
-						: { ...validation.decision, taskAssessment },
-			};
+			return validation.valid
+				? { valid: true, value: validation.decision }
+				: validation;
 		},
 		// Review is unlock-only Continue policy; continue is never reviewed.
 		...(review === undefined
