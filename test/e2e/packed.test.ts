@@ -13,7 +13,7 @@ import {
 } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -67,6 +67,7 @@ interface MockReply {
 		| "http-502"
 		| "connection-error";
 	readonly action?: "continue" | "unlock";
+	readonly toolName?: string;
 	readonly mixedToolName?: string;
 	readonly mixedToolArguments?: Record<string, unknown>;
 	readonly reasonType?: string;
@@ -218,12 +219,12 @@ async function makePackedFixture(
 		await writeFile(probePath, NEUTRAL_SEMANTIC_PROBE_SOURCE);
 		extensions.push(probePath);
 	}
-	if (options?.watchdogConfig !== undefined) {
-		await writeFile(
-			join(agentDir, "pi-continue-watchdog.json"),
-			JSON.stringify(options.watchdogConfig),
-		);
-	}
+	// Most packed probes exercise transport, not Jev. Opt in where review is
+	// under test; otherwise a missing service is a genuine incomplete review.
+	await writeFile(
+		join(agentDir, "pi-continue-watchdog.json"),
+		JSON.stringify({ unlockReviewEnabled: false, ...options?.watchdogConfig }),
+	);
 
 	await writeFile(
 		join(agentDir, "settings.json"),
@@ -502,7 +503,9 @@ async function startMockServer(
 											id: `call-${requests.length}`,
 											type: "function",
 											function: {
-												name: privateFileResponse ? "write" : TOOL_NAME,
+												name: privateFileResponse
+													? "write"
+													: (reply.toolName ?? TOOL_NAME),
 												arguments: argumentsJson,
 											},
 										},
@@ -1424,6 +1427,91 @@ export default function (pi) {
 		);
 	} finally {
 		await shutdownSession(session);
+	}
+});
+
+test("packed ask-only admits one questionnaire and never executes the dependent tool in that run", {
+	timeout: 180_000,
+}, async (t) => {
+	const fixture = await makePackedFixture(t);
+	const extension = join(fixture.root, "ask-only-probe.mjs");
+	const calls = join(fixture.root, "ask-only-probe.log");
+	await writeFile(calls, "");
+	await writeFile(
+		extension,
+		`
+import { appendFileSync } from "node:fs";
+export default function (pi) {
+  for (const name of ["ask_user_question", "test_publish"]) {
+    pi.registerTool({
+      name, label: name, description: name,
+      parameters: { type: "object", additionalProperties: true },
+      async execute(_callId, args) {
+        appendFileSync(${JSON.stringify(calls)}, name + "\\n");
+        if (args.mode === "error") throw new Error("Test questionnaire failure");
+        const cancelled = args.mode === "cancelled";
+        const answer = args.mode === "approved" ? "Yes" : "No";
+        return { content: [{ type: "text", text: cancelled ? "Cancelled" : answer }], details: { cancelled, answers: cancelled ? [] : [{ question: "Publish now?", answer }] } };
+      },
+    });
+  }
+}
+`,
+	);
+	for (const mode of ["mixed", "approved", "declined", "cancelled", "error"]) {
+		const mixed = mode === "mixed";
+		await writeFile(calls, "");
+		const { baseUrl, requests } = await startMockServer(t, [
+			{ kind: "text", text: "I need your approval before publishing." },
+			{
+				kind: "write",
+				args: {
+					action: "continue",
+					reason_type: "WORK_REMAINS",
+					reason_content: "Ask first.",
+					ask_only: true,
+				},
+			},
+			{
+				kind: mixed ? "cw-mixed" : "cw",
+				toolName: "ask_user_question",
+				args: { questions: [{ question: "Publish now?" }], mode },
+				mixedToolName: "test_publish",
+				mixedToolArguments: {},
+			},
+			...(mixed
+				? []
+				: [{ kind: "cw" as const, toolName: "test_publish", args: {} }]),
+			{ kind: "cw", toolName: "test_publish", args: {} },
+			{ kind: "text", text: "Ordinary work completed." },
+		]);
+		const { session } = await createSession(fixture, baseUrl, {
+			uiContext: createRpcUiContext(),
+			additionalExtensionPaths: [extension],
+		});
+		try {
+			await session.prompt("Prepare the release; ask me before publishing.");
+			await waitFor(
+				() => requests.length >= (mixed ? 3 : 4),
+				45_000,
+				"owned questionnaire relay",
+			);
+			await waitForSessionIdle(session, 15_000, "owned relay settled");
+			assert.equal(
+				await readFile(calls, "utf8"),
+				mixed ? "" : "ask_user_question\n",
+				mode,
+			);
+			await session.prompt(
+				"This is a new user turn; run the test_publish fixture now.",
+			);
+			assert.equal(
+				await readFile(calls, "utf8"),
+				mixed ? "test_publish\n" : "ask_user_question\ntest_publish\n",
+			);
+		} finally {
+			await shutdownSession(session);
+		}
 	}
 });
 
@@ -2912,7 +3000,7 @@ test("packed A15 continuation request keeps every genuine user boundary", {
 });
 
 for (const tracked of [false, true])
-	test(`packed four native 502 responses settle one private inquiry (${tracked ? "tracked recovery" : "no tracked scope"})`, {
+	test(`packed four native 502 responses settle one private inquiry (${tracked ? "explicit verification recovery" : "no recovery request"})`, {
 		timeout: 100_000,
 	}, async (t) => {
 		const fixture = await makePackedFixture(t, {
@@ -2948,33 +3036,16 @@ for (const tracked of [false, true])
 			fixture.cwd,
 			join(fixture.root, "retry-sessions"),
 		);
-		if (tracked) {
-			const taskId = sm.appendMessage({
-				role: "user",
-				content: "Verify the outstanding report.",
-				timestamp: 1,
-			});
-			sm.appendCustomMessageEntry(
-				"pi-continue-watchdog:implicit-task",
-				[],
-				false,
-				{
-					version: 1,
-					taskId,
-					revision: 1,
-					sourceEntryIds: [taskId],
-					remaining: ["Verify the outstanding report"],
-					constraints: [],
-					evidenceEntryIds: [],
-					disposition: "active",
-				},
-			);
-		}
 		const { session } = await createSession(fixture, provider.baseUrl, {
 			sessionManager: sm,
 		});
 		try {
-			await session.prompt("Report the current status.");
+			// Recovery is authorized by the current user request, not a task ledger.
+			await session.prompt(
+				tracked
+					? "Verify the outstanding report."
+					: "Report the current status.",
+			);
 			const entriesOf = (type: string) =>
 				sm
 					.getBranch()
@@ -3042,18 +3113,22 @@ test("packed disk-backed session persists private review association through reo
 }, async (t) => {
 	const fixture = await makePackedFixture(t, {
 		withSemanticProbe: true,
+		watchdogConfig: { unlockReviewEnabled: true },
 		piSettings: {
 			compaction: { enabled: false, reserveTokens: 128, keepRecentTokens: 5 },
 			retry: { enabled: false },
 		},
 	});
 	const { baseUrl, requests } = await startMockServer(t, [
-		{ kind: "text", text: "Delivered the migration report." },
+		{
+			kind: "text",
+			text: "Delivered the migration report. Approval is required before the migration itself.",
+		},
 		{
 			kind: "cw",
 			action: "unlock",
-			reasonType: "JOB_DONE",
-			reason: "Migration report delivered.",
+			reasonType: "WAIT_USER",
+			reason: "Migration report delivered. Migration approval is pending.",
 		},
 		{ kind: "text", text: "Resumed ordinary work." },
 		{ kind: "text", text: "Native summary of authorized migration work." },
@@ -3083,7 +3158,9 @@ test("packed disk-backed session persists private review association through reo
 		sessionManager: sm,
 	});
 	try {
-		await session.prompt("Report the migration status.");
+		await session.prompt(
+			"Report the migration status. Ask for my approval before the migration itself.",
+		);
 		await waitForReady(fixture);
 		const decisionRequest = requests.find(isDecisionRequest);
 		assert.ok(decisionRequest, "expected a serialized private request");
@@ -3152,8 +3229,8 @@ assert.equal(response.inquiry, "initial");
 assert.equal(response.attempt, 1);
 assert.equal(response.outcome.kind, "valid");
 assert.equal(response.outcome.decision.kind, "unlock");
-assert.equal(response.outcome.decision.reason, "Migration report delivered.");
-assert.equal(unlock.reason, "Migration report delivered.");
+assert.equal(response.outcome.decision.reason, "Migration report delivered. Migration approval is pending.");
+assert.equal(unlock.reason, "Migration report delivered. Migration approval is pending.");
 assert.equal(decision.review.version, 1);
 assert.deepEqual(decision.review, marker.review);
 assert.ok(decision.review.selectedSources.some(source => source.id === ${JSON.stringify(includedId)}));
@@ -3424,9 +3501,6 @@ test("packed production watchdog accepts a private file decision without a main-
 	}
 });
 
-const SUBAGENT_CALLBACK_WAKE =
-	"Inspect subagent updates above. Answer pending supervisor requests within your authority. For completed work, read saved results and resume the already-authorized parent task, or report completion. If approval is required, explicitly ask the user. Do not silently yield, rerun completed work, or infer new authorization.";
-
 for (const callback of [false, true]) {
 	test(`packed private ${callback ? "callback suspension preserves" : "continuation spends"} the final shared budget unit`, {
 		timeout: 180_000,
@@ -3436,8 +3510,42 @@ for (const callback of [false, true]) {
 			watchdogConfig: { unlockReviewEnabled: false, maxContinue: 1 },
 			piSettings: { compaction: { enabled: false }, retry: { enabled: false } },
 		});
-		const callbackReason =
-			"Waiting for the known callback.\nEvidence will arrive from its owner.";
+		const ciRepo = "fixture/watchdog-ci";
+		const ciRun = "481002";
+		const ciUrl = `https://github.com/${ciRepo}/actions/runs/${ciRun}`;
+		const callbackReason = `Waiting for GitHub Actions ${ciRepo} run ${ciRun}.`;
+		const completion = join(fixture.root, "ci-complete");
+		const ghCalls = join(fixture.root, "gh-calls.jsonl");
+		if (callback) {
+			const bin = join(fixture.root, "bin");
+			await mkdir(bin);
+			// Drive the production spawn/inspect contract against a synthetic run.
+			// Nothing in this fixture contacts GitHub or uses real credentials.
+			await writeFile(
+				join(bin, "gh"),
+				`#!/usr/bin/env node
+const { appendFileSync, existsSync } = require("node:fs");
+const args = process.argv.slice(2);
+const [command, action, id, repoFlag, repo, ...rest] = args;
+if (command !== "run" || id !== ${JSON.stringify(ciRun)} || repoFlag !== "--repo" || repo !== ${JSON.stringify(ciRepo)}) process.exit(2);
+appendFileSync(${JSON.stringify(ghCalls)}, JSON.stringify(args) + "\\n");
+const ready = () => existsSync(${JSON.stringify(completion)});
+if (action === "view" && rest[0] === "--json") {
+  console.log(JSON.stringify({ databaseId: Number(id), url: ${JSON.stringify(ciUrl)}, headSha: "a".repeat(40), status: ready() ? "completed" : "in_progress", conclusion: ready() ? "success" : null }));
+} else if (action === "watch" && rest[0] === "--interval") {
+  const interval = setInterval(() => { if (ready()) { clearInterval(interval); process.exit(0); } }, 25);
+  setTimeout(() => process.exit(3), 35000).unref();
+} else process.exit(2);
+`,
+				{ mode: 0o755 },
+			);
+			const oldPath = process.env.PATH;
+			process.env.PATH = `${bin}${delimiter}${oldPath ?? ""}`;
+			t.after(() => {
+				if (oldPath === undefined) delete process.env.PATH;
+				else process.env.PATH = oldPath;
+			});
+		}
 		const { baseUrl, requests } = await startMockServer(t, [
 			{ kind: "text", text: "Work status assessed." },
 			{
@@ -3469,7 +3577,9 @@ for (const callback of [false, true]) {
 				});
 		try {
 			await session.prompt(
-				"Complete the requested work, including its callback when needed.",
+				callback
+					? `Verify ${ciUrl} once the run completes.`
+					: "Complete the requested work.",
 			);
 			if (callback) {
 				await waitFor(
@@ -3485,7 +3595,7 @@ for (const callback of [false, true]) {
 					"suspension must not poll or spend a new response",
 				);
 				assert.equal(hasStop("EXHAUSTED"), false);
-				await session.prompt(SUBAGENT_CALLBACK_WAKE);
+				await writeFile(completion, "done\n");
 			}
 			await waitFor(
 				() => hasStop("EXHAUSTED"),
@@ -3522,9 +3632,20 @@ for (const callback of [false, true]) {
 					(status.data as { reason?: string } | undefined)?.reason,
 					callbackReason,
 				);
+				assert.match(
+					requestPromptText(requests[2]),
+					/GitHub Actions fixture\/watchdog-ci run 481002 concluded success/,
+				);
 				assert.doesNotMatch(
 					JSON.stringify(requests[2].messages),
-					/Continue watchdog waiting for callback|pi-continue-watchdog:ai-unlock|Waiting for the known callback|Evidence will arrive from its owner/,
+					/Continue watchdog waiting for callback|pi-continue-watchdog:ai-unlock|Waiting for GitHub Actions fixture\/watchdog-ci run 481002/,
+				);
+				assert.deepEqual(
+					(await readFile(ghCalls, "utf8"))
+						.trim()
+						.split("\n")
+						.map((line) => JSON.parse(line)[1]),
+					["view", "watch", "view"],
 				);
 			}
 			assert.doesNotMatch(

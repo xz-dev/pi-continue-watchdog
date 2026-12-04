@@ -1476,6 +1476,342 @@ for (const reasonType of ["JOB_DONE", "WAIT_USER", "JOB_BLOCKED"] as const) {
 	});
 }
 
+test("stop review relays a prose-only approval request to the main questionnaire", async () => {
+	let reviews = 0;
+	const harness = createHarness({
+		config: {
+			unlockReviewEnabled: true,
+			continuePrompt: "Do ordinary work immediately.",
+		},
+		reviewService: {
+			async judge(request) {
+				++reviews;
+				if (reviews > 1)
+					assert.deepEqual(request.state.priorAskSourceIds, [
+						"approval-request",
+					]);
+				return {
+					stopReason: "stop",
+					backend: "llm",
+					model: "approval-review",
+					dropped: [],
+					answers: {
+						[UNLOCK_REVIEW_QUESTION_ID]: {
+							type: "choice",
+							choice: "ask_only",
+							probabilities: { ask_only: 1 },
+							confidence: 1,
+						},
+					},
+				};
+			},
+		},
+	});
+	harness.activeTools.push("ask_user_question");
+	harness.branch.push(
+		userEntry(
+			"release-scope",
+			"Prepare the release notes. Ask me before publishing.",
+		),
+		{
+			id: "approval-request",
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "text",
+						text: "I need your approval before publishing; I will stop here.",
+					},
+				],
+			},
+		},
+	);
+	await startIdle(harness);
+	await harness.openDecision();
+	await settleResponse(
+		harness,
+		harness.answerUnlock("Publishing needs approval.", "WAIT_USER"),
+	);
+	assert.equal(reviews, 1);
+	assert.equal(harness.triggeredTurns, 1);
+	assert.equal(harness.controller.snapshot.attempt, 1);
+	const continuation =
+		harness.sent.find(({ options }) => options?.triggerTurn)?.message.content ??
+		"";
+	assert.match(continuation, /ask_user_question/);
+	assert.match(continuation, /This is not user approval/);
+	assert.doesNotMatch(continuation, /Do ordinary work immediately/);
+	assert.equal(
+		harness.entries.filter(
+			({ type }) => type === "pi-continue-watchdog:ai-unlock",
+		).length,
+		0,
+	);
+	assert.equal(harness.privateDriver.children[0]?.prompts.length, 1);
+	await settleOnly(harness);
+	harness.clock.fire(harness.clock.records.length - 1);
+	await settleResponse(
+		harness,
+		harness.answerUnlock("Still needs the same approval.", "WAIT_USER"),
+	);
+	assert.equal(reviews, 2);
+	assert.equal(harness.triggeredTurns, 1);
+	assert.equal(harness.controller.snapshot.attempt, 1);
+});
+
+test("an ask-only verdict cannot publish after tool removal or user takeover", async () => {
+	for (const scenario of ["tool removed", "user takeover"] as const) {
+		const harness = createHarness({
+			config: { unlockReviewEnabled: true },
+			reviewService: {
+				async judge() {
+					if (scenario === "tool removed") harness.activeTools.pop();
+					else await harness.startUnrelatedRun();
+					return {
+						stopReason: "stop",
+						backend: "llm",
+						model: "approval-review",
+						dropped: [],
+						answers: {
+							[UNLOCK_REVIEW_QUESTION_ID]: {
+								type: "choice",
+								choice: "ask_only",
+								probabilities: {},
+								confidence: 1,
+							},
+						},
+					};
+				},
+			},
+		});
+		harness.activeTools.push("ask_user_question");
+		harness.branch.push(userEntry("intent", "Ask before publishing."), {
+			id: "ask-statement",
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "text", text: "I need approval before publishing." }],
+			},
+		});
+		await startIdle(harness);
+		await harness.openDecision();
+		await settleResponse(
+			harness,
+			harness.answerUnlock("Approval is needed.", "WAIT_USER"),
+		);
+		assert.equal(harness.triggeredTurns, 0, scenario);
+		assert.equal(harness.controller.snapshot.attempt, 0, scenario);
+	}
+});
+
+test("private ask-only continuation uses the same main-source eligibility gate", async () => {
+	for (const scenario of [
+		"eligible",
+		"inactive",
+		"headless",
+		"no-ask",
+		"no-reply",
+		"already-asked",
+		"different-question",
+		"different-question-via-review",
+		"user-hold",
+	] as const) {
+		const viaReview = scenario === "different-question-via-review";
+		const differentIssue = viaReview || scenario === "different-question";
+		let reviews = 0;
+		const harness = createHarness({
+			hasUI: scenario !== "headless",
+			config: { unlockReviewEnabled: viaReview },
+			reviewService: {
+				async judge(request) {
+					++reviews;
+					const evidence = JSON.stringify(request.state.loops);
+					assert.match(evidence, /Use Markdown for the release notes/);
+					assert.match(evidence, /"answerCount":1/);
+					assert.doesNotMatch(evidence, /QUESTIONNAIRE_PRIVATE_ANSWER/);
+					return {
+						stopReason: "stop",
+						backend: "llm",
+						model: "prior-question-review",
+						dropped: [],
+						answers: {
+							[UNLOCK_REVIEW_QUESTION_ID]: {
+								type: "choice",
+								choice: "ask_only",
+								probabilities: {},
+								confidence: 1,
+							},
+						},
+					};
+				},
+			},
+		});
+		if (scenario !== "inactive") harness.activeTools.push("ask_user_question");
+		harness.branch.push(
+			userEntry(
+				"release-input",
+				scenario === "no-ask"
+					? "Prepare the release notes. Do not ask me questions."
+					: scenario === "user-hold"
+						? "Stop this work."
+						: "Prepare release notes. Ask before publishing.",
+			),
+		);
+		if (scenario === "already-asked") {
+			harness.branch.push({
+				id: "previous-ask",
+				type: "message",
+				message: {
+					role: "toolResult",
+					toolName: "ask_user_question",
+					toolCallId: "cancelled-ask",
+					content: [],
+					details: { cancelled: true },
+				},
+			});
+		}
+		if (differentIssue) {
+			harness.branch.push(
+				{
+					id: "format-question",
+					type: "message",
+					message: {
+						role: "assistant",
+						content: [
+							{
+								type: "toolCall",
+								name: "ask_user_question",
+								id: "format",
+								arguments: {
+									questions: [
+										{ question: "Use Markdown for the release notes?" },
+									],
+								},
+							},
+						],
+					},
+				},
+				{
+					id: "format-answer",
+					type: "message",
+					message: {
+						role: "toolResult",
+						toolName: "ask_user_question",
+						toolCallId: "format",
+						content: [],
+						details: {
+							cancelled: false,
+							answers: [
+								{
+									question: "Use Markdown for the release notes?",
+									answer: "QUESTIONNAIRE_PRIVATE_ANSWER",
+								},
+							],
+						},
+					},
+				},
+			);
+		}
+		if (scenario !== "no-reply")
+			harness.branch.push({
+				id: "release-report",
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [
+						{ type: "text", text: "I need your approval before publishing." },
+					],
+				},
+			});
+		await startIdle(harness);
+		await harness.openDecision();
+		await settleResponse(
+			harness,
+			viaReview
+				? harness.answerUnlock("Publishing needs approval.", "WAIT_USER")
+				: harness.answerRaw({
+						...continueArgs("WORK_REMAINS", "Ask before publishing."),
+						ask_only: true,
+					}),
+		);
+		assert.equal(reviews, viaReview ? 1 : 0);
+		const shouldAsk = scenario === "eligible" || differentIssue;
+		assert.equal(harness.triggeredTurns, shouldAsk ? 1 : 0, scenario);
+		if (shouldAsk)
+			assert.match(
+				JSON.stringify(harness.sent.at(-1)),
+				/Use ask_user_question/,
+			);
+	}
+});
+
+test("a review that supports a concrete user boundary does not start a questionnaire", async () => {
+	for (const [input, reply, reason] of [
+		[
+			"Check the workflow.",
+			"Please authenticate in your browser first.",
+			"WAIT_USER",
+		],
+		[
+			"Accept release approval only in the issue tracker.",
+			"Please record your approval in the issue tracker.",
+			"WAIT_USER",
+		],
+		[
+			"Prepare a summary; do not wait on optional preferences.",
+			"The summary is ready. I can also make a chart.",
+			"JOB_DONE",
+		],
+		[
+			"You already have permission to publish; first prepare a summary.",
+			"The summary is ready; publishing is not part of my remaining work.",
+			"JOB_DONE",
+		],
+	] as const) {
+		let calls = 0;
+		const harness = createHarness({
+			config: { unlockReviewEnabled: true },
+			reviewService: {
+				async judge(request) {
+					++calls;
+					const choice = request.questions[UNLOCK_REVIEW_QUESTION_ID];
+					assert.ok(choice?.type === "choice");
+					assert.match(
+						choice.criteria.ask_only ?? "",
+						/optional questions.*external actions.*another required confirmation channel/,
+					);
+					return {
+						stopReason: "stop",
+						backend: "llm",
+						model: "boundary-review",
+						dropped: [],
+						answers: {
+							[UNLOCK_REVIEW_QUESTION_ID]: {
+								type: "choice",
+								choice: "supported",
+								probabilities: {},
+								confidence: 1,
+							},
+						},
+					};
+				},
+			},
+		});
+		harness.activeTools.push("ask_user_question");
+		harness.branch.push(userEntry("scope", input), {
+			id: "reply",
+			type: "message",
+			message: { role: "assistant", content: [{ type: "text", text: reply }] },
+		});
+		await startIdle(harness);
+		await harness.openDecision();
+		await settleResponse(harness, harness.answerUnlock(reply, reason));
+		assert.equal(calls, 1);
+		assert.equal(harness.triggeredTurns, 0);
+	}
+});
+
 test("review failure recovers unfinished authorized work but not a delivered read-only answer", async () => {
 	for (const item of [
 		{
@@ -3742,6 +4078,7 @@ test("no-history private prompt contains only file contract and configured guida
 				harness.config.reasonTypes,
 				harness.config.continueReasonTypes,
 				input.resultFile,
+				false,
 			),
 		),
 	);

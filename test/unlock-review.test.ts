@@ -443,6 +443,81 @@ test("stop review sends only ordered trusted intent and the last ten correlated 
 	);
 });
 
+test("ask-only review requires an offered, current, non-dropped choice", async (t) => {
+	const { manager } = await fixture(t);
+	user(manager, "Ask before publishing.");
+	assistant(manager, "I need your approval before publishing.");
+	const candidate: UnlockReviewCandidate = {
+		action: "unlock",
+		reasonType: "WAIT_USER",
+		reason: "Approval needed.",
+	};
+	const live = buildUnlockReviewRequest(
+		buildUnlockReviewProjection(manager.buildContextEntries(), () => true),
+		candidate,
+	);
+	const legacy = buildUnlockReviewRequest(
+		buildUnlockReviewProjection(manager.buildContextEntries()),
+		candidate,
+	);
+	const question = live.questions[UNLOCK_REVIEW_QUESTION_ID];
+	assert.ok(question?.type === "choice");
+	assert.match(question.criteria.ask_only ?? "", /without a question mark/);
+	assert.match(question.instructions, /answer ask_only rather than supported/);
+	assert.match(
+		question.criteria.supported ?? "",
+		/not select this merely because approval is needed/,
+	);
+	assert.match(
+		question.instructions,
+		/whether external completion would wake the current Pi session/,
+	);
+	const result = (choice: string) =>
+		reviewResult({
+			answers: {
+				[UNLOCK_REVIEW_QUESTION_ID]: {
+					type: "choice",
+					choice,
+					probabilities: {},
+					confidence: 1,
+				},
+			},
+		});
+	const cases: readonly (readonly [JudgeRequest, JudgeResult, string])[] = [
+		[live, result("ask_only"), "ask_only"],
+		[live, result("insufficient_evidence"), "abstained"],
+		[
+			live,
+			{ ...result("ask_only"), dropped: [UNLOCK_REVIEW_QUESTION_ID] },
+			"incomplete",
+		],
+		[live, { ...result("ask_only"), answers: {} }, "incomplete"],
+		[legacy, result("ask_only"), "incomplete"],
+	];
+	for (const [request, response, kind] of cases) {
+		const report = await runUnlockReview(
+			fakeService(async () => response).service,
+			request,
+			new AbortController().signal,
+		);
+		assert.equal(report.outcome.kind, kind);
+	}
+	const cancelled = new AbortController();
+	const report = await runUnlockReview(
+		fakeService(async () => {
+			cancelled.abort();
+			return result("ask_only");
+		}).service,
+		live,
+		cancelled.signal,
+	);
+	assert.deepEqual(report.outcome, {
+		kind: "incomplete",
+		reason: "aborted",
+		stage: "submitted",
+	});
+});
+
 test("stop review excludes sibling and owned turns before windowing and rejects oversized requests", async (t) => {
 	const { manager } = await fixture(t);
 	const root = user(manager, "Keep the test read-only.");

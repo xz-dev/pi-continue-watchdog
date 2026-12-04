@@ -252,6 +252,7 @@ export function parseWatchdogEvent(input: unknown): WatchdogEvent | undefined {
 export function formatContinueWatchdogEvent(
 	event: ContinueWatchdogEvent,
 	continuePrompt: string,
+	askOnly = false,
 ): string {
 	return `Continue watchdog · continue · ${event.reasonType} · ${event.occurredAt}
 
@@ -261,10 +262,14 @@ Absence of new authorization from this notice does not revoke or reset permissio
 
 Suggested next step: ${event.reason}
 
-Continuation guidance:
+${
+	askOnly
+		? "This handoff is only for the outstanding question. Do not re-ask an answered question. Wait for the actual answer and apply the user's existing scope and approval requirements."
+		: `Continuation guidance:
 ${continuePrompt}
 
-Reconcile this suggested step against the user's current authorized scope and the latest actually delivered results before acting: exclude work already delivered, cancelled, or superseded; do not repeat an already-delivered answer and do not reopen a permission question the user already answered. Resume only requested, authorized work that remains actionable. If additional user input, approval, or assistance is required, stop that action and ask the user normally.`;
+Reconcile this suggested step against the user's current authorized scope and the latest actually delivered results before acting: exclude work already delivered, cancelled, or superseded; do not repeat an already-delivered answer and do not reopen a permission question the user already answered. Resume only requested, authorized work that remains actionable. If additional user input, approval, or assistance is required, stop that action and ask the user normally.`
+}`;
 }
 
 export function formatExhaustedWatchdogEvent(

@@ -178,6 +178,7 @@ function createHarness(options?: {
 	readonly config?: Partial<ContinueWatchdogConfig>;
 	readonly reviewResult?: () => Promise<JudgeResult>;
 	readonly reviewDelay?: boolean;
+	readonly questionnaireAvailable?: boolean;
 	readonly processDomain?: ProcessDomainCoordinator;
 	readonly hooks?: HarnessHooks;
 	/** Capture emitted semantic-hook envelope names. */
@@ -266,6 +267,8 @@ function createHarness(options?: {
 	};
 
 	const pi = {
+		getActiveTools: () =>
+			options?.questionnaireAvailable ? ["ask_user_question"] : [],
 		events: {
 			emit(_topic: string, envelope: { readonly name: string }): void {
 				harness.hooks.push(envelope.name);
@@ -959,9 +962,14 @@ test("local packet overflow reports its measured size without calling Jev", asyn
 test("a challenged unlock opens exactly one reconsideration and never republishes the old candidate", async () => {
 	const harness = createHarness({
 		config: ENABLED,
+		questionnaireAvailable: true,
 		reviewResult: async () => reviewResult("challenged"),
 	});
 	await harness.openDecision();
+	assert.match(
+		latestPrivatePrompt(harness).content,
+		/statement without a question mark/,
+	);
 	await harness.settle(harness.answer("Done.", "JOB_DONE"));
 	await flush(harness);
 	// Outer operation remains pending across same-child reconsideration.
@@ -983,6 +991,8 @@ test("a challenged unlock opens exactly one reconsideration and never republishe
 	);
 	const reconsiderPrompt = latestPrivatePrompt(harness).content;
 	assert.match(reconsiderPrompt, /challenged/i);
+	assert.match(reconsiderPrompt, /"ask_only": true/);
+	assert.doesNotMatch(reconsiderPrompt, /submit exactly one cw call/i);
 	assert.match(reconsiderPrompt, /JOB_DONE/);
 	assert.equal(harness.driver.children.length, 1);
 	assert.equal(harness.driver.children[0]?.prompts.length, 2);
@@ -1399,6 +1409,7 @@ test("reconsideration keeps fixed file contract and configured reason lists (F9)
 				reasonTypes,
 				continueReasonTypes,
 				input.resultFile,
+				false,
 			),
 		),
 	);

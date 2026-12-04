@@ -89,6 +89,7 @@ export interface DecisionResponse {
 export type ValidDecision =
 	| {
 			readonly kind: "continue";
+			readonly askOnly?: true;
 			/** Uppercase outcome representation of the matched configured type. */
 			readonly reasonType: string;
 			/** Matched configured spelling accepted for this submission. */
@@ -387,6 +388,7 @@ export function validateDecisionArguments(
 			valid: true,
 			decision: {
 				kind: "continue",
+				...(args.ask_only === true && { askOnly: true as const }),
 				reasonType: matchedReasonType.toUpperCase(),
 				matchedReasonType,
 				reason,
@@ -448,17 +450,26 @@ export function buildDecisionPrompt(
 	);
 }
 
+function questionnaireGuidance(available: boolean | undefined): string {
+	if (available === undefined) return "";
+	if (!available)
+		return " The host cannot open ask_user_question in main; omit ask_only.";
+	return ' The host reports ask_user_question active in the interactive main session. If the latest ordinary main reply already expresses a specific, still-needed clarification or approval in prose (including a statement without a question mark), asking it can be the authorized next action even though the action that depends on the answer is blocked. Choose continue with "ask_only": true only if that same question can be asked now, the user permits the questionnaire as the response channel, and the current evidence shows that specific issue has not already been asked, answered, declined, or cancelled. An earlier questionnaire about a different issue does not prevent asking this one. Do not repeat an issue by rephrasing it. Exclude optional questions, an explicit stop or no-ask instruction, credentials and external actions, a different required confirmation method, and missing or ambiguous evidence. Never use ask_only to carry out the dependent action. Do not call the questionnaire yourself; submit only the file result.';
+}
+
 export function buildDecisionFilePrompt(
 	decisionPrompt: string,
 	reasonTypes: readonly string[],
 	continueReasonTypes: readonly string[],
 	resultFile: string,
+	questionnaireAvailable?: boolean,
 ): string {
 	return buildDecisionPromptContent(
 		decisionPrompt,
 		reasonTypes,
 		continueReasonTypes,
 		resultFile,
+		questionnaireAvailable,
 	);
 }
 
@@ -469,14 +480,15 @@ export function buildDecisionFileReaskPrompt(
 	resultFile: string,
 	error: string,
 	rejection?: InquiryRejection,
+	questionnaireAvailable?: boolean,
 ): string {
 	if (rejection === undefined)
-		return `The previous decision result failed validation: ${error}\n\n${buildDecisionFilePrompt(decisionPrompt, reasonTypes, continueReasonTypes, resultFile)}`;
+		return `The previous decision result failed validation: ${error}\n\n${buildDecisionFilePrompt(decisionPrompt, reasonTypes, continueReasonTypes, resultFile, questionnaireAvailable)}`;
 	return `The previous decision result failed validation:\n${buildInquiryCorrection(
 		rejection,
 		{
 			kind: "file",
-			schemaReminder: `Use action (continue or unlock), reason_type and a non-empty reason_content (at most ${MAX_REASON_CHARACTERS} Unicode code points). Valid continue types: ${continueReasonTypes.join(", ")}. Valid unlock types: ${reasonTypes.join(", ")}. The built-in unlock/WAIT_CALLBACK pair suspends the current lock when enabled.`,
+			schemaReminder: `Use action (continue or unlock), reason_type and a non-empty reason_content (at most ${MAX_REASON_CHARACTERS} Unicode code points). Valid continue types: ${continueReasonTypes.join(", ")}. Valid unlock types: ${reasonTypes.join(", ")}. The built-in unlock/WAIT_CALLBACK pair suspends the current lock when enabled.${questionnaireGuidance(questionnaireAvailable)}`,
 		},
 	)}`;
 }
@@ -486,6 +498,7 @@ function buildDecisionPromptContent(
 	reasonTypes: readonly string[],
 	continueReasonTypes: readonly string[],
 	resultFile?: string,
+	questionnaireAvailable?: boolean,
 ): string {
 	const fileBased = resultFile !== undefined;
 	const responseContract = fileBased
@@ -557,7 +570,7 @@ ${deliveryBoundary}
 
 Choose the outcome using these rules in order:
 1. If all requested and authorized work is complete, submit unlock. For reason_type, ${jobDoneGuidance}.
-2. Submit continue only if at least one concrete requested and authorized next action can be performed immediately for a still-incomplete deliverable without additional user input, approval, confirmation, authorization, credentials, or another user action. reason_content must name that immediately executable action, not a user-blocked action. Do not repeat an already-delivered answer, invent optional follow-up work, or treat a suggested future workflow step as unfinished work.
+2. Submit continue only if at least one concrete requested and authorized next action can be performed immediately for a still-incomplete deliverable without additional user input, approval, confirmation, authorization, credentials, or another user action. reason_content must name that immediately executable action, not a user-blocked action. Do not repeat an already-delivered answer, invent optional follow-up work, or treat a suggested future workflow step as unfinished work.${questionnaireGuidance(questionnaireAvailable)}
 3. If you are waiting for another agent or program to call back and wake this session, and no independent authorized action remains, submit unlock with reason_type ${callbackGuidance}. Name the expected event and why it can wake this session. The host may retain the lock and spend a continue allowance only for a verified registration. A background handle or promise alone is not a registration.
 4. If no authorized action can proceed now because a specific user decision, approval, confirmation, authorization, credentials, or other user action is required, submit unlock. For reason_type, ${waitUserGuidance}. Name the exact outstanding requirement in reason_content.
 5. Otherwise, if work cannot proceed for a blocker that is neither user action nor an expected callback, submit unlock. For reason_type, ${jobBlockedGuidance}. State the missing prerequisite and what must change for the user to resume; do not claim success.

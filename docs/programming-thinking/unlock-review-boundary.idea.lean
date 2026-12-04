@@ -766,6 +766,55 @@ example :
     (accept demoParent (some (.decision (demoCandidate .waitCallback))) .unknown).callbackSuspended = true ∧
     (accept demoParent (some (.decision (demoCandidate .waitCallback))) .unknown).locked = true := by decide
 
+/-- The ordinary tool path remains outside this model; a scoped relay may emit only a questionnaire. -/
+inductive AskTool where
+  | questionnaire
+  | dependent
+  deriving DecidableEq, Repr
+
+inductive AskReply where
+  | answer | decline | cancel | failed
+  deriving DecidableEq, Repr
+
+structure AskOnlyRun where
+  owned : Bool
+  issued : Bool
+  deriving DecidableEq, Repr
+
+/-- Admission applies to a whole batch; rejection does not execute any part of it. -/
+def askBatch (run : AskOnlyRun) (batch : List AskTool) : AskOnlyRun × List AskTool :=
+  if run.owned = true ∧ run.issued = false ∧ batch = [.questionnaire] then
+    ({ run with issued := true }, [.questionnaire])
+  else (run, [])
+
+/-- A human reply remains evidence for ordinary handling, not a tool release in this run. -/
+def observeAskReply (run : AskOnlyRun) (_reply : AskReply) : AskOnlyRun := run
+
+/-- Only settlement retires the ask-only run; no approval state belongs to this transition. -/
+def settleAsk (run : AskOnlyRun) : AskOnlyRun := { run with owned := false }
+
+theorem ask_only_run_is_bounded (run : AskOnlyRun) (batch : List AskTool) :
+    (askBatch run batch).2 = [] ∨
+      ((askBatch run batch).2 = [.questionnaire] ∧ (askBatch run batch).1.issued = true) := by
+  unfold askBatch
+  split <;> simp
+
+theorem ask_reply_does_not_reopen_admission (run : AskOnlyRun) (reply : AskReply)
+    (batch : List AskTool) (issued : run.issued = true) :
+    (askBatch (observeAskReply run reply) batch).2 = [] := by
+  simp [observeAskReply, askBatch, issued]
+
+theorem settled_ask_cannot_dispatch (run : AskOnlyRun) (batch : List AskTool) :
+    (askBatch (settleAsk run) batch).2 = [] := by
+  simp [askBatch, settleAsk]
+
+def demoAsk : AskOnlyRun := ⟨true, false⟩
+
+example : (askBatch demoAsk [.questionnaire, .dependent]).2 = [] := by decide
+
+example : (askBatch (observeAskReply (askBatch demoAsk [.questionnaire]).1 .answer)
+    [.dependent]).2 = [] := by decide
+
 end UnlockReviewBoundary
 
 -- Inspect foundations of the top theorem; no project-specific assumptions are introduced as axioms.
@@ -777,4 +826,6 @@ def main : IO Unit := do
   IO.println s!"Challenged initial unlock: responses={(UnlockReviewBoundary.allAttempts result).length}, review calls={repr (result.review.map UnlockReviewBoundary.ReviewRun.businessCalls)}, final={repr result.terminal}"
   IO.println s!"Shared budget: confirmed={(UnlockReviewBoundary.accept UnlockReviewBoundary.demoParent result.terminal .confirmed).budgetUsed}; absent/net unchanged={(UnlockReviewBoundary.accept UnlockReviewBoundary.demoParent result.terminal .absent).budgetUsed}"
   IO.println "Proved: same child; reset {}; one abstract response per attempt; three per inquiry; at most six total; initial-only review; final-only effects; stale and repeated callbacks inert; termination conditional on external settlements."
+  let ask := UnlockReviewBoundary.askBatch UnlockReviewBoundary.demoAsk [.questionnaire]
+  IO.println s!"Ask-only: admitted={repr ask.2}; after answer, dependent tool={(UnlockReviewBoundary.askBatch (UnlockReviewBoundary.observeAskReply ask.1 .answer) [.dependent]).2.length}; settled owns={(UnlockReviewBoundary.settleAsk ask.1).owned}"
   IO.println "Scope assumptions: truthful host currentness/projection/validation/receipt observations; enforced provider/write boundary and draining; finite observed actions, not actual I/O, LLM quality, hardware, or final wire payload correctness."

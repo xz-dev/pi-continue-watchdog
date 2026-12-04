@@ -4,6 +4,7 @@ import test from "node:test";
 import {
 	buildDecisionFilePrompt,
 	buildDecisionFileReaskPrompt,
+	validateDecisionArguments,
 } from "../src/decision-protocol.js";
 
 const reasons = ["JOB_DONE", "WAIT_USER", "WAIT_CALLBACK"];
@@ -39,6 +40,45 @@ test("file decision guidance preserves scope and delivery rules without a result
 	);
 	assert.ok(marker);
 	assert.equal(JSON.parse(marker[1]), file);
+});
+
+test("private ask-only guidance requires main tool availability and never grants child tool execution", () => {
+	const available = buildDecisionFilePrompt(
+		"Decide.",
+		reasons,
+		continueReasons,
+		file,
+		true,
+	);
+	const unavailable = buildDecisionFilePrompt(
+		"Decide.",
+		reasons,
+		continueReasons,
+		file,
+		false,
+	);
+	assert.match(available, /statement without a question mark/);
+	assert.match(available, /"ask_only": true/);
+	assert.match(available, /using the write tool and no other tool/);
+	assert.match(available, /Do not call the questionnaire yourself/);
+	assert.doesNotMatch(unavailable, /"ask_only": true/);
+});
+
+test("only an explicit continue marker carries ask-only intent", () => {
+	const decision = {
+		action: "continue",
+		reason_type: "WORK_REMAINS",
+		reason_content: "Ask first.",
+	};
+	for (const marker of [true, "true", undefined]) {
+		const verdict = validateDecisionArguments(
+			{ ...decision, ask_only: marker },
+			reasons,
+			continueReasons,
+		);
+		assert.ok(verdict.valid && verdict.decision.kind === "continue");
+		assert.equal(verdict.decision.askOnly, marker === true ? true : undefined);
+	}
 });
 
 test("file correction teaches the same contract and includes the concrete validator error", () => {

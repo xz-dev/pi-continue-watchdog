@@ -319,6 +319,12 @@ const REVIEW_RETURN_COUNTS = [
 function safeReviewReturn(wire: WireLike): JsonObject {
 	const result: JsonObject = {};
 	if (typeof wire.isError === "boolean") result.isError = wire.isError;
+	if (wire.toolName === HUMAN_QUESTIONNAIRE_TOOL && isObject(wire.details)) {
+		if (typeof wire.details.cancelled === "boolean")
+			result.cancelled = wire.details.cancelled;
+		if (Array.isArray(wire.details.answers))
+			result.answerCount = wire.details.answers.length;
+	}
 	for (const fields of [wire, wire.details]) {
 		if (!isObject(fields)) continue;
 		if (
@@ -680,6 +686,7 @@ export function buildReviewPacket(
 	projection: UnlockReviewProjection,
 	candidate: UnlockReviewCandidate,
 	task?: UnlockTaskReview,
+	priorAskSourceIds: readonly string[] = [],
 ): ReviewPacketResult {
 	if (projection.stopReview !== undefined) {
 		const { goal, loops } = projection.stopReview;
@@ -688,6 +695,7 @@ export function buildReviewPacket(
 			goal,
 			goalAvailable: goal.length > 0,
 			loops,
+			...(priorAskSourceIds.length > 0 && { priorAskSourceIds }),
 			candidate: {
 				disposition: candidate.disposition ?? "stop",
 				reasonType: candidate.reasonType,
@@ -707,13 +715,15 @@ export function buildReviewPacket(
 					[UNLOCK_REVIEW_QUESTION_ID]: {
 						type: "choice",
 						instructions:
-							"Review the proposed pause or final stop against the user goal and recent loops. Tool calls and partial result metadata do not establish completion, a verified wake or user permission. Missing facts remain unknown.",
+							"Review the proposed pause or final stop against the user goal and recent loops. Decide whether to end this turn, not merely whether the dependent action is blocked. If the main reply only stated that a specific in-session clarification or approval is needed and the same question has not already been asked, answer ask_only rather than supported: asking is the next action, and the dependent action remains blocked. For a proposed callback wait, judge from the available context whether external completion would wake the current Pi session; the external task being able to finish does not establish that Pi will resume. Tool calls and partial result metadata do not establish completion, a verified wake or user permission. Missing facts remain unknown.",
 						criteria: {
 							supported:
-								"Accept the proposed pause or final stop for its stated reason.",
+								"The proposed pause or final stop is justified now. Do not select this merely because approval is needed when the agent can still issue the eligible questionnaire.",
 							challenged: "Reconsider the proposed disposition or reason once.",
 							continue:
 								"A concrete already-authorized next action remains; prefer ordinary continuation.",
+							ask_only:
+								"The latest main reply expresses a specific, still-needed clarification or approval only in ordinary text, even as a statement without a question mark. The specific next action is to ask that same question using ask_user_question, not to perform the action that needs the answer. Do not select this for optional questions, explicit holds or no-ask instructions, external actions, credentials, another required confirmation channel, or ambiguous evidence. Compare the specific issue with earlier questionnaire calls, answers or cancellations, and priorAskSourceIds (assistant replies already handed off): do not repeat the same issue even when reworded, but a different question under the same user request is not a duplicate. A reason label or missing call in partial history is not sufficient.",
 							insufficient_evidence:
 								"The available evidence does not settle the proposed end.",
 						},
@@ -965,6 +975,7 @@ export type UnlockReviewOutcome =
 	| { readonly kind: "supported" }
 	| { readonly kind: "challenged" }
 	| { readonly kind: "continue" }
+	| { readonly kind: "ask_only" }
 	/**
 	 * A valid verdict that explicitly cannot settle the question. Distinct
 	 * from an incomplete review: the model answered and abstained.
@@ -1122,6 +1133,13 @@ export async function runUnlockReview(
 			answer.choice === "continue"
 		) {
 			return { outcome: { kind: answer.choice }, ...diagnosticsOf(result) };
+		}
+		if (answer.choice === "ask_only") {
+			const question = request.questions[UNLOCK_REVIEW_QUESTION_ID];
+			return question?.type === "choice" &&
+				Object.hasOwn(question.criteria, "ask_only")
+				? { outcome: { kind: "ask_only" }, ...diagnosticsOf(result) }
+				: incomplete("malformed", "submitted", result);
 		}
 		if (answer.choice === "insufficient_evidence")
 			return { outcome: { kind: "abstained" }, ...diagnosticsOf(result) };

@@ -862,7 +862,8 @@ test("packed stock Pi coordinates busy and decision epochs across an OS child", 
 }, async (t) => {
 	const fixture = await makePackedFixture(t, {
 		withSemanticProbe: true,
-		watchdogConfig: { idleDelaySeconds: 10 },
+		// This fixture tests cross-process ownership, not the optional reviewer.
+		watchdogConfig: { idleDelaySeconds: 10, unlockReviewEnabled: false },
 	});
 	assert.ok(fixture.probeOut);
 	const rootCwd = join(fixture.root, "root-process-project");
