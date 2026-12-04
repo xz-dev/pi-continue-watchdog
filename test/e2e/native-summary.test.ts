@@ -1391,18 +1391,19 @@ test("branch summary excludes an exchange whose prompt sits outside the selected
 	const { baseUrl, requests } = await startMockServer(t);
 
 	// Boundary shape: the abandoned branch contains the whole exchange, but
-	// the navigation target is the inquiry prompt entry itself. The common
-	// ancestor is then the prompt, so entriesToSummarize begins with the
-	// finalized cw call — the prompt lies OUTSIDE the host-selected region.
-	// Folding only the selected entries cannot recognize the call; ownership
-	// must come from the full old active branch.
+	// the navigation target is the finalized decision call itself. Pi
+	// resolves the new leaf to that assistant entry, so entriesToSummarize
+	// begins after it — the inquiry prompt and the decision call lie
+	// OUTSIDE the host-selected region while the result and fold remain
+	// inside. Folding only the selected entries cannot recognize the
+	// exchange; ownership must come from the full old active branch.
 	const sm = SessionManager.inMemory(fixture.cwd);
 	userEntry(sm, "Boundary root task.", 1);
 	userEntry(sm, "Abandoned exploration question.", 2);
 	assistantEntry(sm, 3);
 	markerEntry(sm, "treeB", 1);
-	const promptId = inquiryPromptEntry(sm, "treeB", 1);
-	decisionAssistantEntry(sm, "treeB", "unlock");
+	inquiryPromptEntry(sm, "treeB", 1);
+	const decisionId = decisionAssistantEntry(sm, "treeB", "unlock");
 	decisionToolResultEntry(sm, "treeB");
 	foldEntry(sm, "treeB", 1, "unlock");
 	// Ordinary selected work after the exchange must survive projection.
@@ -1413,7 +1414,7 @@ test("branch summary excludes an exchange whose prompt sits outside the selected
 	const { session } = await createSession(fixture, baseUrl, sm);
 	const oldLeafId = sm.getLeafId();
 	try {
-		const navResult = await session.navigateTree(promptId, {
+		const navResult = await session.navigateTree(decisionId, {
 			summarize: true,
 		});
 		assert.equal(navResult.cancelled, false);
@@ -1434,9 +1435,9 @@ test("branch summary excludes an exchange whose prompt sits outside the selected
 	const rows = await readProbeRows(fixture.probeOut);
 	const treeRecord = rows.find((row) => row.kind === "before_tree");
 	assert.ok(treeRecord, "before_tree preparation recorded");
-	assert.equal(treeRecord.targetId, promptId);
+	assert.equal(treeRecord.targetId, decisionId);
 	assert.equal(treeRecord.oldLeafId, oldLeafId);
-	assert.equal(treeRecord.commonAncestorId, promptId);
+	assert.equal(treeRecord.commonAncestorId, decisionId);
 	const recorded = treeRecord.entriesToSummarize as Array<{
 		type: string;
 		customType?: string;
