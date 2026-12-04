@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { CustomEntry } from "@earendil-works/pi-coding-agent";
+import {
+	type CustomEntry,
+	sessionEntryToContextMessages,
+} from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 
 import {
@@ -10,9 +13,16 @@ import {
 	createAiUnlockEntryRenderer,
 	createHumanUnlockEntryRenderer,
 	createWatchdogEventMessageRenderer,
+	createWatchdogStatusEntryRenderer,
+	createWatchdogStopNoticeEntryRenderer,
+	formatContinueTimeline,
 	formatUnlockEntryText,
 	HUMAN_UNLOCK_ENTRY_TYPE,
 	MANUAL_UNLOCK_FALLBACK_REASON,
+	WATCHDOG_STATUS_ENTRY_TYPE,
+	WATCHDOG_STOP_NOTICE_ENTRY_TYPE,
+	type WatchdogStatusEntry,
+	type WatchdogStopNoticeEntry,
 } from "../src/commands.js";
 import {
 	createDecisionFoldMessage,
@@ -58,6 +68,76 @@ function renderQuiet(
 	assert.ok(component, "committed outcome must render");
 	return component.render(width);
 }
+
+test("persisted stop notices render their saved reason and lock state without model context", () => {
+	const examples: WatchdogStopNoticeEntry[] = [
+		{
+			kind: "exhausted",
+			locked: true,
+			reason: "Send a fresh request to resume.",
+		},
+		{
+			kind: "disabled",
+			locked: false,
+			reason: "The process domain could not confirm ownership.",
+		},
+	];
+	for (const data of examples) {
+		const entry: CustomEntry<WatchdogStopNoticeEntry> = persisted({
+			type: "custom",
+			id: `entry-${data.kind}`,
+			parentId: null,
+			timestamp: new Date(0).toISOString(),
+			customType: WATCHDOG_STOP_NOTICE_ENTRY_TYPE,
+			data,
+		});
+		const renderer = createWatchdogStopNoticeEntryRenderer();
+		const component = renderer(
+			entry,
+			renderOptions as never,
+			{ ...theme, bg: theme.fg } as never,
+		);
+		assert.ok(component);
+		const rendered = component.render(100).join("\n");
+		const expected =
+			data.kind === "exhausted" ? "Continuation limit reached" : "Disabled";
+		const state = data.locked ? "paused · locked" : "unlocked";
+		assert.equal(rendered.split(expected).length, 2);
+		assert.ok(rendered.includes(`${state} · ${data.reason}`));
+		assert.ok(
+			formatContinueTimeline([entry]).endsWith(`${state} · ${data.reason}`),
+		);
+		assert.deepEqual(sessionEntryToContextMessages(entry), []);
+	}
+});
+
+test("a reopened failed-decision entry renders its evidence without making it model input", () => {
+	for (const evidence of [
+		"Private session JSONL retained: /var/tmp/isolated-decision.jsonl",
+		"Private session evidence unavailable (missing).",
+	]) {
+		const entry: CustomEntry<WatchdogStatusEntry> = persisted({
+			type: "custom",
+			id: "failure",
+			parentId: null,
+			timestamp: new Date(0).toISOString(),
+			customType: WATCHDOG_STATUS_ENTRY_TYPE,
+			data: {
+				kind: "decision-failed",
+				exchangeId: "decision",
+				cycleId: 1,
+				message: `Paused · locked · Expected a decision result.\n${evidence}`,
+			},
+		});
+		const component = createWatchdogStatusEntryRenderer()(
+			entry,
+			renderOptions as never,
+			{ ...theme, bg: theme.fg } as never,
+		);
+		assert.ok(component?.render(120).some((line) => line.includes(evidence)));
+		assert.deepEqual(sessionEntryToContextMessages(entry), []);
+	}
+});
 
 test("4.1: every committed halt shape renders exactly one truthful outcome line after reopen", () => {
 	const outcomes: Array<{

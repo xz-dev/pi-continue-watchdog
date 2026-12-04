@@ -1734,6 +1734,14 @@ function aiUnlockStatusEntry(
 	});
 }
 
+function stopNoticeEntry(manager: SessionManager): string {
+	return manager.appendCustomEntry("pi-continue-watchdog:stop-notice", {
+		kind: "exhausted",
+		locked: true,
+		reason: "HUMAN_ONLY_STOP_NOTICE_SENTINEL",
+	});
+}
+
 test("production compaction projection keeps ordinary work and continuations without control traffic", {
 	timeout: 300_000,
 }, async (t) => {
@@ -1770,6 +1778,7 @@ test("production compaction projection keeps ordinary work and continuations wit
 		"Waiting for the child callback.",
 		true,
 	);
+	stopNoticeEntry(sm);
 	userEntry(sm, "Prod callback result read.", 7);
 	userEntry(sm, "Prod tail question.", 8);
 	const rawBefore = JSON.stringify(sm.getBranch());
@@ -1806,6 +1815,10 @@ test("production compaction projection keeps ordinary work and continuations wit
 	assertNoWatchdogLeak(body, "prodCallback");
 	assert.doesNotMatch(body, /Requested analysis delivered\./);
 	assert.doesNotMatch(body, /Waiting for the child callback\./);
+	assert.doesNotMatch(
+		body,
+		/HUMAN_ONLY_STOP_NOTICE_SENTINEL|pi-continue-watchdog:stop-notice/,
+	);
 	assert.match(body, /Prod callback result read\./);
 	assert.doesNotMatch(body, /pi-continue-watchdog:ai-unlock/);
 	assert.equal(body.includes("pi-continue-watchdog:inquiry"), false);
@@ -1832,6 +1845,7 @@ test("production branch-summary projection excludes finalized unlock and quiet s
 	decisionToolResultEntry(sm, "prodTree");
 	foldEntry(sm, "prodTree", 1, "unlock");
 	aiUnlockStatusEntry(sm, "prodTree", "Requested analysis delivered.");
+	stopNoticeEntry(sm);
 	userEntry(sm, "Prod abandoned tail.", 8);
 	const rawBefore = JSON.stringify(sm.getEntries());
 
@@ -1855,6 +1869,10 @@ test("production branch-summary projection excludes finalized unlock and quiet s
 	assert.match(body, /Prod abandoned tail\./);
 	assertNoWatchdogLeak(body, "prodTree");
 	assert.doesNotMatch(body, /Requested analysis delivered\./);
+	assert.doesNotMatch(
+		body,
+		/HUMAN_ONLY_STOP_NOTICE_SENTINEL|pi-continue-watchdog:stop-notice/,
+	);
 	assert.doesNotMatch(body, /pi-continue-watchdog:ai-unlock/);
 	// Stored entries are never mutated by projection; the host appends its own
 	// navigation bookkeeping after the unchanged prefix.

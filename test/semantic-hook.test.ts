@@ -6,7 +6,10 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { createEventBus } from "@earendil-works/pi-coding-agent";
 
-import { AI_UNLOCK_ENTRY_TYPE } from "../src/commands.js";
+import {
+	AI_UNLOCK_ENTRY_TYPE,
+	WATCHDOG_STOP_NOTICE_ENTRY_TYPE,
+} from "../src/commands.js";
 import type { ContinueWatchdogConfig } from "../src/config.js";
 import { createLockDecisionController } from "../src/controller.js";
 import {
@@ -515,8 +518,11 @@ async function startIdle(harness: SemanticHarness): Promise<void> {
 }
 
 /** Observe ordinary main settlement; never substitute for private completion. */
-async function settleOnly(harness: SemanticHarness): Promise<void> {
-	await harness.fire("agent_settled", { type: "agent_settled" });
+async function settleOnly(
+	harness: SemanticHarness,
+	aborted = false,
+): Promise<void> {
+	await harness.fire("agent_settled", { type: "agent_settled", aborted });
 	await Promise.resolve();
 	await Promise.resolve();
 }
@@ -636,8 +642,45 @@ test("AI decision unlock publishes exact validated reasonType and reason once at
 	assert.equal(harness.received.length, 1);
 });
 
-test("exhausted publishes exact STOP_KIND once after continuation settles", async () => {
+async function startCorrelatedContinuation(
+	harness: SemanticHarness,
+): Promise<void> {
+	const entry = harness.ctx.sessionManager
+		.getBranch()
+		.findLast(
+			(candidate) =>
+				candidate.type === "custom_message" &&
+				(candidate.details as { watchdogOutcome?: string } | undefined)
+					?.watchdogOutcome === "continue",
+		);
+	assert.ok(entry?.type === "custom_message");
+	harness.streaming = true;
+	await harness.fire("agent_start", { type: "agent_start" });
+	await harness.fire("message_start", {
+		message: {
+			role: "custom",
+			customType: entry.customType,
+			details: entry.details,
+			content: "Correlated continuation input.",
+		},
+	});
+}
+
+test("exhausted confirms one notice before one hook per cycle, even after a callback", async () => {
 	const exhausted = createSemanticHarness({ config: { maxContinue: 1 } });
+	const noticeCount = () =>
+		exhausted.ctx.sessionManager
+			.getBranch()
+			.filter(
+				(entry) =>
+					entry.type === "custom" &&
+					entry.customType === WATCHDOG_STOP_NOTICE_ENTRY_TYPE,
+			).length;
+	const noticeCountsAtHook: number[] = [];
+	exhausted.bus.on(SEMANTIC_HOOK_CHANNEL, (event) => {
+		if ((event as SemanticHookEnvelope).values?.STOP_KIND === "EXHAUSTED")
+			noticeCountsAtHook.push(noticeCount());
+	});
 	await startIdle(exhausted);
 	await exhausted.openDecision();
 	await settleResponse(exhausted, exhausted.answerContinue());
@@ -649,9 +692,23 @@ test("exhausted publishes exact STOP_KIND once after continuation settles", asyn
 		["watchdog-continued"],
 		"EXHAUSTED must wait for queued continuation work to settle",
 	);
-	// Continue turn settles into terminal exhausted idle.
+	// Unrelated ordinary activity can start after the receipt, before the
+	// actual continuation input. Even an aborted settle of that unrelated work
+	// must not release the notice gate or retire the eventual continuation.
 	exhausted.streaming = true;
 	await exhausted.fire("agent_start", { type: "agent_start" });
+	await exhausted.fire("message_start", {
+		message: {
+			role: "custom",
+			customType: "unrelated-callback",
+			content: "Earlier callback finished.",
+		},
+	});
+	exhausted.streaming = false;
+	await settleOnly(exhausted, true);
+	assert.equal(noticeCount(), 0);
+	assert.deepEqual(noticeCountsAtHook, []);
+	await startCorrelatedContinuation(exhausted);
 	await exhausted.fire("agent_end", {
 		type: "agent_end",
 		messages: [assistant([{ type: "text", text: "done working" }], "stop")],
@@ -672,14 +729,125 @@ test("exhausted publishes exact STOP_KIND once after continuation settles", asyn
 		values: { STOP_KIND: "EXHAUSTED" },
 	});
 	assertFrozenEnvelope(exhaustedEnvelope);
-	// Same terminal idle epoch: settled/reconcile without becoming busy again.
+	assert.deepEqual(noticeCountsAtHook, [1]);
+	assert.equal(noticeCount(), 1);
+	// Start and finish another ordinary run without replacing the lock cycle.
+	exhausted.streaming = true;
+	await exhausted.fire("agent_start", { type: "agent_start" });
+	await exhausted.fire("agent_end", {
+		type: "agent_end",
+		messages: [
+			assistant([{ type: "text", text: "background callback" }], "stop"),
+		],
+	});
+	exhausted.streaming = false;
 	exhausted.runtime.reconcileIdle();
 	await settleOnly(exhausted);
 	assert.equal(exhausted.received.length, 2);
+	assert.equal(noticeCount(), 1);
+	assert.deepEqual(noticeCountsAtHook, [1]);
 	assert.equal(
 		exhausted.sentTypes.filter((type) => type === "pi-continue-watchdog:event")
 			.length,
 		1,
+	);
+
+	exhausted.runtime.restartLockCycle();
+	await exhausted.openDecision();
+	await settleResponse(exhausted, exhausted.answerContinue());
+	await startCorrelatedContinuation(exhausted);
+	exhausted.streaming = false;
+	await settleOnly(exhausted);
+	assert.deepEqual(noticeCountsAtHook, [1, 2]);
+	assert.equal(noticeCount(), 2);
+});
+
+test("late abort of final continuation retires exhaustion without unlocking the cycle", async () => {
+	const harness = createSemanticHarness({ config: { maxContinue: 1 } });
+	await startIdle(harness);
+	await harness.openDecision();
+	await settleResponse(harness, harness.answerContinue());
+	await startCorrelatedContinuation(harness);
+	await finishWithSuccessfulMessage(harness, true);
+	assert.equal(harness.snapshotController().locked, true);
+	assert.equal(harness.snapshotController().exhausted, true);
+	assert.deepEqual(
+		harness.received.map(({ name }) => name),
+		["watchdog-continued"],
+	);
+
+	// An unrelated later callback must not announce the cancelled cycle.
+	harness.streaming = true;
+	await harness.fire("agent_start", { type: "agent_start" });
+	await finishWithSuccessfulMessage(harness);
+	harness.runtime.reconcileIdle();
+	assert.deepEqual(
+		harness.received.map(({ name }) => name),
+		["watchdog-continued"],
+	);
+	assertNoExhaustionNotice(harness);
+});
+
+async function finishWithSuccessfulMessage(
+	harness: SemanticHarness,
+	aborted = false,
+): Promise<void> {
+	await harness.fire("agent_end", {
+		type: "agent_end",
+		messages: [assistant([{ type: "text", text: "done working" }], "stop")],
+	});
+	harness.streaming = false;
+	await settleOnly(harness, aborted);
+}
+
+function assertNoExhaustionNotice(harness: SemanticHarness): void {
+	assert.ok(
+		!harness.ctx.sessionManager
+			.getBranch()
+			.some(
+				(entry) =>
+					entry.type === "custom" &&
+					entry.customType === WATCHDOG_STOP_NOTICE_ENTRY_TYPE,
+			),
+	);
+}
+
+test("unconfirmed exhaustion entry cannot publish the hook", async () => {
+	const harness = createSemanticHarness({
+		config: { maxContinue: 1 },
+		appendThrows: WATCHDOG_STOP_NOTICE_ENTRY_TYPE,
+	});
+	await startIdle(harness);
+	await harness.openDecision();
+	await settleResponse(harness, harness.answerContinue());
+	await startCorrelatedContinuation(harness);
+	harness.streaming = false;
+	await settleOnly(harness);
+	await settleOnly(harness);
+	assert.equal(harness.snapshotController().exhausted, true);
+	assert.deepEqual(
+		harness.received.map(({ name }) => name),
+		["watchdog-continued"],
+	);
+	assert.equal(
+		harness.sentTypes.filter((type) => type === "pi-continue-watchdog:event")
+			.length,
+		1,
+	);
+	harness.runtime.restartLockCycle();
+	await settleOnly(harness);
+	assert.deepEqual(
+		harness.received.map(({ name }) => name),
+		["watchdog-continued"],
+	);
+	assert.ok(
+		!harness.ctx.sessionManager
+			.getBranch()
+			.some(
+				(entry) =>
+					entry.type === "custom" &&
+					entry.customType === WATCHDOG_STOP_NOTICE_ENTRY_TYPE,
+			),
 	);
 });
 
@@ -767,8 +935,7 @@ test("final continuation exhausts and publishes EXHAUSTED with no wait deadline 
 	assert.equal(harness.received[0]?.name, "watchdog-continued");
 	assert.equal(harness.snapshotController().exhausted, true);
 	// The continuation turn settles into terminal exhausted idle.
-	harness.streaming = true;
-	await harness.fire("agent_start", { type: "agent_start" });
+	await startCorrelatedContinuation(harness);
 	await harness.fire("agent_end", {
 		type: "agent_end",
 		messages: [assistant([{ type: "text", text: "done working" }], "stop")],
@@ -822,70 +989,72 @@ test("WAIT_CALLBACK publishes its own stop kind while the lock is retained", asy
 	assert.deepEqual(deadlineTimers, []);
 });
 
-test("final callback unit waits first and reports exhaustion after callback work settles", async () => {
-	const harness = createSemanticHarness({
-		config: {
-			maxContinue: 2,
-			reasonTypes: ["JOB_DONE", "WAIT_USER", "JOB_BLOCKED", "WAIT_CALLBACK"],
-		},
-	});
-	await startIdle(harness);
-	await harness.openDecision();
-	await settleResponse(harness, harness.answerContinue());
-	harness.streaming = true;
-	await harness.fire("agent_start", { type: "agent_start" });
-	await harness.fire("agent_end", {
-		type: "agent_end",
-		messages: [assistant([{ type: "text", text: "started child" }], "stop")],
-	});
-	harness.streaming = false;
-	await settleOnly(harness);
-	// Second inquiry from the same cycle's idle fence (no fresh lock).
-	const fence = harness.clock.records.findLastIndex(
-		(record) => record.delayMs === 10_000 && !record.cleared,
-	);
-	assert.ok(fence >= 0, "expected a second idle fence in the same cycle");
-	harness.clock.fire(fence);
-	for (let i = 0; i < 50; i += 1) await Promise.resolve();
-	await harness.startDecision();
-	await settleResponse(
-		harness,
-		harness.answerUnlock("Waiting for the child.", "WAIT_CALLBACK"),
-	);
-	assert.equal(harness.snapshotController().attempt, 2);
-	assert.equal(harness.snapshotController().exhausted, true);
-	assert.deepEqual(
-		harness.received.map(
-			(envelope) => envelope.values?.STOP_KIND ?? envelope.name,
-		),
-		["watchdog-continued", "WAIT_CALLBACK"],
-	);
-	harness.runtime.reconcileIdle();
-	await settleOnly(harness);
-	assert.equal(harness.received.length, 2);
+for (const aborted of [false, true])
+	test(`final callback unit ${aborted ? "never reports exhaustion after late abort" : "waits first and reports exhaustion after callback work settles"}`, async () => {
+		const harness = createSemanticHarness({
+			config: {
+				maxContinue: 2,
+				reasonTypes: ["JOB_DONE", "WAIT_USER", "JOB_BLOCKED", "WAIT_CALLBACK"],
+			},
+		});
+		await startIdle(harness);
+		await harness.openDecision();
+		await settleResponse(harness, harness.answerContinue());
+		harness.streaming = true;
+		await harness.fire("agent_start", { type: "agent_start" });
+		await harness.fire("agent_end", {
+			type: "agent_end",
+			messages: [assistant([{ type: "text", text: "started child" }], "stop")],
+		});
+		harness.streaming = false;
+		await settleOnly(harness);
+		// Second inquiry from the same cycle's idle fence (no fresh lock).
+		const fence = harness.clock.records.findLastIndex(
+			(record) => record.delayMs === 10_000 && !record.cleared,
+		);
+		assert.ok(fence >= 0, "expected a second idle fence in the same cycle");
+		harness.clock.fire(fence);
+		for (let i = 0; i < 50; i += 1) await Promise.resolve();
+		await harness.startDecision();
+		await settleResponse(
+			harness,
+			harness.answerUnlock("Waiting for the child.", "WAIT_CALLBACK"),
+		);
+		assert.equal(harness.snapshotController().attempt, 2);
+		assert.equal(harness.snapshotController().exhausted, true);
+		assert.deepEqual(
+			harness.received.map(
+				(envelope) => envelope.values?.STOP_KIND ?? envelope.name,
+			),
+			["watchdog-continued", "WAIT_CALLBACK"],
+		);
+		harness.runtime.reconcileIdle();
+		await settleOnly(harness);
+		assert.equal(harness.received.length, 2);
 
-	// A matching registered wake runs without replenishing, then settles: EXHAUSTED once.
-	await harness.beginVerifiedCallback();
-	assert.equal(harness.snapshotController().attempt, 2);
-	await harness.fire("agent_end", {
-		type: "agent_end",
-		messages: [
-			assistant([{ type: "text", text: "child result read" }], "stop"),
-		],
+		// A matching registered wake runs without replenishing. Only successful
+		// settlement qualifies, even when the last persisted message was successful.
+		await harness.beginVerifiedCallback();
+		assert.equal(harness.snapshotController().attempt, 2);
+		await finishWithSuccessfulMessage(harness, aborted);
+		const expected = ["watchdog-continued", "WAIT_CALLBACK"];
+		if (!aborted) expected.push("EXHAUSTED");
+		const outcomes = () =>
+			harness.received.map(
+				(envelope) => envelope.values?.STOP_KIND ?? envelope.name,
+			);
+		assert.deepEqual(outcomes(), expected);
+		if (aborted) {
+			harness.streaming = true;
+			await harness.fire("agent_start", { type: "agent_start" });
+			await finishWithSuccessfulMessage(harness);
+			assertNoExhaustionNotice(harness);
+		}
+		harness.runtime.reconcileIdle();
+		await settleOnly(harness);
+		assert.deepEqual(outcomes(), expected);
+		assert.equal(harness.controller.snapshot.decisionOpen, false);
 	});
-	harness.streaming = false;
-	await settleOnly(harness);
-	assert.deepEqual(
-		harness.received.map(
-			(envelope) => envelope.values?.STOP_KIND ?? envelope.name,
-		),
-		["watchdog-continued", "WAIT_CALLBACK", "EXHAUSTED"],
-	);
-	harness.runtime.reconcileIdle();
-	await settleOnly(harness);
-	assert.equal(harness.received.length, 3);
-	assert.equal(harness.controller.snapshot.decisionOpen, false);
-});
 
 test("continue shared-fold failure publishes no hook and dispatches no continuation", async () => {
 	const harness = createSemanticHarness({

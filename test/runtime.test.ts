@@ -20,10 +20,13 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import { registerMainAbortUnlock } from "../src/abort-outcome.js";
 import { registerMainUserAutoLock } from "../src/auto-lock.js";
 import {
+	AI_UNLOCK_ENTRY_TYPE,
 	HUMAN_UNLOCK_ENTRY_TYPE,
 	type HumanUnlockEntry,
 	handleUnlock,
 	type MainCommandRuntime,
+	WATCHDOG_STATUS_ENTRY_TYPE,
+	WATCHDOG_STOP_NOTICE_ENTRY_TYPE,
 } from "../src/commands.js";
 import {
 	type ContinueWatchdogConfig,
@@ -60,7 +63,10 @@ import {
 	parseImplicitTaskState,
 } from "../src/implicit-task-state.js";
 import type { JudgeRequest } from "../src/judgment-client.js";
-import type { PrivateDecisionOptions } from "../src/private-decision.js";
+import {
+	type PrivateDecisionOptions,
+	runPrivateDecision,
+} from "../src/private-decision.js";
 import {
 	type DomainFence,
 	type DomainSnapshot,
@@ -3214,8 +3220,7 @@ test("continuation budget exhaustion publishes a truthful locked pause without m
 			},
 		}),
 	);
-	harness.streaming = true;
-	await harness.fire("agent_start", { type: "agent_start" });
+	await observeContinuationStart(harness);
 	harness.streaming = false;
 	await settleOnly(harness);
 	assert.equal(harness.controller.snapshot.exhausted, true);
@@ -3339,10 +3344,7 @@ async function settleResponse(
 
 async function exhaustAfterOneContinue(harness: Harness): Promise<void> {
 	await startIdle(harness);
-	await harness.openDecision();
-	await settleResponse(harness, harness.answerContinue());
-	harness.streaming = true;
-	await harness.fire("agent_start", { type: "agent_start" });
+	await startAcceptedContinuation(harness);
 	harness.streaming = false;
 	await settleOnly(harness);
 }
@@ -3353,6 +3355,13 @@ async function startAcceptedContinuation(
 ): Promise<SentMessage> {
 	await harness.openDecision();
 	await settleResponse(harness, harness.answerContinue());
+	return observeContinuationStart(harness, confirmStart);
+}
+
+async function observeContinuationStart(
+	harness: Harness,
+	confirmStart = true,
+): Promise<SentMessage> {
 	const fold = harness.sent.at(-1);
 	assert.equal(fold?.message.customType, DECISION_FOLD_MESSAGE_TYPE);
 	assert.equal(
@@ -5923,6 +5932,27 @@ async function pauseAtPrivateRetry(harness: Harness, terminal: DriverReply) {
 	return release;
 }
 
+function terminalFailureRecords(harness: Harness): string[] {
+	return harness.entries.flatMap(({ type, data }) => {
+		const entry = data as {
+			kind?: string;
+			message?: string;
+			reasonType?: string;
+			effect?: string;
+			reason?: string;
+		};
+		if (type === WATCHDOG_STATUS_ENTRY_TYPE && entry.kind === "decision-failed")
+			return [entry.message ?? ""];
+		if (
+			type === AI_UNLOCK_ENTRY_TYPE &&
+			entry.reasonType === "WATCHDOG_RECOVERY" &&
+			entry.effect === "paused-unlocked"
+		)
+			return [entry.reason ?? ""];
+		return [];
+	});
+}
+
 test("private provider retry stays provisional until the watchdog handoff", async (t) => {
 	const dir = await mkdtemp(
 		join(
@@ -5969,17 +5999,18 @@ test("private provider retry stays provisional until the watchdog handoff", asyn
 		if (recovers) {
 			assert.equal(audits.length, 1);
 			assert.equal(failures.length, 0);
+			assert.deepEqual(terminalFailureRecords(harness), []);
 			assert.deepEqual(harness.notifications, []);
 			assert.equal(harness.controller.snapshot.attempt, 1);
 			assert.equal(harness.triggeredTurns, 1);
 		} else {
 			assert.equal(audits.length, 0);
 			assert.equal(failures.length, 1);
-			assert.equal(harness.notifications.length, 1);
+			assert.deepEqual(harness.notifications, []);
+			const notices = terminalFailureRecords(harness);
+			assert.equal(notices.length, 1);
 			assert.ok(
-				harness.notifications[0]?.message.endsWith(
-					`Private session JSONL retained: ${sessionFile}`,
-				),
+				notices[0]?.endsWith(`Private session JSONL retained: ${sessionFile}`),
 			);
 			assert.equal(harness.controller.snapshot.attempt, 0);
 			assert.equal(harness.triggeredTurns, 0);
@@ -6035,18 +6066,17 @@ test("private terminal provider error discloses the verified retained session pa
 		(await harness.privateDriver.current?.result)?.kind,
 		"execution-error",
 	);
-	assert.equal(harness.notifications.length, 1);
-	const notice = harness.notifications[0];
-	assert.equal(notice?.level, "warning");
-	assert.match(
-		notice?.message ?? "",
-		new RegExp(
-			`^Continue watchdog failed: the private decision inquiry ended in an execution error\\.\\nPrivate session JSONL retained: ${sessionFile}$`,
-		),
+	assert.deepEqual(harness.notifications, []);
+	const notices = terminalFailureRecords(harness);
+	assert.equal(notices.length, 1);
+	assert.match(notices[0] ?? "", /Last failure: private-execution/);
+	assert.ok(
+		notices[0]?.endsWith(`Private session JSONL retained: ${sessionFile}`),
 	);
-	assert.equal(notice?.message.includes("RAW_PROVIDER_BODY"), false);
+	assert.doesNotMatch(notices[0] ?? "", /RAW_PROVIDER_BODY/);
+	assert.ok(!JSON.stringify(harness.sent).includes(sessionFile));
 	await settleOnly(harness);
-	assert.equal(harness.notifications.length, 1);
+	assert.deepEqual(terminalFailureRecords(harness), notices);
 	assert.equal(harness.controller.snapshot.locked, false);
 });
 
@@ -6059,12 +6089,66 @@ test("private execution error before any session reports no retained evidence", 
 		(await harness.privateDriver.current?.result)?.kind,
 		"execution-error",
 	);
-	assert.equal(harness.notifications.length, 1);
+	assert.deepEqual(harness.notifications, []);
+	const notices = terminalFailureRecords(harness);
+	assert.equal(notices.length, 1);
 	assert.match(
-		harness.notifications[0]?.message ?? "",
-		/No private session was created\./,
+		notices[0] ?? "",
+		/No private session was created; nothing was retained\./,
 	);
 });
+
+for (const forkCreated of [false, true]) {
+	test(`private setup failure ${forkCreated ? "after fork creation retains the exact locator" : "before fork creation reports no session"}`, async (t) => {
+		const dir = await mkdtemp(join(tmpdir(), "watchdog-setup-evidence-"));
+		t.after(() => rm(dir, { recursive: true, force: true }));
+		const sessionFile = join(dir, "private-fork.jsonl");
+		const harness = createHarness({
+			executePrivateDecision: (options) =>
+				runPrivateDecision({
+					...options,
+					runtime: {
+						...options.runtime,
+						async fork() {
+							if (!forkCreated) throw new Error("RAW_SETUP_DETAIL");
+							await writeFile(sessionFile, "{}", { mode: 0o600 });
+							throw Object.assign(new Error("RAW_SETUP_DETAIL"), {
+								name: "WatchdogForkSetupError",
+								sessionFile,
+							});
+						},
+					},
+				}),
+		});
+		await startIdle(harness);
+		await harness.openDecision({ start: false });
+		await waitFor(() => !harness.controller.snapshot.locked, "setup paused");
+		await settleOnly(harness);
+		const notices = harness.entries.filter(
+			(entry) => entry.type === AI_UNLOCK_ENTRY_TYPE,
+		);
+		assert.equal(notices.length, 1);
+		const data = notices[0]?.data as { reason: string; effect: string };
+		assert.equal(data.effect, "paused-unlocked");
+		assert.ok(
+			data.reason.endsWith(
+				forkCreated
+					? `Private session JSONL retained: ${sessionFile}`
+					: "No private session was created; nothing was retained.",
+			),
+			data.reason,
+		);
+		assert.doesNotMatch(JSON.stringify(harness.entries), /RAW_SETUP_DETAIL/);
+		assert.ok(!JSON.stringify(harness.sent).includes(sessionFile));
+		assert.ok(
+			!harness.entries.some(
+				({ type }) => type === "pi-continue-watchdog:private-decision",
+			),
+		);
+		assert.equal(harness.controller.snapshot.attempt, 0);
+		assert.equal(harness.triggeredTurns, 0);
+	});
+}
 
 test("private execution error with unverifiable evidence reports the bounded reason", async (t) => {
 	const dir = await mkdtemp("/var/tmp/watchdog-evidence-");
@@ -6078,15 +6162,17 @@ test("private execution error with unverifiable evidence reports the bounded rea
 		(await harness.privateDriver.current?.result)?.kind,
 		"execution-error",
 	);
-	assert.equal(harness.notifications.length, 1);
+	assert.deepEqual(harness.notifications, []);
+	const notices = terminalFailureRecords(harness);
+	assert.equal(notices.length, 1);
 	assert.match(
-		harness.notifications[0]?.message ?? "",
+		notices[0] ?? "",
 		/Private session evidence unavailable \(missing\)\./,
 	);
-	assert.equal(harness.notifications[0]?.message.includes(missing), false);
+	assert.ok(!notices[0]?.includes(missing));
 });
 
-test("private decision-failed appends the retained session path to its one warning", async (t) => {
+test("private decision-failed appends the retained session path to its one durable outcome", async (t) => {
 	const dir = await mkdtemp("/var/tmp/watchdog-evidence-");
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const sessionFile = join(dir, "child-session.jsonl");
@@ -6102,16 +6188,16 @@ test("private decision-failed appends the retained session path to its one warni
 		(await harness.privateDriver.current?.result)?.kind,
 		"decision-failed",
 	);
-	assert.equal(harness.notifications.length, 1);
-	const notice = harness.notifications[0];
-	assert.equal(notice?.level, "warning");
-	assert.match(notice?.message ?? "", /decision failed after 3 attempts/);
-	assert.match(
-		notice?.message ?? "",
-		new RegExp(`\\nPrivate session JSONL retained: ${sessionFile}$`),
+	assert.deepEqual(harness.notifications, []);
+	const notices = terminalFailureRecords(harness);
+	assert.equal(notices.length, 1);
+	assert.match(notices[0] ?? "", /^Paused · locked · /);
+	assert.ok(
+		notices[0]?.endsWith(`Private session JSONL retained: ${sessionFile}`),
 	);
+	assert.ok(!JSON.stringify(harness.sent).includes(sessionFile));
 	await settleOnly(harness);
-	assert.equal(harness.notifications.length, 1);
+	assert.deepEqual(terminalFailureRecords(harness), notices);
 	assert.equal(harness.privateDriver.children.length, 1);
 });
 
@@ -6169,22 +6255,23 @@ test("failed reconsideration discloses the same single child's session", async (
 	assert.equal(harness.controller.snapshot.decisionFailed, true);
 	assert.equal(harness.privateDriver.children.length, 1);
 	assert.equal(harness.privateDriver.children[0]?.prompts.length, 4);
-	assert.equal(harness.notifications.length, 1);
-	assert.match(
-		harness.notifications[0]?.message ?? "",
-		new RegExp(`\\nPrivate session JSONL retained: ${sessionFile}$`),
+	assert.deepEqual(harness.notifications, []);
+	const notices = terminalFailureRecords(harness);
+	assert.equal(notices.length, 1);
+	assert.ok(
+		notices[0]?.endsWith(`Private session JSONL retained: ${sessionFile}`),
 	);
 });
 
-test("a session notice that cannot notify still completes failure recovery", async (t) => {
+test("an unwritable durable session notice does not prevent failure cleanup", async (t) => {
 	const dir = await mkdtemp("/var/tmp/watchdog-evidence-");
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const sessionFile = join(dir, "child-session.jsonl");
 	await writeFile(sessionFile, "{}", { mode: 0o600 });
 	const harness = createHarness({
 		privateSessionFile: sessionFile,
-		onNotify: () => {
-			throw new Error("notify exploded");
+		onAppend: (type) => {
+			if (type === AI_UNLOCK_ENTRY_TYPE) throw new Error("append failed");
 		},
 	});
 	await startIdle(harness);
@@ -6402,8 +6489,7 @@ test("continued settle rearms the fixed delay once and exhausts at max", async (
 	await settleResponse(harness, harness.answerContinue());
 	// The accepted continuation itself is intermediate; exhaustion is observed
 	// when that continuation turn reaches its authoritative settled boundary.
-	harness.streaming = true;
-	await harness.fire("agent_start", { type: "agent_start" });
+	await observeContinuationStart(harness);
 	harness.streaming = false;
 	await settleOnly(harness);
 
@@ -6414,7 +6500,22 @@ test("continued settle rearms the fixed delay once and exhausts at max", async (
 		(entry) => entry.message.customType === "pi-continue-watchdog:event",
 	);
 	assert.equal(exhaustedEvents.length, 1);
-	assert.equal(exhaustedEvents[0]?.message.display, true);
+	assert.equal(exhaustedEvents[0]?.message.display, false);
+	assert.deepEqual(
+		harness.entries.filter(
+			(entry) => entry.type === WATCHDOG_STOP_NOTICE_ENTRY_TYPE,
+		),
+		[
+			{
+				type: WATCHDOG_STOP_NOTICE_ENTRY_TYPE,
+				data: {
+					kind: "exhausted",
+					locked: true,
+					reason: "Send a fresh request to resume.",
+				},
+			},
+		],
+	);
 	assert.match(
 		exhaustedEvents[0]?.message.content ?? "",
 		/Continue watchdog exhausted · /,
@@ -6692,8 +6793,7 @@ test("terminal publication requires receipts and recovers without model work or 
 			} else {
 				// Exhaustion arrives after the final continuation settles.
 				await settleResponse(harness, harness.answerContinue());
-				harness.streaming = true;
-				await harness.fire("agent_start", { type: "agent_start" });
+				await observeContinuationStart(harness);
 				harness.streaming = false;
 				await settleOnly(harness);
 			}
@@ -6907,7 +7007,7 @@ test("invalid private decisions correct after settled response and third failure
 		harness.sent.at(-1)?.message.customType,
 		DECISION_FOLD_MESSAGE_TYPE,
 	);
-	assert.equal(harness.sent.at(-1)?.message.display, true);
+	assert.equal(harness.sent.at(-1)?.message.display, false);
 	assert.match(
 		harness.sent.at(-1)?.message.content ?? "",
 		/Continue watchdog decision failed/,
@@ -6930,11 +7030,9 @@ test("invalid private decisions correct after settled response and third failure
 		harness.sent.at(-1)?.message.content.includes("private invalid body"),
 		false,
 	);
-	assert.match(
-		harness.notifications.at(-1)?.message ?? "",
-		/decision failed after 3 attempts/,
-	);
-	assert.equal(harness.notifications.at(-1)?.level, "warning");
+	assert.deepEqual(harness.notifications, []);
+	assert.equal(terminalFailureRecords(harness).length, 1);
+	assert.match(terminalFailureRecords(harness)[0] ?? "", /^Paused · locked · /);
 	await settleOnly(harness);
 	assert.equal(harness.privateDriver.children[0]?.prompts.length, 3);
 });
@@ -7218,11 +7316,13 @@ test("three normally settled private responses without writes fail once, no four
 		"{}",
 		"{}",
 	]);
-	assert.equal(harness.notifications.length, 1);
+	assert.deepEqual(harness.notifications, []);
+	const notices = terminalFailureRecords(harness);
+	assert.equal(notices.length, 1);
 	await settleOnly(harness);
 	await settleOnly(harness);
 	assert.equal(harness.privateDriver.children[0]?.prompts.length, 3);
-	assert.equal(harness.notifications.length, 1);
+	assert.deepEqual(terminalFailureRecords(harness), notices);
 });
 
 test("domain activity cancels submitted private child without parent assistant residue", async () => {
@@ -8766,6 +8866,11 @@ test("runtime live-state report rejection fails closed without domain uncertaint
 	assert.equal(harness.controller.snapshot.decisionOpen, false);
 	assert.equal(fence.domain.snapshot.allIdle, true);
 	assert.deepEqual(fence.reportedIdle, [false]);
+	assert.ok(
+		!harness.entries.some(
+			(entry) => entry.type === WATCHDOG_STOP_NOTICE_ENTRY_TYPE,
+		),
+	);
 });
 
 for (const code of [
@@ -8787,8 +8892,153 @@ for (const code of [
 		await startIdle(harness);
 		assert.equal(fatal.errors.length, 1);
 		assert.equal((fatal.errors[0] as ProcessDomainFatalError).code, code);
+		assert.ok(
+			!harness.entries.some(
+				(entry) => entry.type === WATCHDOG_STOP_NOTICE_ENTRY_TYPE,
+			),
+		);
 		harness.runtime.reconcileIdle();
 		assert.equal(harness.clock.records.length, 0);
+	});
+}
+
+test("definitive runtime coordination disablement persists one safe outcome", async () => {
+	const fence = createFenceHarness();
+	let rejectConfirmation = false;
+	const domain: ProcessDomainCoordinator = {
+		...fence.domain,
+		confirm(value) {
+			if (rejectConfirmation) throw new Error("PRIVATE_COORDINATOR_DETAIL");
+			return fence.domain.confirm(value);
+		},
+	};
+	const hooks: string[] = [];
+	const harness = createHarness({
+		processDomain: domain,
+		onHook: (name) => hooks.push(name),
+	});
+	await startIdle(harness);
+	await harness.openDecision();
+	rejectConfirmation = true;
+	await settleResponse(harness, harness.answerContinue());
+	await settleOnly(harness);
+	const entries = harness.entries.filter(
+		(e) => e.type === WATCHDOG_STOP_NOTICE_ENTRY_TYPE,
+	);
+	assert.deepEqual(entries, [
+		{
+			type: WATCHDOG_STOP_NOTICE_ENTRY_TYPE,
+			data: {
+				kind: "disabled",
+				locked: true,
+				reason:
+					"The watchdog could not verify process coordination. Automatic continuation is unavailable.",
+			},
+		},
+	]);
+	assert.equal(harness.runtime.isCurrentMain(), false);
+	assert.equal(harness.controller.snapshot.attempt, 0);
+	assert.equal(harness.triggeredTurns, 0);
+	assert.deepEqual(hooks, []);
+	assert.doesNotMatch(
+		JSON.stringify(harness.entries),
+		/PRIVATE_COORDINATOR_DETAIL/,
+	);
+});
+
+test("coordination failure after losing the owning attachment writes no disablement record", async () => {
+	const fence = createFenceHarness();
+	let revoke: (() => void) | undefined;
+	const domain: ProcessDomainCoordinator = {
+		...fence.domain,
+		confirm(value) {
+			if (revoke !== undefined) {
+				const demote = revoke;
+				revoke = undefined;
+				demote();
+				throw new Error("stale confirmation");
+			}
+			return fence.domain.confirm(value);
+		},
+	};
+	const harness = createHarness({ processDomain: domain, hasUI: false });
+	await startIdle(harness);
+	await harness.openDecision();
+	revoke = () => {
+		harness.hub.bind({
+			instance: createHubAttachmentInstance(),
+			sessionId: "replacement",
+			hasUI: true,
+			initialBusy: false,
+		});
+	};
+	await settleResponse(harness, harness.answerContinue());
+	assert.equal(harness.runtime.isCurrentMain(), false);
+	assert.equal(harness.triggeredTurns, 0);
+	assert.ok(
+		!harness.entries.some((e) => e.type === WATCHDOG_STOP_NOTICE_ENTRY_TYPE),
+	);
+});
+
+for (const replacement of ["claim", "branch leaf", "lock cycle"] as const) {
+	test(`awaited coordination rejection cannot write a disablement notice for a replacement ${replacement}`, async () => {
+		const fence = createFenceHarness();
+		let defer = false;
+		let rejectConfirmation: ((error: Error) => void) | undefined;
+		const domain: ProcessDomainCoordinator = {
+			...fence.domain,
+			confirm(value) {
+				if (!defer) return fence.domain.confirm(value);
+				defer = false;
+				return new Promise<boolean>((_resolve, reject) => {
+					rejectConfirmation = reject;
+				});
+			},
+		};
+		const instance = createHubAttachmentInstance();
+		const harness = createHarness({
+			processDomain: domain,
+			hasUI: false,
+			attachmentInstance: instance,
+		});
+		await startIdle(harness);
+		await harness.openDecision();
+		defer = true;
+		const settling = settleResponse(harness, harness.answerContinue());
+		await waitFor(() => rejectConfirmation !== undefined, "confirm in flight");
+		if (replacement === "claim") {
+			const usurper = harness.hub.bind({
+				instance: createHubAttachmentInstance(),
+				sessionId: "replacement",
+				hasUI: true,
+			});
+			assert.equal(harness.runtime.isCurrentMain(), false);
+			harness.hub.detach(usurper.attachment);
+			const original = harness.hub.bind({
+				instance,
+				sessionId: "main",
+				hasUI: false,
+			});
+			harness.hub.reclaimMain(original.attachment);
+		} else if (replacement === "branch leaf") {
+			harness.branch.push({ id: "other-leaf", type: "custom" });
+		} else {
+			harness.runtime.restartLockCycle();
+		}
+		assert.equal(harness.runtime.isCurrentMain(), true);
+		assert.ok(rejectConfirmation);
+		rejectConfirmation(new Error("RAW_REJECTED_CONFIRMATION"));
+		await settling;
+		await settleOnly(harness);
+		assert.equal(harness.runtime.isCurrentMain(), false, "still fail closed");
+		assert.equal(harness.triggeredTurns, 0);
+		assert.ok(
+			!harness.entries.some((e) => e.type === WATCHDOG_STOP_NOTICE_ENTRY_TYPE),
+		);
+		assert.doesNotMatch(
+			JSON.stringify(harness.entries),
+			/RAW_REJECTED_CONFIRMATION/,
+		);
 	});
 }
 

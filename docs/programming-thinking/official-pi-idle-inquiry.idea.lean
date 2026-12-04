@@ -878,6 +878,38 @@ def tick (s : RuntimeState) : RuntimeState :=
 def exhaustionEligible (s : RuntimeState) : Bool :=
   s.locked && aggregateIdle s && !s.callbackSuspended && s.maxContinue ≤ s.attempt
 
+inductive ExhaustionPublication where
+  | awaitingReceipt | recorded | emitted
+  deriving DecidableEq
+
+def confirmExhaustionReceipt (p : ExhaustionPublication) (confirmed : Bool) : ExhaustionPublication :=
+  if p = .awaitingReceipt ∧ confirmed = true then .recorded else p
+
+def publishExhaustionHook (p : ExhaustionPublication) (sameCycle eligible : Bool) :
+    ExhaustionPublication × Bool :=
+  if p = .recorded ∧ sameCycle = true ∧ eligible = true then (.emitted, true) else (p, false)
+
+def ExhaustionPublicationSafety : Prop :=
+  (∀ sameCycle eligible, publishExhaustionHook .awaitingReceipt sameCycle eligible =
+    (.awaitingReceipt, false)) ∧
+  (∀ p eligible, publishExhaustionHook p false eligible = (p, false)) ∧
+  (∀ p, publishExhaustionHook p true false = (p, false)) ∧
+  (∀ sameCycle eligible,
+    publishExhaustionHook (confirmExhaustionReceipt .emitted true) sameCycle eligible =
+      (.emitted, false)) ∧
+  publishExhaustionHook (confirmExhaustionReceipt .awaitingReceipt true) true true = (.emitted, true)
+
+theorem exhaustion_publication_is_safe : ExhaustionPublicationSafety := by
+  refine ⟨?_, ?_, ?_, ?_, rfl⟩
+  · intro sameCycle eligible
+    simp [publishExhaustionHook]
+  · intro p eligible
+    simp [publishExhaustionHook]
+  · intro p
+    simp [publishExhaustionHook]
+  · intro sameCycle eligible
+    simp [confirmExhaustionReceipt, publishExhaustionHook]
+
 def cancelDecision (s : RuntimeState) : RuntimeState :=
   { s with decisionOpen := false, fenceRemaining := none }
 
@@ -1357,6 +1389,7 @@ def ProcessSafety : Prop :=
   (∀ current p s, p.receipt ≠ .absent → reconcileReceipt current p s = (p, s)) ∧
   (∀ s, s.callbackSuspended = true → eligible s = false ∧ exhaustionEligible s = false) ∧
   (∀ o s p, p.receipt ≠ .confirmed → (commitTerminal o s p).mainWorkRequested = false) ∧
+  ExhaustionPublicationSafety ∧
   PresentationSafety ∧
   (∀ entries, (recoverHistory entries).activeChild = none ∧
     (recoverHistory entries).resultAuthority = none ∧ (recoverHistory entries).locked = false)
@@ -1365,7 +1398,8 @@ theorem process_is_correct : ProcessSafety := by
   exact ⟨attempt_is_safe, inquiry_is_safe, private_execution_is_safe,
     stale_terminal_has_no_effect, duplicate_terminal_has_no_effect, commit_budget_is_bounded,
     confirmed_or_unknown_receipt_never_refunds, callback_suspension_blocks_inquiry_and_exhaustion,
-    unconfirmed_receipt_cannot_start_main_work, presentation_is_correct,
+    unconfirmed_receipt_cannot_start_main_work, exhaustion_publication_is_safe,
+    presentation_is_correct,
     fun _ => ⟨rfl, rfl, rfl⟩⟩
 
 end OfficialPiIdleInquiry

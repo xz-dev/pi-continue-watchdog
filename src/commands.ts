@@ -78,6 +78,15 @@ export interface WatchdogStatusEntry {
 	readonly message: string;
 }
 
+export const WATCHDOG_STOP_NOTICE_ENTRY_TYPE =
+	"pi-continue-watchdog:stop-notice";
+
+export interface WatchdogStopNoticeEntry {
+	readonly kind: "exhausted" | "disabled";
+	readonly locked: boolean;
+	readonly reason: string;
+}
+
 /** Persisted custom-entry type for human-visible unlock reasons. */
 export const HUMAN_UNLOCK_ENTRY_TYPE = "pi-continue-watchdog:unlock";
 
@@ -340,6 +349,45 @@ export function createWatchdogStatusEntryRenderer(): EntryRenderer<WatchdogStatu
 	};
 }
 
+function stopNoticeText(
+	data: unknown,
+): { title: string; detail: string } | null {
+	if (typeof data !== "object" || data === null) return null;
+	const notice = data as Partial<WatchdogStopNoticeEntry>;
+	if (
+		(notice.kind !== "exhausted" && notice.kind !== "disabled") ||
+		typeof notice.locked !== "boolean" ||
+		typeof notice.reason !== "string" ||
+		notice.reason.trim().length === 0
+	)
+		return null;
+	const title =
+		notice.kind === "exhausted"
+			? "Continue watchdog · Continuation limit reached"
+			: "Continue watchdog · Disabled";
+	const lock = notice.locked ? "locked" : "unlocked";
+	return {
+		title,
+		detail: `${notice.kind === "exhausted" ? "paused · " : ""}${lock} · ${sanitizeTuiText(notice.reason)}`,
+	};
+}
+
+export function createWatchdogStopNoticeEntryRenderer(): EntryRenderer<WatchdogStopNoticeEntry> {
+	return (entry, _options, theme) => {
+		const text = stopNoticeText(entry.data);
+		if (text === null) return undefined;
+		const box = new Box(1, 1, (line) => theme.bg("toolErrorBg", line));
+		box.addChild(
+			new Text(
+				`${theme.fg("warning", text.title)}\n${theme.fg("toolOutput", text.detail)}`,
+				0,
+				0,
+			),
+		);
+		return box;
+	};
+}
+
 export function createContinueEntryRenderer(): EntryRenderer<ContinueEntry> {
 	return (entry, _options, theme) => {
 		const reasonType = sanitizeTuiText(String(entry.data?.reasonType ?? ""));
@@ -492,11 +540,13 @@ const TIMELINE_TYPES = new Set([
 	HUMAN_UNLOCK_ENTRY_TYPE,
 	AI_UNLOCK_ENTRY_TYPE,
 	WATCHDOG_STATUS_ENTRY_TYPE,
+	WATCHDOG_STOP_NOTICE_ENTRY_TYPE,
 ]);
 
 type TimelineBranchEntry = {
 	readonly type: string;
 	readonly customType?: string;
+	readonly display?: boolean;
 	readonly content?: unknown;
 	readonly data?: unknown;
 	readonly details?: unknown;
@@ -525,7 +575,12 @@ function timelineLine(entry: TimelineBranchEntry): string | null {
 				: entry.customType === WATCHDOG_EVENT_MESSAGE_TYPE
 					? parseWatchdogEvent(entry.details)
 					: undefined;
-		if (event === undefined) return null;
+		if (
+			event === undefined ||
+			(entry.display === false &&
+				(event.kind === "exhausted" || event.kind === "decision-failed"))
+		)
+			return null;
 		const content = timelineMessageText(entry.content);
 		return content.length === 0 ? null : content;
 	}
@@ -536,6 +591,10 @@ function timelineLine(entry: TimelineBranchEntry): string | null {
 		return `manual lock · ${String(data?.timestamp ?? entry.timestamp)}`;
 	if (entry.customType === WATCHDOG_STATUS_ENTRY_TYPE)
 		return `${String(data?.kind ?? "status")} · ${String(data?.message ?? "")}`;
+	if (entry.customType === WATCHDOG_STOP_NOTICE_ENTRY_TYPE) {
+		const notice = stopNoticeText(entry.data);
+		return notice === null ? null : `${notice.title} · ${notice.detail}`;
+	}
 	if (entry.customType === CONTINUE_ENTRY_TYPE)
 		return `continue · ${String(data?.reasonType ?? "")}${data?.reason ? ` · ${String(data.reason)}` : ""}`;
 	if (entry.customType === WAIT_ENTRY_TYPE)
@@ -821,6 +880,10 @@ export function createMainCommands(
 	pi.registerEntryRenderer<WatchdogStatusEntry>(
 		WATCHDOG_STATUS_ENTRY_TYPE,
 		createWatchdogStatusEntryRenderer(),
+	);
+	pi.registerEntryRenderer<WatchdogStopNoticeEntry>(
+		WATCHDOG_STOP_NOTICE_ENTRY_TYPE,
+		createWatchdogStopNoticeEntryRenderer(),
 	);
 	pi.registerEntryRenderer<ContinueEntry>(
 		CONTINUE_ENTRY_TYPE,

@@ -3555,6 +3555,9 @@ if (action === "view" && rest[0] === "--json") {
 				reason: callback ? callbackReason : "Complete the requested check.",
 			},
 			{ kind: "text", text: "Final ordinary work completed." },
+			...(callback
+				? []
+				: [{ kind: "text" as const, text: "Background result processed." }]),
 		]);
 		const manager = SessionManager.create(
 			fixture.cwd,
@@ -3661,6 +3664,60 @@ if (action === "view" && rest[0] === "--json") {
 					).length,
 				2,
 			);
+			const stopNotices = (sm: SessionManager) =>
+				sm
+					.getBranch()
+					.filter(
+						(entry) =>
+							entry.type === "custom" &&
+							entry.customType === "pi-continue-watchdog:stop-notice",
+					);
+			const initialNotices = stopNotices(manager);
+			assert.equal(initialNotices.length, 1);
+			const recorded = initialNotices[0];
+			assert.ok(recorded?.type === "custom");
+			assert.deepEqual(recorded.data, {
+				kind: "exhausted",
+				locked: true,
+				reason: "Send a fresh request to resume.",
+			});
+			if (!callback) {
+				await session.sendCustomMessage(
+					{
+						customType: "packed-background-callback",
+						content: "Background task result arrived.",
+						display: false,
+					},
+					{ triggerTurn: true },
+				);
+				await waitForSessionIdle(
+					session,
+					30_000,
+					"same-cycle background callback",
+				);
+				assert.equal(requests.length, 4);
+				const callbackBody = JSON.stringify(requests[3].messages);
+				assert.match(callbackBody, /Background task result arrived/);
+				assert.match(callbackBody, /Continue watchdog exhausted/);
+				assert.doesNotMatch(
+					callbackBody,
+					/Send a fresh request to resume|pi-continue-watchdog:stop-notice/,
+				);
+				assert.deepEqual(stopNotices(manager), initialNotices);
+				assert.equal(
+					(await readProbeEnvelopes(fixture.probeOut ?? "")).filter(
+						(entry) =>
+							entry.name === "user-ready" &&
+							(entry.values as { STOP_KIND?: string })?.STOP_KIND ===
+								"EXHAUSTED",
+					).length,
+					1,
+				);
+				const file = manager.getSessionFile();
+				assert.ok(file);
+				const reopened = SessionManager.open(file);
+				assert.deepEqual(stopNotices(reopened), initialNotices);
+			}
 		} finally {
 			await shutdownSession(session);
 		}

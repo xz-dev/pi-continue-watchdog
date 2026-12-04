@@ -186,6 +186,7 @@ test("actual main user message_start locks without a command notification", () =
 	]);
 	assert.deepEqual(harness.entryRendererTypes, [
 		"pi-continue-watchdog:status",
+		"pi-continue-watchdog:stop-notice",
 		"pi-continue-watchdog:continue",
 		"pi-continue-watchdog:wait",
 		"pi-continue-watchdog:unlock",
