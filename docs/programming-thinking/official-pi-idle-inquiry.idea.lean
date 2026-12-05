@@ -531,6 +531,8 @@ theorem invalid_responses_exhaust_exact_allowance (source : Source) (policy : Po
           unfold responseRequests formatCharges at next
           exact ⟨next.1, by omega, by omega, by omega⟩
 
+-- Continue starts result-only: no evidence budget is spent, so the shared
+-- post-evidence finalization window cannot add requests to either inquiry.
 -- One initial unlock may receive review; one challenge consumes a separate three-response inquiry.
 inductive Review where
   | disabled

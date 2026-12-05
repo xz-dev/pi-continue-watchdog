@@ -53,7 +53,7 @@
     "typebox": "*"
   },
   "dependencies": {
-    "pi-extension-utils": "git+https://github.com/xz-dev/pi-extension-utils.git#7c8ff2e2184d51c556815394549d433754d10eba",
+    "pi-extension-utils": "git+https://github.com/xz-dev/pi-extension-utils.git#01e68288f556c0b2aabe2e0a3832a4c162985f9e",
     "private-inquiry-subagents-runtime": "git+https://github.com/nicobailon/pi-subagents.git#312082429bda07714fe0fe7729fe8d4935de4c5a"
   },
   "devDependencies": {
@@ -67,7 +67,7 @@
     "typescript": "^7.0.2"
   },
   "allowScripts": {
-    "github:xz-dev/pi-extension-utils#7c8ff2e2184d51c556815394549d433754d10eba": true
+    "github:xz-dev/pi-extension-utils#01e68288f556c0b2aabe2e0a3832a4c162985f9e": true
   },
   "trustedDependencies": [
     "pi-extension-utils"

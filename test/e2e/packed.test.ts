@@ -2452,6 +2452,16 @@ test("packed invalid decisions correct twice then decision-fail", {
 
 		const decisionRequests = requests.filter((r) => isDecisionRequest(r));
 		assert.equal(decisionRequests.length, 3);
+		assert.match(
+			JSON.stringify(decisionRequests[0]?.messages),
+			/<watchdog_result_file>/,
+		);
+		for (const request of decisionRequests) {
+			assert.doesNotMatch(
+				JSON.stringify(request.messages),
+				/evidence allowance is exhausted/,
+			);
+		}
 		await waitForReady(fixture, "DECISION_FAILED");
 		const envelopes = await readProbeEnvelopes(fixture.probeOut ?? "");
 		assert.ok(
