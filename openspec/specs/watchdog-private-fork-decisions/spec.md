@@ -195,3 +195,10 @@ The parent SHALL receive only a terminal validated decision or a typed terminal 
 #### Scenario: Private retries completed successfully
 - **WHEN** a decision required local corrections before final acceptance
 - **THEN** the main conversation contains only the accepted outcome permitted by existing publication rules, not the private retry exchanges
+
+### Requirement: A result-only Continue decision cannot exhaust an evidence allowance
+The private Continue decision SHALL start with only its designated result action. The absence of evidence tools SHALL NOT open the post-evidence finalization window.
+
+#### Scenario: A result-only model begins its private decision
+- **WHEN** the owned decision issues its initial request
+- **THEN** it explicitly asks for the designated result file and does not expose any evidence helpers or start a finalization window.
