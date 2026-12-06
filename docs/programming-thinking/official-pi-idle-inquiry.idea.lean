@@ -32,6 +32,31 @@ def validVerdict (policy : Policy) (v : Verdict) : Bool :=
 def isCallback (v : Verdict) : Bool :=
   v.action == .unlock && v.reasonType.toUpper == "WAIT_CALLBACK"
 
+-- Normative decision guidance. The model assesses the report and its evidence;
+-- the host does not parse the reason or enforce this classification.
+inductive ReportedPrerequisite where
+  | noneReported
+  | resolved (evidence : String)
+  | unresolved (prerequisite : String)
+  deriving DecidableEq, Repr
+
+inductive RepeatedActionGuidance where
+  | unchanged
+  | citeResolution (evidence : String)
+  | chooseOtherActionOrNamePrerequisite (prerequisite : String)
+  deriving DecidableEq, Repr
+
+def repeatedActionGuidance : ReportedPrerequisite → RepeatedActionGuidance
+  | .noneReported => .unchanged
+  | .resolved evidence => .citeResolution evidence
+  | .unresolved prerequisite => .chooseOtherActionOrNamePrerequisite prerequisite
+
+theorem repeated_action_guidance_keeps_evidence_and_prerequisite (evidence prerequisite : String) :
+    repeatedActionGuidance (.resolved evidence) = .citeResolution evidence ∧
+    repeatedActionGuidance (.unresolved prerequisite) = .chooseOtherActionOrNamePrerequisite prerequisite ∧
+    repeatedActionGuidance .noneReported = .unchanged := by
+  exact ⟨rfl, rfl, rfl⟩
+
 -- Captured effective source and host observations fence owner, ancestry, model and external activity.
 structure Source where
   owner : Nat
@@ -1418,4 +1443,5 @@ def main : IO Unit := do
     (OfficialPiIdleInquiry.preemptOnMessageStart
       (OfficialPiIdleInquiry.classifyMessageStart true true true true) parent)
   IO.println s!"Presentation-only row keeps both ownership handlers inert: {decide (blank = parent)}"
+  IO.println s!"Reported prerequisite guidance: {repr (OfficialPiIdleInquiry.repeatedActionGuidance (.unresolved "fresh user apply invocation"))}"
   IO.println "process_is_correct: modeled one-response/write join, three/six bounds, same-child correction and one reconsideration, terminal-only handoff, one bounded human-only failure notice naming the exact fork's session file, source guards, shared budget, receipt uncertainty, callback suspension, presentation-only ownership, history-only recovery. Host/provider boundary observations and eventual return are assumptions; no LLM-quality, hardware, or final-wire claim."

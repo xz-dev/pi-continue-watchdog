@@ -31,6 +31,16 @@ test("file decision guidance preserves scope and delivery rules without a result
 	assert.match(prompt, /a suggested future workflow step/);
 	assert.match(
 		prompt,
+		/reconcile that prerequisite before directing the same action again/,
+	);
+	assert.match(prompt, /cite the applicable instruction or observed result/);
+	assert.match(
+		prompt,
+		/Never substitute a questionnaire for a required workflow invocation/,
+	);
+	assert.match(prompt, /absence of tool calls alone is not a blocker/);
+	assert.match(
+		prompt,
 		/reason_content never substitutes for a missing deliverable/,
 	);
 	assert.ok(prompt.includes(JSON.stringify(reasons)));

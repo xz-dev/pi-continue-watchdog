@@ -25,8 +25,29 @@ import {
 	type ReviewSourceView,
 	readReviewHistory,
 } from "../src/review-context.js";
+import {
+	blockedContinuationHistory,
+	blockedReply,
+} from "./fixtures/blocked-continuation.js";
 
 const EXCHANGE = "exchange-1";
+
+test("follow-up inquiry evidence separates the workflow rule from the reported blocker", () => {
+	for (const mode of ["restricted", "permitted"] as const) {
+		const { parent, rule, user, reply } = blockedContinuationHistory(mode);
+		const view = buildReviewSourceView(parent.buildContextEntries());
+		assert.ok(view.text.includes(`user ${user}\n<skill`));
+		assert.ok(view.text.includes(rule));
+		assert.ok(view.text.includes(`assistant ${reply}\n${blockedReply}`));
+		assert.ok(
+			view.rows.some(
+				(row) =>
+					row.provenance === "automation" &&
+					row.excerpt.includes("Automated watchdog guidance"),
+			),
+		);
+	}
+});
 
 interface AssistantExtras {
 	readonly details?: unknown;
