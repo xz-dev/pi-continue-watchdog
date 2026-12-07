@@ -13,12 +13,7 @@ import {
 	SettingsManager,
 	sessionEntryToContextMessages,
 } from "@earendil-works/pi-coding-agent";
-import {
-	Key,
-	matchesKey,
-	truncateToWidth,
-	visibleWidth,
-} from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { probePiAgentState } from "pi-extension-utils/pi-agent-state";
 import {
 	createInquiryRuntime,
@@ -771,7 +766,6 @@ export function createDecisionRuntime(
 	let stopped = false;
 	let activeDecision: ActiveDecision | null = null;
 	let privateRuntime: ReturnType<typeof createWatchdogRuntime> | null = null;
-	let unsubscribeTerminalInput: (() => void) | undefined;
 	let selfDecisionRun: SelfDecisionRun = { kind: "none" };
 	/** Suppress an aborted internal decision after user takeover or domain failure. */
 	let suppressDecisionAbort = false;
@@ -5350,8 +5344,6 @@ export function createDecisionRuntime(
 
 	const registerLifecycle = (): void => {
 		options.pi.on("session_start", async (_event, ctx: ExtensionContext) => {
-			unsubscribeTerminalInput?.();
-			unsubscribeTerminalInput = undefined;
 			if (visiblePrivateDecision !== null)
 				finishPrivateProgress(visiblePrivateDecision);
 			clearStateStatus();
@@ -5416,40 +5408,6 @@ export function createDecisionRuntime(
 			// timers, dispatch, or staged actions. A read failure or unsupported
 			// record stays diagnostic; nothing is repaired, migrated, or staged.
 			reportReviewHistory(ctx);
-			if (ctx.mode === "tui" && sessionContext === ctx && !stopped) {
-				unsubscribeTerminalInput = ctx.ui.onTerminalInput((data) => {
-					const active = activeDecision;
-					if (
-						!matchesKey(data, Key.escape) ||
-						sessionContext !== ctx ||
-						stopped ||
-						active?.privateRun === undefined ||
-						active.privateRun.completed ||
-						active.invalidated ||
-						!owns(active.claim) ||
-						!probePiAgentState(ctx).idle
-					)
-						return undefined;
-					const controller = currentController(active.claim);
-					if (!controller?.snapshot.decisionOpen) return undefined;
-					// Native main Escape sees this session as idle. Revoke only the
-					// exact private operation; ordinary/main continuation keys pass through.
-					const transition = controller.unlock();
-					clearOperationalPendingWork();
-					applyTransition(transition, ctx, {
-						claim: active.claim,
-						suppressNotify: true,
-					});
-					if (transition.applied && owns(active.claim))
-						appendHostOutcome({
-							reasonType: "USER_ABORT",
-							reason: "Stopped the watchdog decision with Escape.",
-							exchangeId: active.exchangeId,
-							cycleId: active.protocol.currentCycleId,
-						});
-					return { consume: true };
-				});
-			}
 		});
 
 		options.pi.on("session_tree", (event, ctx) => {
@@ -5788,8 +5746,6 @@ export function createDecisionRuntime(
 		if (stopped) return;
 		const detachedIdle = ctx === undefined ? true : probePiAgentState(ctx).idle;
 		stopped = true;
-		unsubscribeTerminalInput?.();
-		unsubscribeTerminalInput = undefined;
 		lifecycleGeneration += 1;
 		localActivityGeneration += 1;
 		quarantinedDecision = null;

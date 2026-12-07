@@ -91,8 +91,8 @@ inductive Phase where
   | disposed
   deriving DecidableEq, Repr
 
--- Host maps Escape directed to current private work while main is idle to nativeChildAbort;
--- keyboard routing and lifecycle subscription are observed host boundaries, not extra modeled states.
+-- Idle host Escape is not a cancel cause. nativeChildAbort is only an observed Pi agent abort.
+-- Manual unlock stops a pending private decision. Key routing is not an extra modeled state.
 inductive CancelCause where
   | manualUnlock
   | nativeChildAbort

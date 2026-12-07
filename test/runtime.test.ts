@@ -3602,62 +3602,31 @@ for (const scenario of [
 	});
 }
 
-test("native TUI Escape cancels only an owned private decision and unlocks once", async () => {
+test("idle Escape does not cancel an owned private decision", async () => {
 	const harness = createHarness({ mode: "tui", hasUI: true });
-	let listener:
-		| Parameters<ExtensionContext["ui"]["onTerminalInput"]>[0]
-		| undefined;
-	let unsubscribed = 0;
-	harness.ctx.ui.onTerminalInput = (handler) => {
-		listener = handler;
+	let subscribed = 0;
+	harness.ctx.ui.onTerminalInput = () => {
+		subscribed += 1;
 		return () => {
-			unsubscribed++;
+			subscribed -= 1;
 		};
 	};
 	await startIdle(harness);
-	assert.ok(listener, "interactive private cancellation listener registered");
-	assert.equal(
-		listener("\u001b"),
-		undefined,
-		"ordinary idle Escape remains native",
-	);
 	await harness.openDecision();
-	assert.equal(listener("x"), undefined, "ordinary input is never captured");
-	harness.streaming = true;
-	assert.equal(
-		listener("\u001b"),
-		undefined,
-		"busy main Escape stays host-owned",
-	);
+	assert.equal(subscribed, 0, "idle Escape is not subscribed");
 	assert.equal(harness.privateDriver.children[0]?.aborted, false);
-	harness.streaming = false;
-	assert.deepEqual(listener("\u001b"), { consume: true });
-	await harness.privateDriver.current?.result;
-	assert.equal(harness.privateDriver.children[0]?.aborted, true);
-	assert.equal(harness.controller.snapshot.locked, false);
-	assert.equal(harness.controller.snapshot.attempt, 0);
-	assert.equal(harness.aborts, 0, "private Escape never aborts a parent run");
-	assert.deepEqual(harness.notifications, []);
-	const stops = harness.entries.filter(
-		({ type }) => type === "pi-continue-watchdog:ai-unlock",
-	);
-	assert.equal(stops.length, 1);
-	assert.match(
-		JSON.stringify(stops[0]?.data),
-		/Stopped the watchdog decision with Escape/,
-	);
+	assert.equal(harness.controller.snapshot.locked, true);
+	assert.equal(harness.aborts, 0, "idle Escape never aborts a parent run");
 	assert.equal(
-		listener("\u001b"),
-		undefined,
-		"repeated Escape cannot target old work",
+		harness.entries.some((entry) =>
+			JSON.stringify(entry.data).includes(
+				"Stopped the watchdog decision with Escape",
+			),
+		),
+		false,
 	);
 	await harness.runtime.shutdown();
-	assert.equal(unsubscribed, 1);
-	assert.equal(
-		listener("\u001b"),
-		undefined,
-		"disposed listener has no authority",
-	);
+	assert.equal(subscribed, 0);
 });
 
 test("a user takeover shows the previous cycle's stop exactly once", async () => {
