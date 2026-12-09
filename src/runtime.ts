@@ -31,6 +31,8 @@ import { isPresentationOnlyMessage } from "./auto-lock.js";
 import {
 	AI_UNLOCK_ENTRY_TYPE,
 	type AiUnlockEntry,
+	HUMAN_UNLOCK_ENTRY_TYPE,
+	IDLE_INTERRUPT_CANCEL_REASON,
 	WATCHDOG_STATUS_ENTRY_TYPE,
 	WATCHDOG_STOP_NOTICE_ENTRY_TYPE,
 	type WatchdogStatusEntry,
@@ -766,6 +768,10 @@ export function createDecisionRuntime(
 	let stopped = false;
 	let activeDecision: ActiveDecision | null = null;
 	let privateRuntime: ReturnType<typeof createWatchdogRuntime> | null = null;
+	/** Pi idle-interrupt subscription. Absent on stock Pi. */
+	let unsubscribeIdleInterrupt: (() => void) | undefined;
+	/** Bumped on detach so a stale closure cannot cancel a later decision. */
+	let idleInterruptEpoch = 0;
 	let selfDecisionRun: SelfDecisionRun = { kind: "none" };
 	/** Suppress an aborted internal decision after user takeover or domain failure. */
 	let suppressDecisionAbort = false;
@@ -1937,6 +1943,44 @@ export function createDecisionRuntime(
 			// The correlated cancellation target remains authoritative for cleanup.
 		}
 		retryInquiryCleanup();
+	};
+
+	/**
+	 * Cancel the pending private decision from Pi's idle interrupt.
+	 * The main session is idle, so this records a user cancel and does not
+	 * abort the main run or claim an agent abort.
+	 */
+	const cancelPendingPrivateDecision = (
+		ctx: ExtensionContext,
+	): { readonly action: "handled" } | undefined => {
+		const active = activeDecision;
+		if (
+			active?.privateRun === undefined ||
+			active.privateRun.completed ||
+			active.invalidated ||
+			!owns(active.claim)
+		) {
+			return undefined;
+		}
+		const controller = currentController(active.claim);
+		if (controller?.snapshot.decisionOpen !== true) return undefined;
+		const claim = active.claim;
+		const transition = controller.unlock();
+		clearOperationalPendingWork();
+		applyTransition(transition, ctx, {
+			claim,
+			suppressNotify: true,
+		});
+		if (transition.applied && owns(claim)) {
+			try {
+				options.pi.appendEntry(HUMAN_UNLOCK_ENTRY_TYPE, {
+					reason: IDLE_INTERRUPT_CANCEL_REASON,
+				});
+			} catch {
+				// Cancellation already happened. A failed record must not restore the child.
+			}
+		}
+		return { action: "handled" };
 	};
 
 	const silentlyAbandonDecision = (
@@ -5342,8 +5386,52 @@ export function createDecisionRuntime(
 		return idle;
 	};
 
+	const detachIdleInterrupt = (): void => {
+		idleInterruptEpoch += 1;
+		const unsubscribe = unsubscribeIdleInterrupt;
+		unsubscribeIdleInterrupt = undefined;
+		unsubscribe?.();
+	};
+
+	/**
+	 * Feature-detect Pi's focus-correct idle interrupt. Stock Pi has no method
+	 * and keeps manual unlock plus settlement abort. The handler does not read
+	 * the binding: Pi already resolved `app.interrupt`.
+	 */
+	const bindIdleInterrupt = (ctx: ExtensionContext): void => {
+		detachIdleInterrupt();
+		const subscribe = (
+			ctx.ui as
+				| (ExtensionContext["ui"] & {
+						onIdleInterrupt?: (
+							handler: () => { readonly action: "handled" } | undefined,
+						) => () => void;
+				  })
+				| undefined
+		)?.onIdleInterrupt;
+		if (typeof subscribe !== "function") return;
+		const epoch = idleInterruptEpoch;
+		const unsubscribe = subscribe(() => {
+			if (epoch !== idleInterruptEpoch || sessionContext !== ctx || stopped) {
+				return undefined;
+			}
+			return cancelPendingPrivateDecision(ctx);
+		});
+		if (
+			typeof unsubscribe !== "function" ||
+			epoch !== idleInterruptEpoch ||
+			sessionContext !== ctx ||
+			stopped
+		) {
+			if (typeof unsubscribe === "function") unsubscribe();
+			return;
+		}
+		unsubscribeIdleInterrupt = unsubscribe;
+	};
+
 	const registerLifecycle = (): void => {
 		options.pi.on("session_start", async (_event, ctx: ExtensionContext) => {
+			detachIdleInterrupt();
 			if (visiblePrivateDecision !== null)
 				finishPrivateProgress(visiblePrivateDecision);
 			clearStateStatus();
@@ -5408,6 +5496,7 @@ export function createDecisionRuntime(
 			// timers, dispatch, or staged actions. A read failure or unsupported
 			// record stays diagnostic; nothing is repaired, migrated, or staged.
 			reportReviewHistory(ctx);
+			if (sessionContext === ctx && !stopped) bindIdleInterrupt(ctx);
 		});
 
 		options.pi.on("session_tree", (event, ctx) => {
@@ -5744,6 +5833,7 @@ export function createDecisionRuntime(
 
 	const shutdown = async (ctx = sessionContext ?? undefined): Promise<void> => {
 		if (stopped) return;
+		detachIdleInterrupt();
 		const detachedIdle = ctx === undefined ? true : probePiAgentState(ctx).idle;
 		stopped = true;
 		lifecycleGeneration += 1;

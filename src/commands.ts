@@ -533,6 +533,13 @@ export function normaliseHumanUnlockReason(args: string): string | undefined {
  */
 export const MANUAL_UNLOCK_FALLBACK_REASON = "manual unlock";
 
+/**
+ * Durable human-unlock reason when Pi's idle interrupt cancels a pending
+ * private decision. The main session is idle, so this is a user cancel and
+ * not an agent-abort outcome.
+ */
+export const IDLE_INTERRUPT_CANCEL_REASON = "user cancel";
+
 const TIMELINE_TYPES = new Set([
 	MANUAL_LOCK_ENTRY_TYPE,
 	CONTINUE_ENTRY_TYPE,

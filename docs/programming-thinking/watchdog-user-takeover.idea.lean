@@ -91,10 +91,12 @@ inductive Phase where
   | disposed
   deriving DecidableEq, Repr
 
--- Idle host Escape is not a cancel cause. nativeChildAbort is only an observed Pi agent abort.
--- Manual unlock stops a pending private decision. Key routing is not an extra modeled state.
+-- Raw host Escape is not a cancel cause: the extension does not sniff keys.
+-- idleInterrupt is Pi's focus-correct app.interrupt delivery and unlocks like manual unlock.
+-- nativeChildAbort is only an observed Pi agent abort. Key bytes are not an extra modeled state.
 inductive CancelCause where
   | manualUnlock
+  | idleInterrupt
   | nativeChildAbort
   | userTakeover
   | externalWork
@@ -135,7 +137,7 @@ structure Transition where
   deriving DecidableEq, Repr
 
 -- Live authority admits callbacks only while the captured source is current; revocation precedes all emitted cancellation/cleanup actions.
--- Manual unlock and actual native-child abort unlock; takeover, external work and lifecycle invalidation do not impersonate those causes.
+-- Manual unlock, Pi's idle interrupt, and an actual native-child abort unlock. Takeover, external work, and lifecycle invalidation do not impersonate those causes.
 def initial (scope : Scope) (parent : ParentState) : ProcessState :=
   { scope, source := ⟨scope, []⟩, phase := .active, authority := true,
     childAbortRequested := false, fileResultAccepted := false,
@@ -145,7 +147,7 @@ def canAccept (state : ProcessState) : Bool :=
   state.phase == .active && state.authority && sourceCurrent state.scope state.source
 
 def unlockFor (cause : CancelCause) : Bool :=
-  cause == .manualUnlock || cause == .nativeChildAbort
+  cause == .manualUnlock || cause == .idleInterrupt || cause == .nativeChildAbort
 
 def revoke (scope : Scope) (cause : CancelCause) (state : ProcessState) : Transition :=
   if scope != state.scope then ⟨state, []⟩ else
@@ -157,6 +159,14 @@ def revoke (scope : Scope) (cause : CancelCause) (state : ProcessState) : Transi
           parent := if unlockFor cause then { state.parent with locked := false }
             else state.parent },
         [.signalChild scope.child, .drainOrQuarantineWrites scope.child]⟩
+
+theorem idle_interrupt_unlocks (state : ProcessState)
+    (active : state.phase = .active) :
+    unlockFor .idleInterrupt = true ∧
+      (revoke state.scope .idleInterrupt state).state.parent.locked = false ∧
+      (revoke state.scope .idleInterrupt state).state.authority = false := by
+  have unlock : unlockFor .idleInterrupt = true := by decide
+  simp [revoke, active, unlock]
 
 -- Takeover passes the full original value once in this transition, without waiting for the private child or retaining a queue slot.
 def takeover (scope : Scope) (payload : UserPayload) (state : ProcessState) : Transition :=

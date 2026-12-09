@@ -3602,6 +3602,122 @@ for (const scenario of [
 	});
 }
 
+type IdleInterruptHandler = () => { readonly action: "handled" } | undefined;
+
+function installIdleInterrupt(harness: Harness): {
+	handlers: IdleInterruptHandler[];
+	live: () => number;
+} {
+	const handlers: IdleInterruptHandler[] = [];
+	let live = 0;
+	(
+		harness.ctx.ui as ExtensionContext["ui"] & {
+			onIdleInterrupt?: (handler: IdleInterruptHandler) => () => void;
+		}
+	).onIdleInterrupt = (handler) => {
+		live += 1;
+		handlers.push(handler);
+		return () => {
+			live -= 1;
+		};
+	};
+	return { handlers, live: () => live };
+}
+
+test("idle interrupt cancels a pending private decision and returns handled", async () => {
+	const harness = createHarness({ mode: "tui", hasUI: true });
+	const installed = installIdleInterrupt(harness);
+	await startIdle(harness);
+	assert.equal(installed.live(), 1);
+	const handler = installed.handlers[0];
+	assert.ok(handler);
+	await harness.openDecision();
+	assert.equal(harness.controller.snapshot.locked, true);
+	assert.equal(harness.privateDriver.children[0]?.aborted, false);
+	assert.deepEqual(handler(), { action: "handled" });
+	const result = await settlePrivateDecision(harness.privateDriver);
+	assert.equal(result?.kind, "cancelled");
+	assert.equal(harness.privateDriver.children[0]?.aborted, true);
+	assert.equal(harness.privateDriver.children[0]?.disposed, true);
+	assert.equal(harness.controller.snapshot.locked, false);
+	assert.equal(harness.controller.snapshot.decisionOpen, false);
+	assert.equal(harness.aborts, 0, "idle interrupt never aborts a parent run");
+	assert.deepEqual(harness.notifications, []);
+	assert.deepEqual(humanUnlockReasons(harness), ["user cancel"]);
+	assert.equal(
+		harness.entries.some((entry) =>
+			JSON.stringify(entry.data).includes("USER_ABORT"),
+		),
+		false,
+	);
+	assert.equal(
+		harness.entries.some((entry) =>
+			JSON.stringify(entry.data).includes(
+				"Stopped the watchdog decision with Escape",
+			),
+		),
+		false,
+	);
+	assert.equal(handler(), undefined, "a second interrupt has nothing pending");
+	assert.deepEqual(humanUnlockReasons(harness), ["user cancel"]);
+});
+
+test("idle interrupt with no pending decision returns undefined", async () => {
+	const harness = createHarness({ mode: "tui", hasUI: true });
+	const installed = installIdleInterrupt(harness);
+	await startIdle(harness);
+	const handler = installed.handlers[0];
+	assert.ok(handler);
+	assert.equal(handler(), undefined);
+	assert.equal(harness.controller.snapshot.locked, false);
+	assert.deepEqual(humanUnlockReasons(harness), []);
+	assert.equal(harness.aborts, 0);
+	assert.equal(installed.live(), 1);
+});
+
+test("a host without onIdleInterrupt leaves a pending private decision running", async () => {
+	const harness = createHarness({ mode: "tui", hasUI: true });
+	assert.equal(
+		typeof (
+			harness.ctx.ui as ExtensionContext["ui"] & {
+				onIdleInterrupt?: unknown;
+			}
+		).onIdleInterrupt,
+		"undefined",
+	);
+	await startIdle(harness);
+	await harness.openDecision();
+	assert.equal(harness.privateDriver.children[0]?.aborted, false);
+	assert.equal(harness.controller.snapshot.locked, true);
+	assert.deepEqual(humanUnlockReasons(harness), []);
+	await harness.runtime.shutdown();
+});
+
+test("idle interrupt unsubscribes on shutdown and session reload", async () => {
+	const harness = createHarness({ mode: "tui", hasUI: true });
+	const installed = installIdleInterrupt(harness);
+	await startIdle(harness);
+	assert.equal(installed.live(), 1);
+	const first = installed.handlers[0];
+	assert.ok(first);
+	await startIdle(harness);
+	assert.equal(installed.live(), 1, "reload replaces the listener");
+	assert.equal(installed.handlers.length, 2);
+	await harness.openDecision();
+	assert.equal(first(), undefined, "the detached listener has no authority");
+	assert.equal(harness.controller.snapshot.locked, true);
+	assert.equal(harness.privateDriver.children[0]?.aborted, false);
+	const current = installed.handlers[1];
+	assert.ok(current);
+	assert.deepEqual(current(), { action: "handled" });
+	await settlePrivateDecision(harness.privateDriver);
+	assert.equal(harness.controller.snapshot.locked, false);
+	assert.deepEqual(humanUnlockReasons(harness), ["user cancel"]);
+	await harness.runtime.shutdown();
+	assert.equal(installed.live(), 0);
+	assert.equal(current(), undefined, "shutdown removes listener authority");
+});
+
 test("idle Escape does not cancel an owned private decision", async () => {
 	const harness = createHarness({ mode: "tui", hasUI: true });
 	let subscribed = 0;
