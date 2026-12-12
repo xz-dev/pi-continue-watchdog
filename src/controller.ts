@@ -9,10 +9,16 @@ export interface LockDecisionControllerConfig {
 	readonly maxContinue: number;
 }
 
+export type ContinuationChargeKind = "primary" | "recovery";
+
 export interface LockDecisionSnapshot {
 	readonly locked: boolean;
-	/** Shared maxContinue units consumed: accepted continuations plus callback suspensions. */
+	/** Compatibility alias for totalAttempt. */
 	readonly attempt: number;
+	/** Primary non-fallback units consumed: non-recovery continuations plus callback suspensions. */
+	readonly primaryAttempt: number;
+	/** Hard total automatic continuation units consumed, including recovery continuations. */
+	readonly totalAttempt: number;
 	readonly exhausted: boolean;
 	/** Locked cycle is quietly waiting for external callback work; no inquiries. */
 	readonly callbackSuspended: boolean;
@@ -74,14 +80,23 @@ export interface LockDecisionController {
 		lastInvalidError: string | null,
 	): ControllerTransition;
 	recordValidContinue(decisionId: number): ControllerTransition;
+	recordValidRecoveryContinue(decisionId: number): ControllerTransition;
 	/** Undo a just-recorded continue when its send raced a newly busy Pi. */
-	rollbackValidContinue(): ControllerTransition;
+	rollbackValidContinue(
+		chargeKind: ContinuationChargeKind,
+		chargedPrimaryAttempt: number,
+		chargedTotalAttempt: number,
+	): ControllerTransition;
 	/** Reapply only the exact rolled-back accepted continuation count. */
-	reapplyValidContinue(previousAttempt: number): ControllerTransition;
+	reapplyValidContinue(
+		chargeKind: ContinuationChargeKind,
+		chargedPrimaryAttempt: number,
+		chargedTotalAttempt: number,
+	): ControllerTransition;
 	recordValidUnlock(decisionId: number): ControllerTransition;
 	/**
 	 * Accept a final WAIT_CALLBACK result: close the decision, keep the lock,
-	 * enter callback suspension, and spend one shared unit.
+	 * enter callback suspension, and spend one primary plus one hard-total unit.
 	 */
 	recordValidCallbackSuspension(decisionId: number): ControllerTransition;
 	/** Actual ordinary work started: leave suspension in the same cycle (+0). */
@@ -95,7 +110,8 @@ const GENERIC_INVALID_DECISION_ERROR = "Invalid decision.";
 
 interface MutableState {
 	locked: boolean;
-	attempt: number;
+	primaryAttempt: number;
+	totalAttempt: number;
 	exhausted: boolean;
 	callbackSuspended: boolean;
 	decisionFailed: boolean;
@@ -108,7 +124,9 @@ interface MutableState {
 function snapshotOf(state: MutableState): LockDecisionSnapshot {
 	return {
 		locked: state.locked,
-		attempt: state.attempt,
+		attempt: state.totalAttempt,
+		primaryAttempt: state.primaryAttempt,
+		totalAttempt: state.totalAttempt,
 		exhausted: state.exhausted,
 		callbackSuspended: state.callbackSuspended,
 		decisionFailed: state.decisionFailed,
@@ -124,10 +142,48 @@ function normaliseInvalidDecisionError(error: unknown): string {
 		: GENERIC_INVALID_DECISION_ERROR;
 }
 
+function continuationDeltas(
+	chargeKind: ContinuationChargeKind,
+): { readonly primary: number; readonly total: number } | null {
+	if (chargeKind === "primary") return { primary: 1, total: 1 };
+	if (chargeKind === "recovery") return { primary: 0, total: 1 };
+	return null;
+}
+
+function hardTotalLimit(maxContinue: number): number {
+	return maxContinue * 3;
+}
+
+function continuationExhausted(
+	primaryAttempt: number,
+	totalAttempt: number,
+	maxContinue: number,
+): boolean {
+	return (
+		primaryAttempt >= maxContinue || totalAttempt >= hardTotalLimit(maxContinue)
+	);
+}
+
+function validChargedCounters(
+	chargeKind: ContinuationChargeKind,
+	chargedPrimaryAttempt: number,
+	chargedTotalAttempt: number,
+): boolean {
+	const deltas = continuationDeltas(chargeKind);
+	return (
+		deltas !== null &&
+		Number.isSafeInteger(chargedPrimaryAttempt) &&
+		Number.isSafeInteger(chargedTotalAttempt) &&
+		chargedPrimaryAttempt >= deltas.primary &&
+		chargedTotalAttempt >= deltas.total
+	);
+}
+
 function initialState(): MutableState {
 	return {
 		locked: false,
-		attempt: 0,
+		primaryAttempt: 0,
+		totalAttempt: 0,
 		exhausted: false,
 		callbackSuspended: false,
 		decisionFailed: false,
@@ -197,7 +253,7 @@ class PureLockDecisionController implements LockDecisionController {
 			{
 				kind: "openDecisionWindow",
 				decisionId,
-				attempt: this.state.attempt,
+				attempt: this.state.totalAttempt,
 			},
 		]);
 	}
@@ -280,12 +336,31 @@ class PureLockDecisionController implements LockDecisionController {
 	}
 
 	public recordValidContinue(decisionId: number): ControllerTransition {
+		return this.recordContinuationCharge(decisionId, "primary");
+	}
+
+	public recordValidRecoveryContinue(decisionId: number): ControllerTransition {
+		return this.recordContinuationCharge(decisionId, "recovery");
+	}
+
+	private recordContinuationCharge(
+		decisionId: number,
+		chargeKind: ContinuationChargeKind,
+	): ControllerTransition {
 		if (!this.isCurrentDecision(decisionId)) return this.noop();
-		const attempt = this.state.attempt + 1;
+		const deltas = continuationDeltas(chargeKind);
+		if (deltas === null) return this.noop();
+		const primaryAttempt = this.state.primaryAttempt + deltas.primary;
+		const totalAttempt = this.state.totalAttempt + deltas.total;
 		this.state = {
 			...this.state,
-			attempt,
-			exhausted: attempt >= this.maxContinue,
+			primaryAttempt,
+			totalAttempt,
+			exhausted: continuationExhausted(
+				primaryAttempt,
+				totalAttempt,
+				this.maxContinue,
+			),
 			invalidDecisionAttempts: 0,
 			lastInvalidDecisionError: null,
 			decisionOpen: false,
@@ -294,28 +369,54 @@ class PureLockDecisionController implements LockDecisionController {
 		return this.applied([{ kind: "restoreDecisionTools", decisionId }]);
 	}
 
-	public rollbackValidContinue(): ControllerTransition {
+	public rollbackValidContinue(
+		chargeKind: ContinuationChargeKind,
+		chargedPrimaryAttempt: number,
+		chargedTotalAttempt: number,
+	): ControllerTransition {
 		// A callback unit is never refunded; only an unsent continuation rolls back.
+		const deltas = continuationDeltas(chargeKind);
 		if (
+			deltas === null ||
+			!validChargedCounters(
+				chargeKind,
+				chargedPrimaryAttempt,
+				chargedTotalAttempt,
+			) ||
 			this.state.decisionOpen ||
 			this.state.callbackSuspended ||
-			this.state.attempt === 0
+			this.state.primaryAttempt !== chargedPrimaryAttempt ||
+			this.state.totalAttempt !== chargedTotalAttempt
 		)
 			return this.noop();
+		const primaryAttempt = this.state.primaryAttempt - deltas.primary;
+		const totalAttempt = this.state.totalAttempt - deltas.total;
 		this.state = {
 			...this.state,
-			attempt: this.state.attempt - 1,
-			exhausted: false,
+			primaryAttempt,
+			totalAttempt,
+			exhausted: continuationExhausted(
+				primaryAttempt,
+				totalAttempt,
+				this.maxContinue,
+			),
 		};
 		return this.applied([]);
 	}
 
-	public reapplyValidContinue(previousAttempt: number): ControllerTransition {
+	public reapplyValidContinue(
+		chargeKind: ContinuationChargeKind,
+		chargedPrimaryAttempt: number,
+		chargedTotalAttempt: number,
+	): ControllerTransition {
+		const deltas = continuationDeltas(chargeKind);
 		if (
-			!Number.isInteger(previousAttempt) ||
-			previousAttempt < 0 ||
-			previousAttempt >= this.maxContinue ||
-			this.state.attempt !== previousAttempt ||
+			deltas === null ||
+			!validChargedCounters(
+				chargeKind,
+				chargedPrimaryAttempt,
+				chargedTotalAttempt,
+			) ||
 			!this.state.locked ||
 			this.state.callbackSuspended ||
 			this.state.exhausted ||
@@ -323,11 +424,22 @@ class PureLockDecisionController implements LockDecisionController {
 			this.state.decisionOpen
 		)
 			return this.noop();
-		const attempt = previousAttempt + 1;
+		const expectedPrimaryAttempt = chargedPrimaryAttempt - deltas.primary;
+		const expectedTotalAttempt = chargedTotalAttempt - deltas.total;
+		if (
+			this.state.primaryAttempt !== expectedPrimaryAttempt ||
+			this.state.totalAttempt !== expectedTotalAttempt
+		)
+			return this.noop();
 		this.state = {
 			...this.state,
-			attempt,
-			exhausted: attempt >= this.maxContinue,
+			primaryAttempt: chargedPrimaryAttempt,
+			totalAttempt: chargedTotalAttempt,
+			exhausted: continuationExhausted(
+				chargedPrimaryAttempt,
+				chargedTotalAttempt,
+				this.maxContinue,
+			),
 		};
 		return this.applied([]);
 	}
@@ -346,11 +458,17 @@ class PureLockDecisionController implements LockDecisionController {
 		decisionId: number,
 	): ControllerTransition {
 		if (!this.isCurrentDecision(decisionId)) return this.noop();
-		const attempt = this.state.attempt + 1;
+		const primaryAttempt = this.state.primaryAttempt + 1;
+		const totalAttempt = this.state.totalAttempt + 1;
 		this.state = {
 			...this.state,
-			attempt,
-			exhausted: attempt >= this.maxContinue,
+			primaryAttempt,
+			totalAttempt,
+			exhausted: continuationExhausted(
+				primaryAttempt,
+				totalAttempt,
+				this.maxContinue,
+			),
 			callbackSuspended: true,
 			invalidDecisionAttempts: 0,
 			lastInvalidDecisionError: null,

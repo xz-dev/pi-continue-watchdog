@@ -783,7 +783,8 @@ export function formatWatchdogTriggerStatus(
 					? "locked"
 					: "unlocked"
 		}`,
-		`Attempt: ${status.attempt ?? "unavailable"}/${status.maxContinue}`,
+		`Primary attempts: ${status.primaryAttempt ?? "unavailable"}/${status.maxContinue}`,
+		`Hard total attempts: ${status.totalAttempt ?? "unavailable"}/${status.maxContinue * 3}`,
 		`Trigger: ${
 			status.blocker === null
 				? "eligible"

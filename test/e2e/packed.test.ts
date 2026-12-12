@@ -3512,7 +3512,7 @@ test("packed production watchdog accepts a private file decision without a main-
 });
 
 for (const callback of [false, true]) {
-	test(`packed private ${callback ? "callback suspension preserves" : "continuation spends"} the final shared budget unit`, {
+	test(`packed private ${callback ? "callback suspension preserves" : "continuation spends"} the final primary and hard-total units`, {
 		timeout: 180_000,
 	}, async (t) => {
 		const fixture = await makePackedFixture(t, {

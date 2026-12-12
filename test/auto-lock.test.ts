@@ -203,6 +203,8 @@ test("actual main user message_start locks without a command notification", () =
 	assert.deepEqual(harness.controller.snapshot, {
 		locked: true,
 		attempt: 0,
+		primaryAttempt: 0,
+		totalAttempt: 0,
 		exhausted: false,
 		callbackSuspended: false,
 		decisionFailed: false,

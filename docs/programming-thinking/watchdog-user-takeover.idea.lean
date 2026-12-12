@@ -78,7 +78,7 @@ structure UserPayload where
 structure ParentState where
   run : MainRun
   context : List String
-  spent : Nat
+  primarySpent : Nat
   callbackSuspended : Bool
   locked : Bool
   deriving DecidableEq, Repr
@@ -237,7 +237,7 @@ def invariant (state : ProcessState) : Prop :=
 def privateIsolation (before after : ProcessState) : Prop :=
   after.parent.run = before.parent.run ∧
     after.parent.context = before.parent.context ∧
-    after.parent.spent = before.parent.spent ∧
+    after.parent.primarySpent = before.parent.primarySpent ∧
     after.parent.callbackSuspended = before.parent.callbackSuspended
 
 def noFurtherAuthority (state : ProcessState) : Prop :=
@@ -508,7 +508,7 @@ structure Transaction where
   state : ProcessState
   deriving DecidableEq, Repr
 
--- Final continue and callback outcomes share one unit; only unconfirmed, unapplied continuation reservations can be refunded.
+-- Final non-recovery continue and callback outcomes each cost one primary unit; in this scoped slice the hard-total unit moves in lockstep. Only unconfirmed, unapplied continuation reservations can be refunded. WATCHDOG_RECOVERY's asymmetric charge is modeled in watchdog-failure-recovery.idea.lean.
 -- Applying an outcome requires current scope, a terminal validated candidate and an actual observed receipt.
 def reserve (transaction : Transaction) : Transaction :=
   let publication := transaction.publication
@@ -517,7 +517,7 @@ def reserve (transaction : Transaction) : Transaction :=
       publication.terminal && publication.normalized && !publication.charged &&
       costsUnit publication.outcome then
     { publication := { publication with charged := true }
-      state := { state with parent := { state.parent with spent := state.parent.spent + 1 } } }
+      state := { state with parent := { state.parent with primarySpent := state.parent.primarySpent + 1 } } }
   else transaction
 
 def rollback (transaction : Transaction) : Transaction :=
@@ -527,7 +527,7 @@ def rollback (transaction : Transaction) : Transaction :=
       !publication.confirmedReceipt && !publication.applied &&
       publication.outcome == .continueWork then
     { publication := { publication with charged := false }
-      state := { state with parent := { state.parent with spent := state.parent.spent - 1 } } }
+      state := { state with parent := { state.parent with primarySpent := state.parent.primarySpent - 1 } } }
   else transaction
 
 def applyPublished (transaction : Transaction) : Transaction :=
@@ -579,14 +579,14 @@ theorem callback_not_refunded (transaction : Transaction)
     rollback transaction = transaction := by
   simp [rollback, callbackOutcome]
 
-theorem shared_budget_unit (transaction : Transaction)
+theorem primary_budget_unit (transaction : Transaction)
     (same : transaction.publication.scope = transaction.state.scope)
     (current : canAccept transaction.state = true)
     (terminal : transaction.publication.terminal = true)
     (normalized : transaction.publication.normalized = true)
     (notCharged : transaction.publication.charged = false) :
-    (reserve transaction).state.parent.spent =
-      transaction.state.parent.spent + if costsUnit transaction.publication.outcome then 1 else 0 := by
+    (reserve transaction).state.parent.primarySpent =
+      transaction.state.parent.primarySpent + if costsUnit transaction.publication.outcome then 1 else 0 := by
   cases cost : costsUnit transaction.publication.outcome <;>
     simp [reserve, same, current, terminal, normalized, notCharged, cost]
 
@@ -596,8 +596,8 @@ theorem unsent_continuation_rollback (transaction : Transaction)
     (unconfirmed : transaction.publication.confirmedReceipt = false)
     (unapplied : transaction.publication.applied = false)
     (outcome : transaction.publication.outcome = .continueWork)
-    (previousSpent : Nat) (count : transaction.state.parent.spent = previousSpent + 1) :
-    (rollback transaction).state.parent.spent = previousSpent := by
+    (previousPrimarySpent : Nat) (count : transaction.state.parent.primarySpent = previousPrimarySpent + 1) :
+    (rollback transaction).state.parent.primarySpent = previousPrimarySpent := by
   simp [rollback, same, charged, unconfirmed, unapplied, outcome, count]
 
 theorem transaction_replay_is_inert (transaction : Transaction) :
@@ -617,7 +617,7 @@ theorem transaction_replay_is_inert (transaction : Transaction) :
     split <;> simp_all
 
 theorem callback_resume_costs_zero (parent : ParentState) :
-    (resumeCallback parent).spent = parent.spent ∧
+    (resumeCallback parent).primarySpent = parent.primarySpent ∧
       (resumeCallback parent).callbackSuspended = false := by
   simp [resumeCallback]
 
@@ -827,22 +827,22 @@ structure BoundaryGuarantees : Prop where
     rollback transaction = transaction
   callbackNotRefunded : ∀ transaction, transaction.publication.outcome = .waitCallback →
     rollback transaction = transaction
-  sharedBudget : ∀ transaction, transaction.publication.scope = transaction.state.scope →
+  primaryBudget : ∀ transaction, transaction.publication.scope = transaction.state.scope →
     canAccept transaction.state = true → transaction.publication.terminal = true →
     transaction.publication.normalized = true → transaction.publication.charged = false →
-    (reserve transaction).state.parent.spent = transaction.state.parent.spent +
+    (reserve transaction).state.parent.primarySpent = transaction.state.parent.primarySpent +
       if costsUnit transaction.publication.outcome then 1 else 0
-  unsentRollback : ∀ transaction previousSpent,
+  unsentRollback : ∀ transaction previousPrimarySpent,
     transaction.publication.scope = transaction.state.scope →
     transaction.publication.charged = true → transaction.publication.confirmedReceipt = false →
     transaction.publication.applied = false → transaction.publication.outcome = .continueWork →
-    transaction.state.parent.spent = previousSpent + 1 →
-    (rollback transaction).state.parent.spent = previousSpent
+    transaction.state.parent.primarySpent = previousPrimarySpent + 1 →
+    (rollback transaction).state.parent.primarySpent = previousPrimarySpent
   transactionReplay : ∀ transaction,
     reserve (reserve transaction) = reserve transaction ∧
     rollback (rollback transaction) = rollback transaction ∧
     applyPublished (applyPublished transaction) = applyPublished transaction
-  callbackResume : ∀ parent, (resumeCallback parent).spent = parent.spent ∧
+  callbackResume : ∀ parent, (resumeCallback parent).primarySpent = parent.primarySpent ∧
     (resumeCallback parent).callbackSuspended = false
   nativeNoticeHidden : ∀ state, state.actualAborted = true →
     ordinaryManualUnlockTarget state.claim state.run ≠ .none →
@@ -889,9 +889,9 @@ theorem boundaries_are_correct : BoundaryGuarantees := by
     stalePublication := stale_publication_inert
     confirmedNotRefunded := confirmed_receipt_not_refunded
     callbackNotRefunded := callback_not_refunded
-    sharedBudget := shared_budget_unit
-    unsentRollback := fun transaction previousSpent same charged unconfirmed unapplied outcome count =>
-      unsent_continuation_rollback transaction same charged unconfirmed unapplied outcome previousSpent count
+    primaryBudget := primary_budget_unit
+    unsentRollback := fun transaction previousPrimarySpent same charged unconfirmed unapplied outcome count =>
+      unsent_continuation_rollback transaction same charged unconfirmed unapplied outcome previousPrimarySpent count
     transactionReplay := transaction_replay_is_inert
     callbackResume := callback_resume_costs_zero
     nativeNoticeHidden := exact_native_abort_hides_notice

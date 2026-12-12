@@ -66,19 +66,20 @@ Unlock assigns `locked=false` before cleanup and preserves attempt/exhaustion ac
 
 For exact watchdog-owned main continuation aborts, keep aborted state while suppressing finalized internal abort residue as supported; ordinary user abort presentation remains unchanged. Earlier streaming notices may briefly appear. Quiet display is not successful completion and must not alter unrelated host queues/dispatch. Arbitrary private-child cancellation is not evidence of main abort.
 
-### Shared budget
+### Continuation ledgers
 
-| Final accepted effect | `maxContinue` charge | Next state |
-| --- | --- | --- |
-| Durably published `continue` | One unit | Ordinary work runs in main |
-| Built-in `unlock` / `WAIT_CALLBACK` suspension | One unit | Locked, callback-suspended |
-| Any other `unlock` | None | Unlocked |
-| Third invalid response in an inquiry | None | Locked, decision-failed; no automatic requests |
-| Correction, review/reconsideration, stale/cancelled result or dispatch deferral | None | No invented accepted effect |
+| Final accepted effect | Primary (`maxContinue`) charge | Hard total charge | Next state |
+| --- | --- | --- | --- |
+| Durably published non-recovery `continue` | One unit | One unit | Ordinary work runs in main |
+| Built-in `unlock` / `WAIT_CALLBACK` suspension | One unit | One unit | Locked, callback-suspended |
+| Durably published `WATCHDOG_RECOVERY` continuation | None | One unit | Ordinary recovery work runs in main |
+| Any other `unlock` | None | None | Unlocked |
+| Third invalid response in an inquiry | None | None | Locked, decision-failed; no automatic requests |
+| Correction, review/reconsideration, stale/cancelled result or dispatch deferral | None | None | No invented accepted effect |
 
-The default shared budget is 10 units. After the final continuation's ordinary work settles successfully, publish one exhaustion event and idle-gated `EXHAUSTED`; open no further inquiry. Fresh user work/manual lock resets it; manual unlock still works. A final-unit callback suspension keeps waiting and signals `WAIT_CALLBACK`, not `EXHAUSTED`, until callback work resumes and settles successfully. Error, abort, manual unlock and new-cycle precedence remain intact.
+The default primary allowance is 10 units. The hard total ceiling is derived as exactly `3 * maxContinue` (30 by default) and has no separate setting. New inquiries and continuations stop when either ledger is exhausted. After the final continuation's ordinary work settles successfully, publish one exhaustion event and idle-gated `EXHAUSTED`; open no further inquiry. Fresh user work/manual lock resets both ledgers; manual unlock still works. A final-unit callback suspension keeps waiting and signals `WAIT_CALLBACK`, not `EXHAUSTED`, until callback work resumes and settles successfully. Error, abort, manual unlock and new-cycle precedence remain intact.
 
-Keep four counts distinct: consumed format responses (three per inquiry), reconsiderations (at most one), provider/review transport attempts (observations, not format charges), and accepted continue/callback budget units.
+Keep five counts distinct: consumed format responses (three per inquiry), reconsiderations (at most one), provider/review transport attempts (observations, not format charges), primary non-recovery continue/callback units, and hard-total continuation units.
 
 ## Private full-fork contract
 
@@ -154,7 +155,7 @@ Only the exact owned ask-only run may execute its single `ask_user_question` cal
 
 ## Ordinary recovery from a watchdog failure
 
-A settled private execution or format failure, or a required review with no usable stopping basis, can hand off current unfinished authorized work to the main session. No model-authored task snapshot or inferred obligation is a precondition. A trusted message identifies the speaker, not a next action. Initial failure recovery requires a current explicit verification or resume instruction; a prior accepted handoff may carry an uninterrupted live cycle forward. An explicit hold survives a neutral follow-up. When no safe next step can be established, show an incomplete pause instead of treating review failure as permission to start work. This is an extension-attributed ordinary continuation, not an invented child verdict or another request in the failed child. Its receipt spends one `maxContinue` unit. Three consecutive confirmed recovery turns are the ceiling; a smaller budget can stop sooner. A valid ordinary decision resets the streak, not the budget. Native retries, duplicate settlement and task-record revision do not reset it. User stop, permission boundaries and independently verified waits still take priority.
+A settled private execution or format failure, or a required review with no usable stopping basis, can hand off current unfinished authorized work to the main session. No model-authored task snapshot or inferred obligation is a precondition. A trusted message identifies the speaker, not a next action. Initial failure recovery requires a current explicit verification or resume instruction; a prior accepted handoff may carry an uninterrupted live cycle forward. An explicit hold survives a neutral follow-up. When no safe next step can be established, show an incomplete pause instead of treating review failure as permission to start work. This is an extension-attributed ordinary continuation, not an invented child verdict or another request in the failed child. Its durable receipt spends one hard-total unit and no primary `maxContinue` unit. Three consecutive confirmed recovery turns are the independent ceiling and can stop recovery before the hard total ceiling; the hard total is a cap, not a guarantee. A non-fallback outcome resets the streak only when that outcome becomes effective; for a continuation, that boundary is durable publication. It never resets either ledger. Native retries, duplicate settlement and task-record revision do not reset it. User stop, permission boundaries and independently verified waits still take priority.
 
 For a pending GitHub Actions dependency, bind the exact run and any known revision from attributable CLI or REST JSON before verifying or registering a managed watch. A matching terminal result prompts verification of remaining work; a matching live watch can suspend. A typed authentication-required result is a user prerequisite. A timeout, malformed result or revision mismatch is not evidence of missing credentials and uses only eligible bounded recovery.
 
@@ -172,7 +173,7 @@ Ordinary continuation cancellation remains separate and main-run-correlated. Man
 
 A valid final `unlock` with built-in `WAIT_CALLBACK`, matched case-insensitively when present in effective `reasonTypes`, means another agent/program is expected to wake main and no independent authorized work remains. It must:
 
-- retain lock, close decision, spend one shared unit and set callback suspension;
+- retain lock, close decision, spend one primary unit and one hard-total unit, and set callback suspension;
 - arm no timer, poll or fabricated wake;
 - ignore elapsed time, later idle observations, notice-only messages, status updates and unrelated child activity for resumption;
 - persist one quiet human-only `Continue watchdog waiting for callback (lock retained) · WAIT_CALLBACK · <reason>` status;
@@ -200,7 +201,7 @@ Embed effective `continuePrompt` verbatim, accepted normalized reason fields, th
 
 Use the same canonical body in history/model context, once in active-branch order, with runtime-authored milliseconds and numeric UTC offset. No separately reconstructed model-only outcome list. Provider-facing custom-message role does not turn it into human approval. Ordinary continuation executes in main only after guarded publication; no acknowledgement-only request is added.
 
-A void send return or `message_start` does not prove persistence. Require a new correlated public branch receipt under current ownership. Confirmed absent/rejected continuation publication can roll back its unit and authorize no hook/work. An unreadable receipt is uncertainty: retain it, do not duplicate-send, refund or publish a hook. Later eligible observations may resolve/retry confirmed absence while preserving frozen metadata. Reset/cancellation/ownership loss retires authority. This contract does not claim every publication interleaving has been verified.
+A void send return or `message_start` does not prove persistence. Require a new correlated public branch receipt under current ownership. Confirmed absent/rejected continuation publication can roll back its exact charged unit or units by outcome class and authorize no hook/work. An unreadable receipt is uncertainty: retain it, do not duplicate-send, refund or publish a hook. Later eligible observations may resolve/retry confirmed absence while preserving frozen metadata. Reset/cancellation/ownership loss retires authority. This contract does not claim every publication interleaving has been verified.
 
 ### Unlock, callback and terminal states
 
@@ -257,7 +258,7 @@ Merge built-ins < global `$PI_CODING_AGENT_DIR/pi-continue-watchdog.json` (norma
 
 | Key | Default | Validation/meaning |
 | --- | --- | --- |
-| `maxContinue` | `10` | Safe integer 1–10; shared accepted continue/callback units, not format/provider retries |
+| `maxContinue` | `10` | Safe integer 1–10; primary accepted non-recovery continue/callback units, not format/provider retries. The hard total continuation ceiling is always exactly `3 * maxContinue` and has no separate key |
 | `decisionPrompt` | Text below | Nonblank, ≤16,384 Unicode code points; fixed file-result instructions appended |
 | `continuePrompt` | `Continue until user assistance is required.` | Nonblank, ≤16,384 code points; embedded verbatim in continuation body |
 | `reasonTypes` | `JOB_DONE`, `WAIT_USER`, `JOB_BLOCKED`, `WAIT_CALLBACK` | Valid configured list replaces defaults |

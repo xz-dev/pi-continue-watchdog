@@ -850,10 +850,14 @@ def EnvironmentAdmitted (e : EnvironmentAssumptions) : Prop :=
   e.descriptorAndDecodedFileObservationsAuthentic ∧ e.parentPublicationReceiptsAuthentic ∧
   e.allBoundariesEventuallyReturnOrCancel
 
--- Main state models replaceable idle qualification and shared continue/callback units; private activity is inert.
+-- Main state models replaceable idle qualification and primary non-recovery
+-- continue/callback units; private activity is inert. In this non-recovery
+-- slice the hard-total ledger moves in lockstep with the primary ledger.
+-- The asymmetric WATCHDOG_RECOVERY charge and independent streak are modeled
+-- in watchdog-failure-recovery.idea.lean.
 structure RuntimeState where
   locked : Bool
-  attempt : Nat
+  primaryAttempt : Nat
   maxContinue : Nat
   callbackSuspended : Bool
   decisionFailed : Bool
@@ -866,7 +870,7 @@ structure RuntimeState where
   deriving DecidableEq, Repr
 
 def initialState (maxContinue : Nat) : RuntimeState :=
-  { locked := true, attempt := 0, maxContinue, callbackSuspended := false,
+  { locked := true, primaryAttempt := 0, maxContinue, callbackSuspended := false,
     decisionFailed := false, decisionOpen := false, mainIdle := true,
     busyChildren := [], pendingMessages := false, fenceToken := 0, fenceRemaining := none }
 
@@ -874,7 +878,7 @@ def aggregateIdle (s : RuntimeState) : Bool :=
   s.mainIdle && s.busyChildren.isEmpty && !s.pendingMessages
 
 def eligible (s : RuntimeState) : Bool :=
-  s.locked && aggregateIdle s && !s.callbackSuspended && s.attempt < s.maxContinue &&
+  s.locked && aggregateIdle s && !s.callbackSuspended && s.primaryAttempt < s.maxContinue &&
     !s.decisionFailed && !s.decisionOpen
 
 def replaceFence (s : RuntimeState) : RuntimeState :=
@@ -903,7 +907,7 @@ def tick (s : RuntimeState) : RuntimeState :=
   { s with fenceRemaining := s.fenceRemaining.map (· - 1) }
 
 def exhaustionEligible (s : RuntimeState) : Bool :=
-  s.locked && aggregateIdle s && !s.callbackSuspended && s.maxContinue ≤ s.attempt
+  s.locked && aggregateIdle s && !s.callbackSuspended && s.maxContinue ≤ s.primaryAttempt
 
 inductive ExhaustionPublication where
   | awaitingReceipt | recorded | emitted
@@ -945,7 +949,7 @@ def manualUnlock (s : RuntimeState) : RuntimeState :=
 
 def freshLockCycle (s : RuntimeState) : RuntimeState :=
   { s with
-    locked := true, attempt := 0, callbackSuspended := false,
+    locked := true, primaryAttempt := 0, callbackSuspended := false,
     decisionFailed := false, decisionOpen := false, fenceRemaining := none }
 
 def resumeFromCallback (s : RuntimeState) : RuntimeState :=
@@ -975,7 +979,7 @@ def observeClassifiedUserMessageStart (hasContentField textOnly blankText : Bool
     if hasContentField && textOnly then observeUserStart text s else freshLockCycle s
   else s
 
--- Publication separates provisional accounting from confirmed-receipt main work; absent receipts alone permit refund/retry.
+-- Publication separates provisional accounting from confirmed-receipt main work; absent receipts alone permit exact non-recovery refund/retry.
 inductive Receipt where
   | confirmed
   | absent
@@ -1031,16 +1035,16 @@ def commitTerminal (o : Observation) (s : RuntimeState) (p : Publication) : Comm
           { p with acknowledged := true }, [.decisionFailed], false⟩
     | .decision v =>
         if v.action == .cont then
-          if s.maxContinue ≤ s.attempt then unchanged
+          if s.maxContinue ≤ s.primaryAttempt then unchanged
           else
-            ⟨{ s with decisionOpen := false, attempt := s.attempt + 1 },
+            ⟨{ s with decisionOpen := false, primaryAttempt := s.primaryAttempt + 1 },
               { p with charged := true, acknowledged := true },
               [.continuation v.reasonType v.reason], p.receipt == .confirmed⟩
         else if isCallback v then
-          if s.maxContinue ≤ s.attempt then unchanged
+          if s.maxContinue ≤ s.primaryAttempt then unchanged
           else
             ⟨{ s with
-              decisionOpen := false, attempt := s.attempt + 1,
+              decisionOpen := false, primaryAttempt := s.primaryAttempt + 1,
               callbackSuspended := true }, { p with charged := true, acknowledged := true },
               [.quietCallback v.reasonType v.reason], false⟩
         else
@@ -1055,19 +1059,19 @@ def reconcileReceipt (ledgerCurrent : Bool) (p : Publication) (s : RuntimeState)
     Publication × RuntimeState :=
   if ledgerCurrent && p.charged && !s.callbackSuspended && p.receipt == .absent &&
       isContinuationTerminal p.terminal &&
-      !s.decisionOpen && 0 < s.attempt then
-    ({ p with charged := false }, { s with attempt := s.attempt - 1 })
+      !s.decisionOpen && 0 < s.primaryAttempt then
+    ({ p with charged := false }, { s with primaryAttempt := s.primaryAttempt - 1 })
   else (p, s)
 
 def receiptAllowsRetry (p : Publication) : Bool := p.receipt == .absent
 
-def reapplyContinuation (o : Observation) (ledgerCurrent : Bool) (previousAttempt : Nat)
+def reapplyContinuation (o : Observation) (ledgerCurrent : Bool) (previousPrimaryAttempt : Nat)
     (p : Publication) (s : RuntimeState) : Publication × RuntimeState :=
   if qualified p.source o && ledgerCurrent && receiptAllowsRetry p && !p.charged &&
       p.acknowledged && s.locked && !s.callbackSuspended && !s.decisionOpen &&
-      !s.decisionFailed && s.attempt == previousAttempt && previousAttempt < s.maxContinue &&
+      !s.decisionFailed && s.primaryAttempt == previousPrimaryAttempt && previousPrimaryAttempt < s.maxContinue &&
       isContinuationTerminal p.terminal then
-    ({ p with charged := true }, { s with attempt := previousAttempt + 1 })
+    ({ p with charged := true }, { s with primaryAttempt := previousPrimaryAttempt + 1 })
   else (p, s)
 
 -- Historical projection retains ordinary/canonical facts but restores no operational or temporary-file authority.
@@ -1137,9 +1141,9 @@ theorem fixed_fence_and_busy_guard (s : RuntimeState) :
   · intro h; simp [eligible, h]
 
 theorem cancellation_preserves_budgets (s : RuntimeState) :
-    (cancelDecision s).attempt = s.attempt ∧
+    (cancelDecision s).primaryAttempt = s.primaryAttempt ∧
     (cancelDecision s).decisionOpen = false ∧
-    (manualUnlock s).attempt = s.attempt ∧ (manualUnlock s).locked = false := by
+    (manualUnlock s).primaryAttempt = s.primaryAttempt ∧ (manualUnlock s).locked = false := by
   simp [cancelDecision, manualUnlock]
 
 theorem stale_terminal_has_no_effect (o : Observation) (s : RuntimeState) (p : Publication)
@@ -1152,8 +1156,8 @@ theorem duplicate_terminal_has_no_effect (o : Observation) (s : RuntimeState) (p
   simp [commitTerminal, done]
 
 theorem commit_budget_is_bounded (o : Observation) (s : RuntimeState) (p : Publication)
-    (bound : s.attempt ≤ s.maxContinue) :
-    (commitTerminal o s p).state.attempt ≤ s.maxContinue := by
+    (bound : s.primaryAttempt ≤ s.maxContinue) :
+    (commitTerminal o s p).state.primaryAttempt ≤ s.maxContinue := by
   unfold commitTerminal
   split
   · exact bound
@@ -1188,7 +1192,7 @@ theorem callback_suspension_blocks_inquiry_and_exhaustion (s : RuntimeState)
   simp [eligible, exhaustionEligible, suspended]
 
 theorem callback_resumption_does_not_replenish (s : RuntimeState) :
-    (observeUserStart "New intercom message above." s).attempt = s.attempt ∧
+    (observeUserStart "New intercom message above." s).primaryAttempt = s.primaryAttempt ∧
     (observeUserStart "New intercom message above." s).locked = s.locked := by
   simp [observeUserStart, callbackWakeTexts, resumeFromCallback]
   split <;> simp
@@ -1199,16 +1203,16 @@ theorem near_match_starts_fresh_cycle (s : RuntimeState) :
   simp [observeUserStart, callbackWakeTexts]
 
 theorem final_callback_unit_waits (s : RuntimeState) (locked : s.locked = true)
-    (suspended : s.callbackSuspended = true) (spent : s.maxContinue ≤ s.attempt)
+    (suspended : s.callbackSuspended = true) (spent : s.maxContinue ≤ s.primaryAttempt)
     (idle : aggregateIdle s = true) :
     exhaustionEligible s = false ∧ exhaustionEligible (resumeFromCallback s) = true ∧
-    (resumeFromCallback s).attempt = s.attempt := by
+    (resumeFromCallback s).primaryAttempt = s.primaryAttempt := by
   have idleFields := idle
   unfold aggregateIdle at idleFields
   simp [exhaustionEligible, resumeFromCallback, locked, suspended, aggregateIdle, idleFields, spent]
 
 theorem initialization_establishes_budget_invariant (maxContinue : Nat) :
-    (initialState maxContinue).attempt ≤ maxContinue ∧
+    (initialState maxContinue).primaryAttempt ≤ maxContinue ∧
     (initialState maxContinue).decisionOpen = false ∧
     (initialState maxContinue).callbackSuspended = false := by
   simp [initialState]
@@ -1224,8 +1228,8 @@ theorem accepted_continuation_spends_one (o : Observation) (s : RuntimeState) (p
     (v : Verdict) (current : qualified p.source o = true) (locked : s.locked = true)
     (openWindow : s.decisionOpen = true) (fresh : p.acknowledged = false)
     (terminal : p.terminal = .decision v) (action : v.action = .cont)
-    (capacity : s.attempt < s.maxContinue) (receipt : p.receipt = .confirmed) :
-    (commitTerminal o s p).state.attempt = s.attempt + 1 ∧
+    (capacity : s.primaryAttempt < s.maxContinue) (receipt : p.receipt = .confirmed) :
+    (commitTerminal o s p).state.primaryAttempt = s.primaryAttempt + 1 ∧
     (commitTerminal o s p).entries = [.continuation v.reasonType v.reason] ∧
     (commitTerminal o s p).mainWorkRequested = true := by
   simp [commitTerminal, current, locked, openWindow, fresh, terminal, action,
@@ -1236,8 +1240,8 @@ theorem accepted_callback_spends_one_without_main_work (o : Observation)
     (current : qualified p.source o = true) (locked : s.locked = true)
     (openWindow : s.decisionOpen = true) (fresh : p.acknowledged = false)
     (terminal : p.terminal = .decision v) (action : v.action = .unlock)
-    (callback : isCallback v = true) (capacity : s.attempt < s.maxContinue) :
-    (commitTerminal o s p).state.attempt = s.attempt + 1 ∧
+    (callback : isCallback v = true) (capacity : s.primaryAttempt < s.maxContinue) :
+    (commitTerminal o s p).state.primaryAttempt = s.primaryAttempt + 1 ∧
     (commitTerminal o s p).state.locked = true ∧
     (commitTerminal o s p).state.callbackSuspended = true ∧
     (commitTerminal o s p).mainWorkRequested = false ∧
@@ -1250,14 +1254,14 @@ theorem accepted_unlock_spends_nothing (o : Observation) (s : RuntimeState) (p :
     (openWindow : s.decisionOpen = true) (fresh : p.acknowledged = false)
     (terminal : p.terminal = .decision v) (action : v.action = .unlock)
     (notCallback : isCallback v = false) :
-    (commitTerminal o s p).state.attempt = s.attempt ∧
+    (commitTerminal o s p).state.primaryAttempt = s.primaryAttempt ∧
     (commitTerminal o s p).state.locked = false ∧
     (commitTerminal o s p).entries = [.quietUnlock v.reasonType v.reason] := by
   simp [commitTerminal, current, locked, openWindow, fresh, terminal, action, notCallback]
 
 theorem failures_spend_no_continuation_unit (o : Observation) (s : RuntimeState)
     (p : Publication) (failure : p.terminal = .decisionFailed ∨ p.terminal = .executionError ∨
-      p.terminal = .cancelled) : (commitTerminal o s p).state.attempt = s.attempt := by
+      p.terminal = .cancelled) : (commitTerminal o s p).state.primaryAttempt = s.primaryAttempt := by
   unfold commitTerminal
   split
   · rfl
@@ -1283,9 +1287,9 @@ theorem unconfirmed_receipt_cannot_start_main_work (o : Observation) (s : Runtim
           · rfl
 
 theorem receipt_refund_requires_current_absence (current : Bool) (p : Publication)
-    (s : RuntimeState) (changed : (reconcileReceipt current p s).2.attempt ≠ s.attempt) :
+    (s : RuntimeState) (changed : (reconcileReceipt current p s).2.primaryAttempt ≠ s.primaryAttempt) :
     current = true ∧ p.receipt = .absent ∧
-    (reconcileReceipt current p s).2.attempt = s.attempt - 1 := by
+    (reconcileReceipt current p s).2.primaryAttempt = s.primaryAttempt - 1 := by
   unfold reconcileReceipt at changed ⊢
   split
   · rename_i guard
@@ -1296,9 +1300,9 @@ theorem receipt_refund_requires_current_absence (current : Bool) (p : Publicatio
     exact absurd rfl changed
 
 theorem reapply_preserves_budget_bound (o : Observation) (current : Bool)
-    (previousAttempt : Nat) (p : Publication) (s : RuntimeState)
-    (bound : s.attempt ≤ s.maxContinue) :
-    (reapplyContinuation o current previousAttempt p s).2.attempt ≤ s.maxContinue := by
+    (previousPrimaryAttempt : Nat) (p : Publication) (s : RuntimeState)
+    (bound : s.primaryAttempt ≤ s.maxContinue) :
+    (reapplyContinuation o current previousPrimaryAttempt p s).2.primaryAttempt ≤ s.maxContinue := by
   unfold reapplyContinuation
   split
   · rename_i guard
@@ -1309,9 +1313,9 @@ theorem reapply_preserves_budget_bound (o : Observation) (current : Bool)
   · exact bound
 
 theorem uncertain_publication_never_resends (o : Observation) (current : Bool)
-    (previousAttempt : Nat) (p : Publication) (s : RuntimeState)
+    (previousPrimaryAttempt : Nat) (p : Publication) (s : RuntimeState)
     (notAbsent : p.receipt ≠ .absent) :
-    receiptAllowsRetry p = false ∧ reapplyContinuation o current previousAttempt p s = (p, s) := by
+    receiptAllowsRetry p = false ∧ reapplyContinuation o current previousPrimaryAttempt p s = (p, s) := by
   simp [receiptAllowsRetry, notAbsent, reapplyContinuation]
 
 theorem recovery_is_history_only (entries : List MainEntry) :
@@ -1361,12 +1365,12 @@ theorem whitespace_only_custom_message_does_not_preempt (s : RuntimeState) :
 
 theorem content_bearing_custom_message_preempts (s : RuntimeState) :
     (preemptOnMessageStart (classifyMessageStart true true true false) s).decisionOpen = false ∧
-    (preemptOnMessageStart (classifyMessageStart true true true false) s).attempt = s.attempt := by
+    (preemptOnMessageStart (classifyMessageStart true true true false) s).primaryAttempt = s.primaryAttempt := by
   simp [preemptOnMessageStart, classifyMessageStart, carriesContent, cancelDecision]
 
 theorem image_bearing_custom_message_preempts (s : RuntimeState) :
     (preemptOnMessageStart (classifyMessageStart true true false true) s).decisionOpen = false ∧
-    (preemptOnMessageStart (classifyMessageStart true true false true) s).attempt = s.attempt := by
+    (preemptOnMessageStart (classifyMessageStart true true false true) s).primaryAttempt = s.primaryAttempt := by
   simp [preemptOnMessageStart, classifyMessageStart, carriesContent, cancelDecision]
 
 theorem non_user_or_custom_message_never_preempts (s : RuntimeState)
@@ -1387,9 +1391,9 @@ theorem missing_payload_is_foreign (textOnly blankText : Bool) :
 def PresentationSafety : Prop :=
   (∀ s, preemptOnMessageStart (classifyMessageStart true true true true) s = s) ∧
   (∀ s, (preemptOnMessageStart (classifyMessageStart true true true false) s).decisionOpen = false ∧
-    (preemptOnMessageStart (classifyMessageStart true true true false) s).attempt = s.attempt) ∧
+    (preemptOnMessageStart (classifyMessageStart true true true false) s).primaryAttempt = s.primaryAttempt) ∧
   (∀ s, (preemptOnMessageStart (classifyMessageStart true true false true) s).decisionOpen = false ∧
-    (preemptOnMessageStart (classifyMessageStart true true false true) s).attempt = s.attempt) ∧
+    (preemptOnMessageStart (classifyMessageStart true true false true) s).primaryAttempt = s.primaryAttempt) ∧
   (∀ s hasContentField textOnly blankText,
     preemptOnMessageStart (classifyMessageStart false hasContentField textOnly blankText) s = s) ∧
   (∀ text s, observeClassifiedUserMessageStart true true true text
@@ -1411,8 +1415,8 @@ def ProcessSafety : Prop :=
       (executePrivate source policy fork initial replacement review evidenceVerified afterReview afterCleanup)) ∧
   (∀ o s p, qualified p.source o = false → commitTerminal o s p = ⟨s, p, [], false⟩) ∧
   (∀ o s p, p.acknowledged = true → commitTerminal o s p = ⟨s, p, [], false⟩) ∧
-  (∀ o s p, s.attempt ≤ s.maxContinue →
-    (commitTerminal o s p).state.attempt ≤ s.maxContinue) ∧
+  (∀ o s p, s.primaryAttempt ≤ s.maxContinue →
+    (commitTerminal o s p).state.primaryAttempt ≤ s.maxContinue) ∧
   (∀ current p s, p.receipt ≠ .absent → reconcileReceipt current p s = (p, s)) ∧
   (∀ s, s.callbackSuspended = true → eligible s = false ∧ exhaustionEligible s = false) ∧
   (∀ o s p, p.receipt ≠ .confirmed → (commitTerminal o s p).mainWorkRequested = false) ∧
@@ -1444,4 +1448,4 @@ def main : IO Unit := do
       (OfficialPiIdleInquiry.classifyMessageStart true true true true) parent)
   IO.println s!"Presentation-only row keeps both ownership handlers inert: {decide (blank = parent)}"
   IO.println s!"Reported prerequisite guidance: {repr (OfficialPiIdleInquiry.repeatedActionGuidance (.unresolved "fresh user apply invocation"))}"
-  IO.println "process_is_correct: modeled one-response/write join, three/six bounds, same-child correction and one reconsideration, terminal-only handoff, one bounded human-only failure notice naming the exact fork's session file, source guards, shared budget, receipt uncertainty, callback suspension, presentation-only ownership, history-only recovery. Host/provider boundary observations and eventual return are assumptions; no LLM-quality, hardware, or final-wire claim."
+  IO.println "process_is_correct: modeled one-response/write join, three/six bounds, same-child correction and one reconsideration, terminal-only handoff, one bounded human-only failure notice naming the exact fork's session file, source guards, primary continuation accounting, receipt uncertainty, callback suspension, presentation-only ownership, history-only recovery. Host/provider boundary observations and eventual return are assumptions; no LLM-quality, hardware, or final-wire claim."

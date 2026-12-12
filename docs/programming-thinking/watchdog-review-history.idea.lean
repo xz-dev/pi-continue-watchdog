@@ -255,7 +255,7 @@ def recoverPrivateOne (eligible : List Nat) (start : PrivateStart)
     review := recoverOne eligible associated }
 
 -- Unified recovery reads both transports without recovering a child, lock, retry allowance, or file authority.
--- OperationalState is opaque, including ownership, cancellation, receipts/rollback, callbacks, and shared budgets.
+-- OperationalState is opaque, including ownership, cancellation, receipts/rollback, callbacks, and the primary/hard-total continuation ledgers.
 inductive Recovered where
   | legacy (review : HistoricalReview)
   | privateReview (review : PrivateHistory)

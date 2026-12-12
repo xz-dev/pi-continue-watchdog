@@ -8,7 +8,7 @@ Defines which configuration keys the continue watchdog honors and how removed ke
 
 ### Requirement: Effective configuration keys
 The watchdog SHALL honor these configuration keys with existing per-field validation and precedence of built-ins, global, then trusted project:
-- `maxContinue`, the plugin-specific shared budget for accepted callback suspensions and accepted, durably published continuations per lock cycle, defaulting to `10`;
+- `maxContinue`, the plugin-specific primary non-fallback allowance for accepted callback suspensions and accepted, durably published non-recovery continuations per genuine user-message cycle, defaulting to `10`; the hard total automatic continuation ceiling is three times the effective allowance;
 - `decisionPrompt`, internal guidance before the fixed two-action decision contract;
 - `continuePrompt`, configured continuation guidance retained alongside the accepted next-action reason;
 - `reasonTypes`, allowed types for the `unlock` wire action, including the configured built-in callback-suspension exception, used by runtime validation, public structural constraints, and authorized decision guidance;
@@ -18,11 +18,12 @@ The watchdog SHALL honor these configuration keys with existing per-field valida
 - `decisionThinkingCap`, the highest thinking level of the private decision child, governed by the private-fork-decisions capability, defaulting to `medium`;
 - `decisionThinkingCapExclude`, model substrings for which the private-fork-decisions capability skips that cap, defaulting to `claude-3`, `claude-opus-4`, `claude-sonnet-4`, `claude-haiku-4`, `gpt-5`, `/o1`, `/o3` and `/o4-`.
 
-`maxContinue` SHALL be a safe integer from 1 through 10. Invalid higher-precedence values SHALL preserve valid lower-precedence values, without coercion or clamping. This setting SHALL NOT change Pi/provider transport retries, decision-format allowances, or review/reconsideration limits. `decisionThinkingCap` SHALL be exactly one of the strings `inherit`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; any other value, including other letter case or surrounding whitespace, SHALL be diagnosed and SHALL preserve the valid lower-precedence value. `decisionThinkingCap` SHALL NOT change the main session's thinking level. `decisionThinkingCapExclude` SHALL be an array whose entries are strings that are nonblank after trimming; entries SHALL be trimmed and compared case-insensitively as substrings of the lowercase `provider/id`. A valid list, including an empty list, SHALL replace the default; an empty list disables exclusion. A non-array, or an array with any non-string or blank entry, SHALL be diagnosed and SHALL preserve the valid lower-precedence value. Existing prompt length, nonblank reason-list validation, normalization, safe fallback, and diagnostics SHALL remain unchanged. `idleDelaySeconds` SHALL remain accepted for compatibility without altering the fixed fence. No duration setting, callback-specific budget, or template language SHALL replace retired timed waits. Configured prompt text SHALL NOT bypass runtime authorization or restore acceptance of the wait action. Effective reason types SHALL appear using their configured spellings as enum values in the public `cw` schema without explanatory field descriptions. Schema generation, argument preparation, and runtime validation SHALL use the same effective reason configuration; the schema SHALL NOT freeze built-in types while validation accepts a different loaded configuration.
+`maxContinue` SHALL be a safe integer from 1 through 10. The hard total automatic continuation ceiling SHALL be exactly three times the effective `maxContinue` and SHALL NOT be separately configurable. Invalid higher-precedence values SHALL preserve valid lower-precedence values, without coercion or clamping. This setting SHALL NOT change Pi/provider transport retries, decision-format allowances, or review/reconsideration limits. `decisionThinkingCap` SHALL be exactly one of the strings `inherit`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; any other value, including other letter case or surrounding whitespace, SHALL be diagnosed and SHALL preserve the valid lower-precedence value. `decisionThinkingCap` SHALL NOT change the main session's thinking level. `decisionThinkingCapExclude` SHALL be an array whose entries are strings that are nonblank after trimming; entries SHALL be trimmed and compared case-insensitively as substrings of the lowercase `provider/id`. A valid list, including an empty list, SHALL replace the default; an empty list disables exclusion. A non-array, or an array with any non-string or blank entry, SHALL be diagnosed and SHALL preserve the valid lower-precedence value. Existing prompt length, nonblank reason-list validation, normalization, safe fallback, and diagnostics SHALL remain unchanged. `idleDelaySeconds` SHALL remain accepted for compatibility without altering the fixed fence. No duration setting, callback-specific budget, or template language SHALL replace retired timed waits. Configured prompt text SHALL NOT bypass runtime authorization or restore acceptance of the wait action. Effective reason types SHALL appear using their configured spellings as enum values in the public `cw` schema without explanatory field descriptions. Schema generation, argument preparation, and runtime validation SHALL use the same effective reason configuration; the schema SHALL NOT freeze built-in types while validation accepts a different loaded configuration.
 
 #### Scenario: Default plugin allowance
 - **WHEN** no valid `maxContinue` is configured
-- **THEN** the effective plugin budget is ten
+- **THEN** the effective primary non-fallback allowance is ten
+- **AND** the derived hard total automatic continuation ceiling is thirty
 - **AND** unrelated Pi/provider retry settings remain unchanged
 
 #### Scenario: Custom reason types
@@ -31,9 +32,14 @@ The watchdog SHALL honor these configuration keys with existing per-field valida
 - **AND** the public schema includes their configured spellings together with the effective continuation types
 
 #### Scenario: Continuation-only retry accounting
-- **WHEN** `maxContinue` is two and a cycle accepts one published continuation and then callback suspension
-- **THEN** two units are consumed from that one budget
+- **WHEN** `maxContinue` is two and a cycle accepts one published non-recovery continuation and then callback suspension
+- **THEN** two primary units and two hard total units are consumed
 - **AND** the final callback wait is retained until actual resumed work settles, without a separate waiting budget
+
+#### Scenario: Recovery uses only the derived hard ceiling
+- **GIVEN** `maxContinue` is two and no units have been consumed in the current user-message cycle
+- **WHEN** one `WATCHDOG_RECOVERY` continuation is accepted and durably published
+- **THEN** one hard total unit is consumed and zero primary units are consumed
 
 #### Scenario: Obsolete instructions in a custom prompt
 - **WHEN** custom decision guidance still suggests `action: "wait"`

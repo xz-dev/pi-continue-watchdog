@@ -62,6 +62,7 @@ import {
 	parseDecisionFoldDetails,
 } from "./context-fold.js";
 import {
+	type ContinuationChargeKind,
 	type ControllerEffect,
 	type ControllerTransition,
 	createLockDecisionController,
@@ -495,6 +496,8 @@ export interface WatchdogTriggerStatus {
 	readonly main: boolean;
 	readonly locked: boolean | null;
 	readonly attempt: number | null;
+	readonly primaryAttempt: number | null;
+	readonly totalAttempt: number | null;
 	readonly maxContinue: number;
 	readonly blocker: WatchdogTriggerBlocker | null;
 	readonly gracePhase: "blocked" | "grace" | "ready";
@@ -820,7 +823,9 @@ export function createDecisionRuntime(
 		readonly message: Parameters<ExtensionAPI["sendMessage"]>[0];
 		readonly watchdogEvent: ReturnType<typeof createContinueWatchdogEvent>;
 		readonly controller: LockDecisionController;
-		readonly attempt: number;
+		readonly chargeKind: ContinuationChargeKind;
+		readonly primaryAttempt: number;
+		readonly totalAttempt: number;
 		readonly body: string;
 		readonly reasonType: string;
 		readonly reason: string;
@@ -1347,10 +1352,17 @@ export function createDecisionRuntime(
 			(publication.confirmed === null || publication.confirmed() === false) &&
 			publicationCycle === previousPublicationCycle + 1 &&
 			options.controllerHolder.controller === publication.controller &&
-			publication.controller.snapshot.attempt === publication.attempt &&
+			publication.controller.snapshot.primaryAttempt ===
+				publication.primaryAttempt &&
+			publication.controller.snapshot.totalAttempt ===
+				publication.totalAttempt &&
 			!publication.controller.snapshot.decisionOpen
 		) {
-			publication.controller.rollbackValidContinue();
+			publication.controller.rollbackValidContinue(
+				publication.chargeKind,
+				publication.primaryAttempt,
+				publication.totalAttempt,
+			);
 		}
 		pendingContinuationPublication = null;
 		localActivityGeneration += 1;
@@ -3282,6 +3294,8 @@ export function createDecisionRuntime(
 			main: claim !== null && owns(claim),
 			locked: controllerSnapshot?.locked ?? null,
 			attempt: controllerSnapshot?.attempt ?? null,
+			primaryAttempt: controllerSnapshot?.primaryAttempt ?? null,
+			totalAttempt: controllerSnapshot?.totalAttempt ?? null,
 			maxContinue: config.maxContinue,
 			blocker,
 			gracePhase: grace.phase,
@@ -4149,10 +4163,16 @@ export function createDecisionRuntime(
 				pendingContinuationPublication = null;
 				if (
 					options.controllerHolder.controller === pending.controller &&
-					pending.controller.snapshot.attempt === pending.attempt &&
+					pending.controller.snapshot.primaryAttempt ===
+						pending.primaryAttempt &&
+					pending.controller.snapshot.totalAttempt === pending.totalAttempt &&
 					!pending.controller.snapshot.decisionOpen
 				) {
-					pending.controller.rollbackValidContinue();
+					pending.controller.rollbackValidContinue(
+						pending.chargeKind,
+						pending.primaryAttempt,
+						pending.totalAttempt,
+					);
 					finalBudgetWork = null;
 				}
 				retainInquiryCleanup(pending.active);
@@ -4199,6 +4219,7 @@ export function createDecisionRuntime(
 		const pending = pendingContinuationPublication;
 		if (pending === null || pending.confirmed !== null || pending.sending)
 			return false;
+		const primaryDelta = pending.chargeKind === "primary" ? 1 : 0;
 		const ledgerCurrent = (): boolean =>
 			pendingContinuationPublication === pending &&
 			owns(pending.active.claim) &&
@@ -4208,8 +4229,10 @@ export function createDecisionRuntime(
 			pending.controller.snapshot.locked &&
 			!pending.controller.snapshot.decisionOpen &&
 			!pending.controller.snapshot.decisionFailed &&
-			pending.controller.snapshot.attempt ===
-				pending.attempt - (pending.charged ? 0 : 1);
+			pending.controller.snapshot.primaryAttempt ===
+				pending.primaryAttempt - (pending.charged ? 0 : primaryDelta) &&
+			pending.controller.snapshot.totalAttempt ===
+				pending.totalAttempt - (pending.charged ? 0 : 1);
 		const current = (): boolean => {
 			const fence = options.processDomain?.snapshot.fence;
 			return (
@@ -4233,7 +4256,11 @@ export function createDecisionRuntime(
 			if (
 				pending.charged &&
 				ledgerCurrent() &&
-				pending.controller.rollbackValidContinue().applied
+				pending.controller.rollbackValidContinue(
+					pending.chargeKind,
+					pending.primaryAttempt,
+					pending.totalAttempt,
+				).applied
 			)
 				pending.charged = false;
 		};
@@ -4285,7 +4312,11 @@ export function createDecisionRuntime(
 			if (!current()) return discard();
 			if (!pending.charged) {
 				if (
-					!pending.controller.reapplyValidContinue(pending.attempt - 1).applied
+					!pending.controller.reapplyValidContinue(
+						pending.chargeKind,
+						pending.primaryAttempt,
+						pending.totalAttempt,
+					).applied
 				)
 					return discard();
 				pending.charged = true;
@@ -4520,7 +4551,7 @@ export function createDecisionRuntime(
 							`Watchdog failed (${failure.stage}); no stop decision was accepted. ` +
 							`${failure.nextStep} ` +
 							"Stop at a user approval, permission, or verified wait boundary.",
-						transition: controllerAtCommit.recordValidContinue(
+						transition: controllerAtCommit.recordValidRecoveryContinue(
 							active.decisionId,
 						),
 					}
@@ -4702,7 +4733,9 @@ export function createDecisionRuntime(
 				active,
 				cycleId: finalCycleId,
 				controller: controllerAtCommit,
-				attempt: finalization.transition.snapshot.attempt,
+				chargeKind: recover ? "recovery" : "primary",
+				primaryAttempt: finalization.transition.snapshot.primaryAttempt,
+				totalAttempt: finalization.transition.snapshot.totalAttempt,
 				publicationCycle: publicationCycleAtCommit,
 				lifecycleGeneration: lifecycleAtCommit,
 				generation: active.aggregateGeneration,

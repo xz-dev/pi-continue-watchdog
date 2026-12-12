@@ -30,6 +30,8 @@ test("initial snapshot is unlocked with no decision window", () => {
 	assert.deepEqual(controller().snapshot, {
 		locked: false,
 		attempt: 0,
+		primaryAttempt: 0,
+		totalAttempt: 0,
 		exhausted: false,
 		callbackSuspended: false,
 		decisionFailed: false,
@@ -55,6 +57,8 @@ test("lock and main user start reset accounting and close pending decisions", ()
 	assert.deepEqual(state.snapshot, {
 		locked: true,
 		attempt: 0,
+		primaryAttempt: 0,
+		totalAttempt: 0,
 		exhausted: false,
 		callbackSuspended: false,
 		decisionFailed: false,
@@ -97,7 +101,7 @@ test("unlock closes pending work while preserving visible accounting", () => {
 	assert.equal(state.snapshot.decisionOpen, false);
 });
 
-test("valid continues consume only the retry budget and exhaust at max", () => {
+test("valid continues consume primary and total budgets and exhaust at max", () => {
 	const state = controller(3);
 	state.lock();
 
@@ -105,9 +109,43 @@ test("valid continues consume only the retry budget and exhaust at max", () => {
 		const continued = state.recordValidContinue(openDecision(state));
 		assert.deepEqual(effectKinds(continued), ["restoreDecisionTools"]);
 		assert.equal(state.snapshot.attempt, attempt);
+		assert.equal(state.snapshot.primaryAttempt, attempt);
+		assert.equal(state.snapshot.totalAttempt, attempt);
 		assert.equal(state.snapshot.exhausted, attempt === 3);
 	}
 
+	assert.equal(state.beginDecision(Number.MAX_SAFE_INTEGER).applied, false);
+});
+
+test("recovery continues consume only the hard total budget", () => {
+	const state = controller(2);
+	state.lock();
+
+	for (let attempt = 1; attempt <= 6; attempt += 1) {
+		const continued = state.recordValidRecoveryContinue(openDecision(state));
+		assert.equal(continued.applied, true);
+		assert.equal(state.snapshot.attempt, attempt);
+		assert.equal(state.snapshot.primaryAttempt, 0);
+		assert.equal(state.snapshot.totalAttempt, attempt);
+		assert.equal(state.snapshot.exhausted, attempt === 6);
+	}
+
+	assert.equal(state.beginDecision(Number.MAX_SAFE_INTEGER).applied, false);
+});
+
+test("hard total exhaustion can win before primary exhaustion", () => {
+	const state = controller(2);
+	state.lock();
+	for (let index = 0; index < 3; index += 1)
+		state.recordValidRecoveryContinue(openDecision(state));
+	state.recordValidContinue(openDecision(state));
+	state.recordValidRecoveryContinue(openDecision(state));
+	assert.equal(state.snapshot.exhausted, false);
+	state.recordValidRecoveryContinue(openDecision(state));
+	assert.equal(state.snapshot.primaryAttempt, 1);
+	assert.equal(state.snapshot.totalAttempt, 6);
+	assert.equal(state.snapshot.attempt, 6);
+	assert.equal(state.snapshot.exhausted, true);
 	assert.equal(state.beginDecision(Number.MAX_SAFE_INTEGER).applied, false);
 });
 
@@ -174,6 +212,8 @@ test("invalid decisions re-ask twice without retry consumption, then fail closed
 		{ kind: "decisionFailed", error: "third" },
 	]);
 	assert.equal(state.snapshot.attempt, 0);
+	assert.equal(state.snapshot.primaryAttempt, 0);
+	assert.equal(state.snapshot.totalAttempt, 0);
 	assert.equal(state.snapshot.decisionFailed, true);
 	assert.equal(state.snapshot.decisionOpen, false);
 	assert.equal(state.beginDecision(Number.MAX_SAFE_INTEGER).applied, false);
@@ -193,10 +233,14 @@ test("transactional rollback restores invalid and continue accounting", () => {
 
 	state.recordValidContinue(activeDecisionId);
 	assert.equal(state.snapshot.attempt, 1);
-	assert.equal(state.rollbackValidContinue().applied, true);
+	assert.equal(state.snapshot.primaryAttempt, 1);
+	assert.equal(state.snapshot.totalAttempt, 1);
+	assert.equal(state.rollbackValidContinue("primary", 1, 1).applied, true);
 	assert.equal(state.snapshot.attempt, 0);
+	assert.equal(state.snapshot.primaryAttempt, 0);
+	assert.equal(state.snapshot.totalAttempt, 0);
 	assert.equal(state.snapshot.exhausted, false);
-	assert.equal(state.rollbackValidContinue().applied, false);
+	assert.equal(state.rollbackValidContinue("primary", 1, 1).applied, false);
 });
 
 test("invalidating and unlocking require the current decision id", () => {
@@ -258,6 +302,8 @@ test("resumed invalid accounting keeps the three-response bound, separate from m
 		assert.equal(state.beginDecision(0).applied, false);
 		assert.equal(state.snapshot.invalidDecisionAttempts, 3);
 		assert.equal(state.snapshot.attempt, 0);
+		assert.equal(state.snapshot.primaryAttempt, 0);
+		assert.equal(state.snapshot.totalAttempt, 0);
 		assert.equal(state.snapshot.exhausted, false);
 	}
 });
@@ -266,26 +312,60 @@ test("postcommit reapply changes only the expected rolled-back continuation coun
 	const state = controller(2);
 	state.lock();
 	state.recordValidContinue(openDecision(state));
-	state.rollbackValidContinue();
-	for (const count of [-1, 0.5, 1, 2, Number.NaN])
-		assert.equal(state.reapplyValidContinue(count).applied, false);
-	assert.deepEqual(state.reapplyValidContinue(0).effects, []);
+	assert.equal(state.rollbackValidContinue("primary", 1, 1).applied, true);
+	for (const [primary, total] of [
+		[-1, -1],
+		[0, 0],
+		[1, 0],
+		[0, 1],
+		[1.5, 1],
+		[1, Number.NaN],
+	])
+		assert.equal(
+			state.reapplyValidContinue("primary", primary, total).applied,
+			false,
+		);
+	assert.deepEqual(state.reapplyValidContinue("primary", 1, 1).effects, []);
 	assert.equal(state.snapshot.attempt, 1);
-	assert.equal(state.reapplyValidContinue(0).applied, false);
+	assert.equal(state.snapshot.primaryAttempt, 1);
+	assert.equal(state.snapshot.totalAttempt, 1);
+	assert.equal(state.reapplyValidContinue("primary", 1, 1).applied, false);
 	state.recordValidContinue(openDecision(state));
-	state.rollbackValidContinue();
-	assert.equal(state.reapplyValidContinue(1).applied, true);
+	assert.equal(state.rollbackValidContinue("primary", 2, 2).applied, true);
+	assert.equal(state.reapplyValidContinue("primary", 2, 2).applied, true);
 	assert.equal(state.snapshot.exhausted, true);
-	assert.equal(state.reapplyValidContinue(2).applied, false);
+	assert.equal(state.reapplyValidContinue("primary", 2, 2).applied, false);
 	state.lock();
 	openDecision(state);
-	assert.equal(state.reapplyValidContinue(0).applied, false);
+	assert.equal(state.reapplyValidContinue("primary", 1, 1).applied, false);
 	state.unlock();
-	assert.equal(state.reapplyValidContinue(0).applied, false);
+	assert.equal(state.reapplyValidContinue("primary", 1, 1).applied, false);
 	state.lock();
 	const id = openDecision(state);
 	for (let i = 0; i < 3; i += 1) state.recordInvalidDecision(id, "invalid");
-	assert.equal(state.reapplyValidContinue(0).applied, false);
+	assert.equal(state.reapplyValidContinue("primary", 1, 1).applied, false);
+});
+
+test("recovery rollback and reapply are outcome-specific and exact", () => {
+	const state = controller(2);
+	state.lock();
+	state.recordValidRecoveryContinue(openDecision(state));
+	assert.equal(state.snapshot.primaryAttempt, 0);
+	assert.equal(state.snapshot.totalAttempt, 1);
+	assert.equal(state.rollbackValidContinue("primary", 0, 1).applied, false);
+	assert.equal(state.rollbackValidContinue("recovery", 0, 1).applied, true);
+	assert.equal(state.snapshot.primaryAttempt, 0);
+	assert.equal(state.snapshot.totalAttempt, 0);
+	assert.equal(state.reapplyValidContinue("primary", 0, 1).applied, false);
+	assert.equal(state.reapplyValidContinue("recovery", 0, 1).applied, true);
+	assert.equal(state.snapshot.primaryAttempt, 0);
+	assert.equal(state.snapshot.totalAttempt, 1);
+
+	state.lock();
+	assert.equal(state.snapshot.primaryAttempt, 0);
+	assert.equal(state.snapshot.totalAttempt, 0);
+	state.recordValidContinue(openDecision(state));
+	assert.equal(state.rollbackValidContinue("recovery", 0, 1).applied, false);
 });
 
 test("snapshots are fresh and construction copies retry config", () => {
@@ -328,8 +408,8 @@ test("callback suspension shares the budget, retains the lock, and blocks inquir
 	// Stale/duplicate results, idle observations and rollback spend nothing.
 	assert.equal(state.recordValidCallbackSuspension(id).applied, false);
 	assert.equal(state.beginDecision(Number.MAX_SAFE_INTEGER).applied, false);
-	assert.equal(state.rollbackValidContinue().applied, false);
-	assert.equal(state.reapplyValidContinue(1).applied, false);
+	assert.equal(state.rollbackValidContinue("primary", 2, 2).applied, false);
+	assert.equal(state.reapplyValidContinue("primary", 2, 2).applied, false);
 	assert.equal(state.snapshot.attempt, 2);
 	// Callback work resumes the same cycle without spending or replenishing.
 	assert.equal(state.resumeFromCallback().applied, true);

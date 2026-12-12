@@ -1926,6 +1926,8 @@ for (const cancel of [
 		);
 		assert.equal(fired, true);
 		assert.equal(harness.controller.snapshot.attempt, 0);
+		assert.equal(harness.controller.snapshot.primaryAttempt, 0);
+		assert.equal(harness.controller.snapshot.totalAttempt, 0);
 		if (cancel === "manual") await harness.unlock();
 		else if (cancel === "restart-ABA") {
 			harness.runtime.restartLockCycle();
@@ -1935,7 +1937,7 @@ for (const cancel of [
 				.effects.find((effect) => effect.kind === "openDecisionWindow");
 			assert.ok(opened?.kind === "openDecisionWindow");
 			harness.controller.recordValidContinue(opened.decisionId);
-			harness.controller.rollbackValidContinue();
+			harness.controller.rollbackValidContinue("primary", 1, 1);
 		} else if (cancel === "takeover")
 			await harness.fire("input", { source: "rpc", text: "New task" });
 		else if (cancel === "branch-retirement") {
@@ -1947,6 +1949,8 @@ for (const cancel of [
 		await harness.fire("agent_settled", { type: "agent_settled" });
 		await flush(harness);
 		assert.equal(harness.controller.snapshot.attempt, 0);
+		assert.equal(harness.controller.snapshot.primaryAttempt, 0);
+		assert.equal(harness.controller.snapshot.totalAttempt, 0);
 		assert.equal(
 			harness.sent.some(
 				(e) =>
@@ -2361,7 +2365,7 @@ test("review freezes parent macro evidence before private correction/reconsidera
 });
 
 for (const action of ["continue", "callback"] as const) {
-	test(`reviewed replacement ${action} spends last shared budget unit exactly once`, async () => {
+	test(`reviewed replacement ${action} spends last primary and hard-total units exactly once`, async () => {
 		const harness = createHarness({
 			config: { ...CALLBACK_ENABLED, maxContinue: 1 },
 			reviewResult: async () => reviewResult("challenged"),
@@ -2377,6 +2381,8 @@ for (const action of ["continue", "callback"] as const) {
 			),
 		);
 		assert.equal(harness.controller.snapshot.attempt, 1);
+		assert.equal(harness.controller.snapshot.primaryAttempt, 1);
+		assert.equal(harness.controller.snapshot.totalAttempt, 1);
 		assert.equal(harness.controller.snapshot.exhausted, true);
 		assert.equal(harness.controller.snapshot.locked, true);
 		assert.equal(

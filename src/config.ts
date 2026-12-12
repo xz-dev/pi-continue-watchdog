@@ -6,7 +6,8 @@
  * Validation:
  * - idleDelaySeconds remains accepted for configuration compatibility only;
  *   automatic inquiries always use the fixed ten-second runtime fence.
- * - maxContinue is a safe integer in [1, 10] (shared continue/callback budget).
+ * - maxContinue is a safe integer in [1, 10] (primary non-recovery
+ *   continue/callback allowance; the hard total ceiling is exactly triple).
  * - reasonTypes and continueReasonTypes are nonempty arrays of trim-nonblank
  *   strings; valid lists replace the defaults.
  * - decisionPrompt and continuePrompt are non-blank bounded Unicode strings.
@@ -142,7 +143,7 @@ export function skipsThinkingCap(
 export interface ContinueWatchdogConfig {
 	/** @deprecated Accepted and preserved, but the inquiry fence is fixed at 10s. */
 	idleDelaySeconds: number;
-	/** Shared per-cycle budget for accepted continuations and callback suspensions. */
+	/** Primary per-cycle allowance for accepted non-recovery continuations and callback suspensions. */
 	maxContinue: number;
 	/** Configurable guidance embedded in the fixed watchdog decision prompt. */
 	decisionPrompt: string;

@@ -8,11 +8,15 @@ inductive Stage where
   deriving DecidableEq, Repr
 
 structure Ledger where
-  attempts : Nat
-  limit : Nat
+  primary : Nat
+  primaryLimit : Nat
+  total : Nat
   streak : Nat
   pending : Option Stage := none
   deriving DecidableEq, Repr
+
+-- The hard total ceiling is derived, never independently configured.
+def hardTotalLimit (ledger : Ledger) : Nat := 3 * ledger.primaryLimit
 
 structure Authority where
   currentIdle : Bool
@@ -24,7 +28,8 @@ structure Authority where
 def eligible (ledger : Ledger) (authority : Authority) : Bool :=
   authority.currentIdle && authority.outstandingAuthorized &&
     !authority.permissionBoundary && !authority.verifiedWait &&
-    decide (ledger.attempts < ledger.limit) && decide (ledger.streak < 3)
+    decide (ledger.primary < ledger.primaryLimit) &&
+    decide (ledger.total < hardTotalLimit ledger) && decide (ledger.streak < 3)
 
 def offer (ledger : Ledger) (authority : Authority) (stage : Stage) : Ledger :=
   if ledger.pending.isNone && eligible ledger authority then { ledger with pending := some stage }
@@ -37,10 +42,11 @@ def settle (ledger : Ledger) (current durable : Bool) : Ledger :=
   | none => ledger
   | some _ =>
     if current && durable then
-      { ledger with attempts := ledger.attempts + 1, streak := ledger.streak + 1, pending := none }
+      { ledger with total := ledger.total + 1, streak := ledger.streak + 1, pending := none }
     else { ledger with pending := none }
 
-def acceptOrdinaryDecision (ledger : Ledger) : Ledger := { ledger with streak := 0 }
+-- Only durable publication of a non-fallback outcome clears the recovery streak.
+def publishNonFallbackOutcome (ledger : Ledger) : Ledger := { ledger with streak := 0 }
 
 theorem no_authorized_work_no_offer (ledger : Ledger) (authority : Authority) (stage : Stage)
     (unknown : authority.outstandingAuthorized = false) : offer ledger authority stage = ledger := by
@@ -50,24 +56,31 @@ theorem no_fourth (ledger : Ledger) (authority : Authority) (stage : Stage)
     (cap : 3 ≤ ledger.streak) : offer ledger authority stage = ledger := by
   simp [offer, eligible, Nat.not_lt.mpr cap]
 
-theorem shared_budget_wins (ledger : Ledger) (authority : Authority) (stage : Stage)
-    (cap : ledger.limit ≤ ledger.attempts) : offer ledger authority stage = ledger := by
+theorem primary_budget_wins (ledger : Ledger) (authority : Authority) (stage : Stage)
+    (cap : ledger.primaryLimit ≤ ledger.primary) : offer ledger authority stage = ledger := by
+  simp [offer, eligible, Nat.not_lt.mpr cap]
+
+theorem hard_total_budget_wins (ledger : Ledger) (authority : Authority) (stage : Stage)
+    (cap : hardTotalLimit ledger ≤ ledger.total) : offer ledger authority stage = ledger := by
   simp [offer, eligible, Nat.not_lt.mpr cap]
 
 theorem receipt_once (ledger : Ledger) (current durable : Bool) :
     settle (settle ledger current durable) current durable = settle ledger current durable := by
   cases ledger with
-  | mk attempts limit streak pending =>
+  | mk primary primaryLimit total streak pending =>
     cases current <;> cases durable <;> cases pending <;> rfl
 
 theorem no_charge_without_receipt (ledger : Ledger) (current : Bool) :
-    (settle ledger current false).attempts = ledger.attempts ∧
+    (settle ledger current false).primary = ledger.primary ∧
+    (settle ledger current false).total = ledger.total ∧
     (settle ledger current false).streak = ledger.streak := by
   cases ledger with
-  | mk attempts limit streak pending => cases pending <;> simp [settle]
+  | mk primary primaryLimit total streak pending => cases pending <;> simp [settle]
 
-theorem ordinary_reset_preserves_budget (ledger : Ledger) :
-    (acceptOrdinaryDecision ledger).attempts = ledger.attempts := rfl
+theorem non_fallback_reset_preserves_ledgers (ledger : Ledger) :
+    (publishNonFallbackOutcome ledger).primary = ledger.primary ∧
+    (publishNonFallbackOutcome ledger).total = ledger.total :=
+  ⟨rfl, rfl⟩
 
 inductive DependencyObservation where
   | exactLive | exactTerminal | missingTarget | missingPrerequisite | mismatched

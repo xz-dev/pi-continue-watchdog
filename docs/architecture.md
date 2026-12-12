@@ -51,7 +51,7 @@ A terminal ordinary main error unlocks immediately; an actual main abort keeps i
 | `src/hub.ts` | Same-process attachment registration, main election and aggregate activity |
 | `src/process-domain.ts` | Authenticated cross-process activity and generation fences |
 | `src/activity-grace.ts` | One replaceable fixed ten-second idle fence |
-| `src/controller.ts` | Pure lock, shared continue/callback budget, suspension, invalid-response and exhaustion state |
+| `src/controller.ts` | Pure lock, dual primary/hard-total continue/callback ledgers, suspension, invalid-response and exhaustion state |
 | `src/runtime.ts` | Source/owner fencing, private operation lifecycle, optional review, terminal finalization, publication receipts, continuation scheduling and hooks |
 | `src/private-decision.ts` | Owned temporary file, same-child inquiry/correction loop, one optional reconsideration and terminal cleanup |
 | `src/decision-protocol.ts` | Shared payload validation, file-result prompt/correction policy and retained legacy protocol helpers |

@@ -2637,7 +2637,7 @@ test("decision-specific packet excludes Procward raw CI results and workflow exp
 	);
 });
 
-for (const { name, sequence, maxContinue } of [
+for (const { name, sequence, maxContinue, budgetWins = false } of [
 	{
 		name: "three consecutive failures then stop",
 		sequence: "FFFF",
@@ -2654,9 +2654,10 @@ for (const { name, sequence, maxContinue } of [
 		maxContinue: 8,
 	},
 	{
-		name: "shared budget wins before the streak limit",
-		sequence: "F",
-		maxContinue: 1,
+		name: "hard total budget wins before the streak limit",
+		sequence: "FFFCFF",
+		maxContinue: 2,
+		budgetWins: true,
 	},
 ])
 	test(`settled watchdog recovery: ${name}`, async () => {
@@ -2679,8 +2680,7 @@ for (const { name, sequence, maxContinue } of [
 			seededActiveTask(),
 		);
 		await startIdle(harness);
-		const budgetWins = sequence.length === maxContinue;
-		const expectedTurns = budgetWins ? maxContinue : sequence.length - 1;
+		const expectedTurns = budgetWins ? sequence.length : sequence.length - 1;
 		for (const [index, outcome] of Array.from(sequence).entries()) {
 			const inquiry = index + 1;
 			if (inquiry === 1) await harness.openDecision();
@@ -2728,6 +2728,17 @@ for (const { name, sequence, maxContinue } of [
 			if (inquiry > expectedTurns) break;
 			assert.equal(harness.controller.snapshot.locked, true);
 			assert.equal(harness.controller.snapshot.attempt, inquiry);
+			if (budgetWins) {
+				const expectedPrimary = sequence
+					.slice(0, inquiry)
+					.split("")
+					.filter((letter) => letter === "C").length;
+				assert.equal(
+					harness.controller.snapshot.primaryAttempt,
+					expectedPrimary,
+				);
+				assert.equal(harness.controller.snapshot.totalAttempt, inquiry);
+			}
 			const fold = harness.sent.findLast(
 				({ message }) =>
 					parseDecisionFoldDetails(message.details)?.watchdogOutcome ===

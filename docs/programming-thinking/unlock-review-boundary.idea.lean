@@ -283,7 +283,7 @@ def RunInvariant (operation : Operation) (result : PrivateRun) : Prop :=
   (result.reconsideration.isSome = true →
     ∃ report, result.review = some report ∧ report.disposition = some .challenged)
 
--- Parent accounting models the net state after the existing publication/rollback protocol, assuming truthful correlated receipts and currentness. Callback suspension spends the same budget but is not continuation publication.
+-- Parent accounting models the net state after the existing publication/rollback protocol, assuming truthful correlated receipts and currentness. This slice covers only non-recovery continuation and callback suspension, whose primary and hard-total charges move in lockstep; the counter below is therefore the primary `maxContinue` counter. Callback suspension is charged but is not continuation publication. The asymmetric WATCHDOG_RECOVERY charge is modeled in watchdog-failure-recovery.idea.lean.
 inductive ReceiptObservation where
   | confirmed | absent | unknown | busyBeforeStart
   deriving DecidableEq, Repr
@@ -295,8 +295,8 @@ inductive Effect where
 structure ParentState where
   current : Bool
   terminalApplied : Bool
-  budgetUsed : Nat
-  budgetLimit : Nat
+  primaryUsed : Nat
+  primaryLimit : Nat
   callbackSuspended : Bool
   locked : Bool
   effect : Option Effect
@@ -309,17 +309,17 @@ def accept (state : ParentState) (terminal : Option TerminalOutcome)
     | some (.decision candidate) =>
       match candidate.action with
       | .continueWork =>
-        if receipt == .confirmed && state.budgetUsed < state.budgetLimit then
+        if receipt == .confirmed && state.primaryUsed < state.primaryLimit then
           { state with
             terminalApplied := true
-            budgetUsed := state.budgetUsed + 1
+            primaryUsed := state.primaryUsed + 1
             effect := some .continueMain }
         else state
       | .waitCallback =>
-        if state.budgetUsed < state.budgetLimit then
+        if state.primaryUsed < state.primaryLimit then
           { state with
             terminalApplied := true
-            budgetUsed := state.budgetUsed + 1
+            primaryUsed := state.primaryUsed + 1
             callbackSuspended := true
             effect := some .suspendCallback }
         else state
@@ -499,9 +499,9 @@ theorem nondecision_has_no_effect (state : ParentState) (outcome : InquiryOutcom
     accept state (terminalOf outcome) receipt = state := by
   cases outcome <;> simp_all [terminalOf, accept]
 
-theorem final_shared_budget_bound (state : ParentState) (terminal : Option TerminalOutcome)
+theorem final_primary_budget_bound (state : ParentState) (terminal : Option TerminalOutcome)
     (receipt : ReceiptObservation) :
-    (accept state terminal receipt).budgetUsed ≤ state.budgetUsed + 1 := by
+    (accept state terminal receipt).primaryUsed ≤ state.primaryUsed + 1 := by
   simp only [accept]
   repeat' split
   all_goals simp_all <;> omega
@@ -596,9 +596,9 @@ theorem incomplete_preserves_current_original (operation : Operation) (observati
 
 theorem callback_final_effect (state : ParentState) (candidate : Candidate) (receipt : ReceiptObservation)
     (live : state.current = true) (locked : state.locked = true)
-    (fresh : state.terminalApplied = false) (budget : state.budgetUsed < state.budgetLimit)
+    (fresh : state.terminalApplied = false) (budget : state.primaryUsed < state.primaryLimit)
     (callback : candidate.action = .waitCallback) :
-    (accept state (some (.decision candidate)) receipt).budgetUsed = state.budgetUsed + 1 ∧
+    (accept state (some (.decision candidate)) receipt).primaryUsed = state.primaryUsed + 1 ∧
     (accept state (some (.decision candidate)) receipt).callbackSuspended = true ∧
     (accept state (some (.decision candidate)) receipt).locked = true ∧
     (accept state (some (.decision candidate)) receipt).terminalApplied = true := by
@@ -691,7 +691,7 @@ theorem process_is_correct (operation : Operation) (observations : Observations)
     (∀ state terminal receipt, state.terminalApplied = true → accept state terminal receipt = state) ∧
     (∀ state candidate receipt, candidate.action = .continueWork → receipt ≠ .confirmed →
       accept state (some (.decision candidate)) receipt = state) ∧
-    (∀ state terminal receipt, (accept state terminal receipt).budgetUsed ≤ state.budgetUsed + 1) ∧
+    (∀ state terminal receipt, (accept state terminal receipt).primaryUsed ≤ state.primaryUsed + 1) ∧
     (∀ parentContext, mainModelContextAfter (run operation observations) parentContext = parentContext) ∧
     (ExternalSettlements observations → (run operation observations).terminal ≠ none) ∧
     (∀ candidate, terminalHandoff (run operation observations) = some (.decision candidate) →
@@ -706,11 +706,11 @@ theorem process_is_correct (operation : Operation) (observations : Observations)
       (recoverHistory history).pendingResult = none) := by
   exact ⟨run_invariant operation observations, at_most_six_same_child_responses operation observations,
     challenge_requires_valid_final_answer, stale_parent_cannot_act, terminal_callback_is_inert,
-    no_receipt_no_continue_charge, final_shared_budget_bound,
+    no_receipt_no_continue_charge, final_primary_budget_bound,
     parent_context_isolated (run operation observations), run_conditional_termination operation observations,
     final_candidate_origin operation observations, no_authority_from_audit_or_recovery⟩
 
--- Kernel-checked finite examples exercise six responses, original fallback, pending review, cancellation, exhaustion, no second review and shared callback accounting.
+-- Kernel-checked finite examples exercise six responses, original fallback, pending review, cancellation, exhaustion, no second review and primary callback accounting.
 def demoLive : CurrentnessObservation := ⟨true, true, true, true, true, true, true⟩
 
 def demoCandidate (action : Action) : Candidate := ⟨action, "configured-reason", "normalized claim"⟩
@@ -738,7 +738,7 @@ example : (allAttempts demoRun).length = 6 ∧
     demoRun.terminal = some (.decision (demoCandidate .continueWork)) ∧
     (demoRun.review.map ReviewRun.businessCalls) = some 1 := by decide
 
-example : (accept demoParent demoRun.terminal .confirmed).budgetUsed = 3 ∧
+example : (accept demoParent demoRun.terminal .confirmed).primaryUsed = 3 ∧
     (accept demoParent demoRun.terminal .absent) = demoParent ∧
     (accept demoParent demoRun.terminal .unknown) = demoParent ∧
     (accept demoParent demoRun.terminal .busyBeforeStart) = demoParent := by decide
@@ -762,7 +762,7 @@ example :
       replacement := fun _ => ⟨demoLive, demoLive, .invalid⟩ }).terminal = some .decisionFailed := by decide
 
 example :
-    (accept demoParent (some (.decision (demoCandidate .waitCallback))) .unknown).budgetUsed = 3 ∧
+    (accept demoParent (some (.decision (demoCandidate .waitCallback))) .unknown).primaryUsed = 3 ∧
     (accept demoParent (some (.decision (demoCandidate .waitCallback))) .unknown).callbackSuspended = true ∧
     (accept demoParent (some (.decision (demoCandidate .waitCallback))) .unknown).locked = true := by decide
 
@@ -824,7 +824,7 @@ end UnlockReviewBoundary
 def main : IO Unit := do
   let result := UnlockReviewBoundary.demoRun
   IO.println s!"Challenged initial unlock: responses={(UnlockReviewBoundary.allAttempts result).length}, review calls={repr (result.review.map UnlockReviewBoundary.ReviewRun.businessCalls)}, final={repr result.terminal}"
-  IO.println s!"Shared budget: confirmed={(UnlockReviewBoundary.accept UnlockReviewBoundary.demoParent result.terminal .confirmed).budgetUsed}; absent/net unchanged={(UnlockReviewBoundary.accept UnlockReviewBoundary.demoParent result.terminal .absent).budgetUsed}"
+  IO.println s!"Primary continuation budget: confirmed={(UnlockReviewBoundary.accept UnlockReviewBoundary.demoParent result.terminal .confirmed).primaryUsed}; absent/net unchanged={(UnlockReviewBoundary.accept UnlockReviewBoundary.demoParent result.terminal .absent).primaryUsed}"
   IO.println "Proved: same child; reset {}; one abstract response per attempt; three per inquiry; at most six total; initial-only review; final-only effects; stale and repeated callbacks inert; termination conditional on external settlements."
   let ask := UnlockReviewBoundary.askBatch UnlockReviewBoundary.demoAsk [.questionnaire]
   IO.println s!"Ask-only: admitted={repr ask.2}; after answer, dependent tool={(UnlockReviewBoundary.askBatch (UnlockReviewBoundary.observeAskReply ask.1 .answer) [.dependent]).2.length}; settled owns={(UnlockReviewBoundary.settleAsk ask.1).owned}"
