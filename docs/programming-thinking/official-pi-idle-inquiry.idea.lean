@@ -889,6 +889,20 @@ def replaceFence (s : RuntimeState) : RuntimeState :=
 def reportMain (_eventLabel : String) (idle : Bool) (s : RuntimeState) : RuntimeState :=
   replaceFence { s with mainIdle := idle }
 
+-- The optional host snapshot refines foreground idle. An unavailable read is not a stock host.
+inductive SessionActivity where
+  | stock
+  | unavailable
+  | observed (idlePhase : Bool) (ordinary longTurn : Nat)
+
+def reportActivity (foregroundIdle : Bool) (activity : SessionActivity) (s : RuntimeState) : RuntimeState :=
+  let effective := match activity with
+    | .stock => foregroundIdle
+    | .unavailable => false
+    | .observed idlePhase ordinary longTurn =>
+      foregroundIdle && idlePhase && ordinary + longTurn == 0
+  reportMain "activity" effective s
+
 def reportExternalChild (id : Nat) (idle : Bool) (s : RuntimeState) : RuntimeState :=
   replaceFence { s with busyChildren :=
     if idle then s.busyChildren.filter (· != id)
@@ -1139,6 +1153,23 @@ theorem fixed_fence_and_busy_guard (s : RuntimeState) :
   constructor
   · intro h; simp [replaceFence, h]
   · intro h; simp [eligible, h]
+
+-- An observed busy edge retires the old generation even if the next observation is idle.
+def ActivitySafety : Prop :=
+  (∀ s idle, reportActivity idle .stock s = reportMain "stock" idle s) ∧
+  (∀ s idle, eligible (reportActivity idle .unavailable s) = false) ∧
+  (∀ s phase ordinary longTurn, ordinary + longTurn ≠ 0 →
+    let busy := reportActivity true (.observed phase ordinary longTurn) s
+    let resumed := reportActivity true (.observed true 0 0) busy
+    eligible busy = false ∧ busy.fenceRemaining = none ∧
+    timerExpiry s.fenceToken resumed = resumed ∧
+    (eligible resumed = true → resumed.fenceRemaining = some 10))
+
+theorem activity_is_safe : ActivitySafety := by
+  refine ⟨fun _ _ => rfl, fun s idle => ?_, fun s phase ordinary longTurn active => ?_⟩
+  · simp [reportActivity, reportMain, replaceFence, eligible, aggregateIdle]
+  · simp [reportActivity, reportMain, replaceFence, eligible, aggregateIdle, timerExpiry]
+    grind
 
 theorem cancellation_preserves_budgets (s : RuntimeState) :
     (cancelDecision s).primaryAttempt = s.primaryAttempt ∧
@@ -1422,6 +1453,7 @@ def ProcessSafety : Prop :=
   (∀ o s p, p.receipt ≠ .confirmed → (commitTerminal o s p).mainWorkRequested = false) ∧
   ExhaustionPublicationSafety ∧
   PresentationSafety ∧
+  ActivitySafety ∧
   (∀ entries, (recoverHistory entries).activeChild = none ∧
     (recoverHistory entries).resultAuthority = none ∧ (recoverHistory entries).locked = false)
 
@@ -1430,7 +1462,7 @@ theorem process_is_correct : ProcessSafety := by
     stale_terminal_has_no_effect, duplicate_terminal_has_no_effect, commit_budget_is_bounded,
     confirmed_or_unknown_receipt_never_refunds, callback_suspension_blocks_inquiry_and_exhaustion,
     unconfirmed_receipt_cannot_start_main_work, exhaustion_publication_is_safe,
-    presentation_is_correct,
+    presentation_is_correct, activity_is_safe,
     fun _ => ⟨rfl, rfl, rfl⟩⟩
 
 end OfficialPiIdleInquiry
@@ -1447,5 +1479,6 @@ def main : IO Unit := do
     (OfficialPiIdleInquiry.preemptOnMessageStart
       (OfficialPiIdleInquiry.classifyMessageStart true true true true) parent)
   IO.println s!"Presentation-only row keeps both ownership handlers inert: {decide (blank = parent)}"
+  IO.println "Activity: managed work blocks idle; a new idle interval rejects the former timer."
   IO.println s!"Reported prerequisite guidance: {repr (OfficialPiIdleInquiry.repeatedActionGuidance (.unresolved "fresh user apply invocation"))}"
   IO.println "process_is_correct: modeled one-response/write join, three/six bounds, same-child correction and one reconsideration, terminal-only handoff, one bounded human-only failure notice naming the exact fork's session file, source guards, primary continuation accounting, receipt uncertainty, callback suspension, presentation-only ownership, history-only recovery. Host/provider boundary observations and eventual return are assumptions; no LLM-quality, hardware, or final-wire claim."

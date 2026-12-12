@@ -454,6 +454,28 @@ type CancellationTarget = {
 
 type RuntimeContext = ExtensionCommandContext | ExtensionContext;
 
+/** Structural subset of the fork API; the stock Pi dependency has neither method. */
+interface SessionActivity {
+	readonly state: string;
+	readonly ordinaryTasks: number;
+	readonly longTurnTasks: number;
+}
+
+interface SessionActivitySource {
+	getSessionActivity(): SessionActivity;
+	onSessionActivityChange(
+		listener: (activity: SessionActivity) => void,
+	): () => void;
+}
+
+function activityIdle(activity: SessionActivity): boolean {
+	return (
+		activity.state === "idle" &&
+		activity.ordinaryTasks === 0 &&
+		activity.longTurnTasks === 0
+	);
+}
+
 export interface DecisionRuntimeOptions {
 	readonly pi: ExtensionAPI;
 	readonly hub: ObservableAgentHub;
@@ -768,6 +790,10 @@ export function createDecisionRuntime(
 	let localActivityGeneration = 0;
 	/** Binary AI lifecycle state: agent_start = busy, true agent_settled = idle. */
 	let localAiBusy = true;
+	let activitySource: SessionActivitySource | undefined;
+	let unsubscribeActivity: (() => void) | undefined;
+	let settlementPending = false;
+	let observedActivityBusy = false;
 	let stopped = false;
 	let activeDecision: ActiveDecision | null = null;
 	let privateRuntime: ReturnType<typeof createWatchdogRuntime> | null = null;
@@ -1009,7 +1035,7 @@ export function createDecisionRuntime(
 		) {
 			return null;
 		}
-		const rootRunning = localAiBusy;
+		const rootRunning = !localIdle();
 		const localBusySubagents = Math.max(
 			0,
 			options.hub.snapshot.busyCount - (rootRunning ? 1 : 0),
@@ -1496,8 +1522,19 @@ export function createDecisionRuntime(
 		}
 	};
 
-	/** Last live public Pi activity observation for this attachment. */
-	const localIdle = (): boolean => !localAiBusy;
+	const sessionActivityIdle = (): boolean => {
+		if (!activitySource) return true;
+		if (settlementPending) return false;
+		try {
+			return activityIdle(activitySource.getSessionActivity());
+		} catch {
+			// A failed observation cannot authorize automatic work.
+			return false;
+		}
+	};
+	const activityAllowsWork = (): boolean =>
+		!observedActivityBusy && sessionActivityIdle();
+	const localIdle = (): boolean => !localAiBusy && activityAllowsWork();
 	/** Public queued-message signal present in every supported upstream Pi. */
 	const hasPendingMessages = (): boolean =>
 		sessionContext === null
@@ -1616,7 +1653,8 @@ export function createDecisionRuntime(
 		owns(claim) &&
 		externalHubIdle() &&
 		domainIdle() &&
-		(localIdle() || selfDecisionRun.kind !== "none") &&
+		(!localAiBusy || selfDecisionRun.kind !== "none") &&
+		activityAllowsWork() &&
 		!hasPendingMessages() &&
 		selfDecisionRun.kind !== "provisional";
 
@@ -4271,6 +4309,8 @@ export function createDecisionRuntime(
 				pending.active.invalidated = true;
 				finishPrivateProgress(pending.active);
 				if (selfRunFor(pending.active)) selfDecisionRun = { kind: "none" };
+				// A new idle edge may have arrived while this publication still blocked entry.
+				if (activitySource) observeAggregate();
 			}
 			return false;
 		};
@@ -5388,15 +5428,20 @@ export function createDecisionRuntime(
 		observationOptions?: {
 			readonly preserveGeneration?: boolean;
 			readonly preserveUnchangedGeneration?: boolean;
+			readonly busyEdge?: boolean;
 		},
 	): boolean => {
 		if (ctx === null || stopped) return false;
 		retryInquiryCleanup();
-		const { idle, busy } = probePiAgentState(ctx);
+		const foreground = probePiAgentState(ctx);
+		const wasBusy = localAiBusy || observedActivityBusy;
+		localAiBusy = foreground.busy;
+		observedActivityBusy =
+			observationOptions?.busyEdge === true || !sessionActivityIdle();
+		const idle = foreground.idle && !observedActivityBusy;
 		const preserveGeneration =
 			observationOptions?.preserveGeneration ||
-			(observationOptions?.preserveUnchangedGeneration && busy === localAiBusy);
-		localAiBusy = busy;
+			(observationOptions?.preserveUnchangedGeneration && !idle === wasBusy);
 		if (!preserveGeneration) localActivityGeneration += 1;
 		if (attachment !== null) {
 			publishingOwnHubObservation = true;
@@ -5416,7 +5461,50 @@ export function createDecisionRuntime(
 					Promise.resolve(),
 			);
 		}
-		return idle;
+		// Foreground settlement still owns bookkeeping, cleanup and user takeover.
+		return foreground.idle;
+	};
+
+	const detachActivity = (): void => {
+		activitySource = undefined;
+		unsubscribeActivity?.();
+		unsubscribeActivity = undefined;
+		settlementPending = false;
+		observedActivityBusy = false;
+	};
+
+	const bindActivity = (ctx: ExtensionContext): void => {
+		const source = ctx as ExtensionContext & Partial<SessionActivitySource>;
+		if (
+			typeof source.getSessionActivity !== "function" ||
+			typeof source.onSessionActivityChange !== "function"
+		)
+			return;
+		activitySource = source as SessionActivitySource;
+		const generation = lifecycleGeneration;
+		const current = () =>
+			!stopped &&
+			sessionContext === ctx &&
+			generation === lifecycleGeneration &&
+			activitySource === source;
+		unsubscribeActivity = source.onSessionActivityChange((snapshot) => {
+			if (!current()) return;
+			if (!activityIdle(snapshot)) {
+				// A brief busy edge matters even if a subsequent read is already idle.
+				if (!observedActivityBusy) {
+					observeLiveState(ctx, { busyEdge: true });
+					if (activeDecision?.privateRun)
+						deferDecisionOnBusy(activeDecision, "preempted");
+				}
+				return;
+			}
+			// The registry can notify before Pi starts its native completion turn.
+			queueMicrotask(() => {
+				if (current() && observedActivityBusy && !settlementPending)
+					observeLiveState(ctx);
+			});
+		});
+		observedActivityBusy = !sessionActivityIdle();
 	};
 
 	const detachIdleInterrupt = (): void => {
@@ -5465,12 +5553,14 @@ export function createDecisionRuntime(
 	const registerLifecycle = (): void => {
 		options.pi.on("session_start", async (_event, ctx: ExtensionContext) => {
 			detachIdleInterrupt();
+			detachActivity();
 			if (visiblePrivateDecision !== null)
 				finishPrivateProgress(visiblePrivateDecision);
 			clearStateStatus();
 			++lifecycleGeneration;
 			localActivityGeneration += 1;
 			sessionContext = ctx;
+			bindActivity(ctx);
 			localAiBusy = probePiAgentState(ctx).busy;
 			if (options.processDomain !== undefined) {
 				let initialAttachComplete = false;
@@ -5492,7 +5582,8 @@ export function createDecisionRuntime(
 						getIdle: () =>
 							sessionContext === null
 								? false
-								: probePiAgentState(sessionContext).idle,
+								: probePiAgentState(sessionContext).idle &&
+									activityAllowsWork(),
 						onFatal: (error) => {
 							if (exitForInitialDomainFailure(error)) {
 								disableDomain();
@@ -5512,12 +5603,13 @@ export function createDecisionRuntime(
 					return;
 				}
 			}
-			if (stopped || domainFatal) return;
+			if (stopped || domainFatal || sessionContext !== ctx) return;
+			if (activitySource && domainReady) observeLiveState(ctx);
 			const bound = options.hub.bind({
 				instance: options.attachmentInstance,
 				sessionId: ctx.sessionManager.getSessionId(),
 				hasUI: ctx.hasUI,
-				initialBusy: localAiBusy,
+				initialBusy: localAiBusy || observedActivityBusy,
 			});
 			attachment = bound.attachment;
 			syncHubState();
@@ -5579,6 +5671,7 @@ export function createDecisionRuntime(
 		});
 
 		options.pi.on("agent_start", async (_event, ctx) => {
+			settlementPending = activitySource !== undefined;
 			const claim = getMainClaim();
 			const controller = currentController(claim);
 			// A run that starts before the watchdog decision was actually submitted is
@@ -5690,14 +5783,9 @@ export function createDecisionRuntime(
 			) {
 				return { action: "continue" };
 			}
-			// Idle pending-review phase: the original agent_settled already
-			// returned and no watchdog-owned run remains. Capturing the input
-			// would strand it until a settle that never arrives, so abort the
-			// in-flight review, retire the pending unlock, and let this exact
-			// input proceed normally as a fresh user turn. localIdle() was just
-			// refreshed by observeLiveState above; a live submitted run keeps
-			// the capture-and-reissue path below.
-			if (localIdle() && !active.dispatchPending) {
+			// Only a live foreground run can consume a captured takeover at settlement.
+			// Background activity must not strand input behind an already settled review.
+			if (!localAiBusy && !active.dispatchPending) {
 				if (pendingUnlockReview?.active === active) {
 					pendingUnlockReview.abort.abort();
 					pendingUnlockReview = null;
@@ -5806,6 +5894,7 @@ export function createDecisionRuntime(
 				selfDecisionRun.kind !== "none" ||
 				privateFinalization ||
 				privateContinuation;
+			settlementPending = false;
 			if (stopped || !observeLiveState(ctx, { preserveGeneration })) return;
 			if (settledFinalBudget && finalBudgetWork === settledFinalWork)
 				finalBudgetWork = null;
@@ -5867,7 +5956,10 @@ export function createDecisionRuntime(
 	const shutdown = async (ctx = sessionContext ?? undefined): Promise<void> => {
 		if (stopped) return;
 		detachIdleInterrupt();
-		const detachedIdle = ctx === undefined ? true : probePiAgentState(ctx).idle;
+		const detachedIdle =
+			ctx === undefined ||
+			(probePiAgentState(ctx).idle && sessionActivityIdle());
+		detachActivity();
 		stopped = true;
 		lifecycleGeneration += 1;
 		localActivityGeneration += 1;

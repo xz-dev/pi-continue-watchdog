@@ -3950,6 +3950,352 @@ test("continuation ownership fails closed on a non-matching first message", asyn
 	assert.equal(harness.aborts, 0);
 });
 
+function installSessionActivity(harness: Harness) {
+	type Activity = {
+		state: "idle" | "working" | "retry" | "compaction" | "branchSummary";
+		runActive: boolean;
+		backgroundCompaction: boolean;
+		ordinaryTasks: number;
+		longTurnTasks: number;
+	};
+	let current: Activity = {
+		state: "idle",
+		runActive: false,
+		backgroundCompaction: false,
+		ordinaryTasks: 0,
+		longTurnTasks: 0,
+	};
+	const listeners = new Set<(value: Activity) => void>();
+	let readFails = false;
+	Object.assign(harness.ctx, {
+		getSessionActivity: () => {
+			if (readFails) throw new Error("activity unavailable");
+			return current;
+		},
+		onSessionActivityChange(listener: (value: Activity) => void) {
+			listeners.add(listener);
+			return () => listeners.delete(listener);
+		},
+	});
+	return {
+		listeners,
+		failReads(value: boolean) {
+			readFails = value;
+		},
+		set(change: Partial<Activity>, notify = true) {
+			current = { ...current, ...change };
+			if (notify) for (const listener of listeners) listener(current);
+		},
+	};
+}
+
+test("a settled foreground with a long-turn task does not qualify for a private inquiry", async () => {
+	const harness = createHarness();
+	const activity = installSessionActivity(harness);
+	activity.set({ state: "working", longTurnTasks: 1 });
+	await startIdle(harness);
+	harness.runtime.restartLockCycle(undefined, { notifyLocked: false });
+	await settleOnly(harness);
+	assert.equal(harness.ctx.isIdle(), true);
+	const timer = harness.clock.records.at(-1);
+	harness.clock.advance(10_001);
+	timer?.callback();
+	await Promise.resolve();
+	assert.equal(harness.privateDriver.operations.length, 0);
+	assert.equal(harness.runtime.getTriggerStatus().gracePhase, "blocked");
+	assert.equal(harness.controller.snapshot.locked, true);
+	assert.equal(harness.controller.snapshot.callbackSuspended, false);
+	assert.equal(harness.controller.snapshot.primaryAttempt, 0);
+	assert.equal(harness.controller.snapshot.totalAttempt, 0);
+	assert.equal(harness.triggeredTurns, 0);
+});
+
+test("session activity requires idle and zero counts, but not an empty background compaction flag", async () => {
+	const h = createHarness();
+	const activity = installSessionActivity(h);
+	await startIdle(h);
+	h.runtime.restartLockCycle(undefined, { notifyLocked: false });
+	const original = h.clock.records.at(-1);
+	assert.ok(original);
+	activity.set({ backgroundCompaction: true });
+	await Promise.resolve();
+	assert.equal(h.clock.records.at(-1), original);
+	for (const state of [
+		"retry",
+		"compaction",
+		"branchSummary",
+		"working",
+	] as const) {
+		activity.set({ state });
+		assert.equal(h.runtime.getTriggerStatus().gracePhase, "blocked");
+		activity.set({ state: "idle" });
+		await Promise.resolve();
+		assert.equal(h.runtime.getTriggerStatus().gracePhase, "grace");
+	}
+	activity.set({ ordinaryTasks: 1, longTurnTasks: 1 });
+	activity.set({ longTurnTasks: 0 });
+	assert.equal(h.hub.snapshot.busyCount, 1);
+	h.pendingMessages = true;
+	activity.set({ ordinaryTasks: 0 });
+	await Promise.resolve();
+	assert.equal(h.runtime.getTriggerStatus().blocker, "pending-messages");
+	h.pendingMessages = false;
+	activity.failReads(true);
+	await settleOnly(h);
+	assert.equal(h.runtime.getTriggerStatus().gracePhase, "blocked");
+	activity.failReads(false);
+	await settleOnly(h);
+	assert.equal(h.runtime.getTriggerStatus().graceRemainingMs, 10_000);
+});
+
+test("session activity binds before domain attachment, reports changes and drops stale observers", async () => {
+	const fence = createFenceHarness();
+	let reconnectIdle: (() => boolean) | undefined;
+	const h = createHarness({
+		processDomain: {
+			...fence.domain,
+			async attach(_instance, options) {
+				reconnectIdle = options.getIdle;
+				assert.equal(options.getIdle(), false);
+			},
+		},
+	});
+	const activity = installSessionActivity(h);
+	activity.set({ state: "working", ordinaryTasks: 1 });
+	await startIdle(h);
+	assert.equal(h.hub.snapshot.busyCount, 1);
+	const old = [...activity.listeners][0];
+	assert.ok(old);
+	await startIdle(h);
+	assert.equal(activity.listeners.size, 1);
+	activity.set({ state: "idle", ordinaryTasks: 0 });
+	await Promise.resolve();
+	assert.equal(fence.reportedIdle.at(-1), true);
+	assert.equal(reconnectIdle?.(), true);
+	activity.set({ state: "working", longTurnTasks: 1 }, false);
+	assert.equal(reconnectIdle?.(), false);
+	activity.set({ state: "working" });
+	assert.equal(fence.reportedIdle.at(-1), false);
+	activity.set({ state: "idle", longTurnTasks: 0 });
+	await Promise.resolve();
+	old({
+		state: "working",
+		runActive: false,
+		backgroundCompaction: false,
+		ordinaryTasks: 1,
+		longTurnTasks: 0,
+	});
+	assert.equal(h.hub.snapshot.busyCount, 0);
+	await h.runtime.shutdown();
+	assert.equal(activity.listeners.size, 0);
+});
+
+test("activity from a sibling interrupts the fence even when it finishes before the old deadline", async () => {
+	const h = createHarness();
+	await startIdle(h);
+	const sibling = createHarness({
+		hub: h.hub,
+		hasUI: false,
+		sessionId: "peer",
+	});
+	const activity = installSessionActivity(sibling);
+	await startIdle(sibling);
+	h.runtime.restartLockCycle(undefined, { notifyLocked: false });
+	const old = h.clock.records.at(-1);
+	assert.ok(old);
+	h.clock.advance(9_000);
+	activity.set({ state: "working", ordinaryTasks: 1 });
+	activity.set({ state: "idle", ordinaryTasks: 0 });
+	await Promise.resolve();
+	assert.equal(old.cleared, true);
+	old.callback();
+	h.clock.advance(9_999);
+	assert.equal(h.privateDriver.operations.length, 0);
+	assert.equal(h.runtime.getTriggerStatus().graceRemainingMs, 1);
+	h.clock.advance(1);
+	h.clock.records.at(-1)?.callback();
+	await h.startDecision();
+	assert.equal(h.privateDriver.children.length, 1);
+});
+
+test("activity idle does not replace settlement or race a native wake", async () => {
+	const h = createHarness();
+	const activity = installSessionActivity(h);
+	await startIdle(h);
+	h.runtime.restartLockCycle(undefined, { notifyLocked: false });
+	activity.set({ state: "working", longTurnTasks: 1 });
+	activity.set({ state: "idle", longTurnTasks: 0 });
+	h.streaming = true;
+	activity.set({ state: "working", runActive: true });
+	await h.fire("agent_start", { type: "agent_start" });
+	h.streaming = false;
+	activity.set({ state: "idle", runActive: false });
+	await Promise.resolve();
+	h.clock.advance(20_000);
+	assert.equal(h.runtime.getTriggerStatus().gracePhase, "blocked");
+	assert.equal(h.triggeredTurns, 0);
+	await settleOnly(h);
+	assert.equal(h.runtime.getTriggerStatus().graceRemainingMs, 10_000);
+	h.clock.fire(h.clock.records.length - 1);
+	await h.startDecision();
+	assert.equal(h.privateDriver.children.length, 1);
+});
+
+test("a short activity interval after confirmation resolves cannot authorize the old deadline", async () => {
+	const fence = createFenceHarness();
+	const h = createHarness({ processDomain: fence.domain });
+	const activity = installSessionActivity(h);
+	await startIdle(h);
+	fence.deferConfirm();
+	await h.openDecision();
+	fence.setDeferred(false);
+	fence.resolvePendingConfirm(true);
+	// Pi delivers both snapshots before the queued confirmation resumes.
+	activity.set({ state: "working", ordinaryTasks: 1 });
+	activity.set({ state: "idle", ordinaryTasks: 0 });
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.equal(h.privateDriver.operations.length, 0);
+	assert.equal(h.controller.snapshot.totalAttempt, 0);
+	assert.equal(h.runtime.getTriggerStatus().graceRemainingMs, 10_000);
+});
+
+test("activity invalidates confirmation, private generation, review and continuation publication", async () => {
+	for (const phase of [
+		"confirmation",
+		"inquiry",
+		"review",
+		"publication",
+	] as const) {
+		const fence = createFenceHarness();
+		const hooks: string[] = [];
+		let reviewing = false;
+		let release = () => {};
+		const review = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const h = createHarness({
+			processDomain: fence.domain,
+			onHook: (name) => hooks.push(name),
+			config: { unlockReviewEnabled: phase === "review" },
+			reviewService: {
+				async judge() {
+					reviewing = true;
+					await review;
+					throw new Error("late review");
+				},
+			},
+		});
+		const activity = installSessionActivity(h);
+		await startIdle(h);
+		if (phase === "confirmation") fence.deferConfirm();
+		await h.openDecision();
+		if (phase === "review") {
+			h.privateDriver.respond(h.answerUnlock());
+			await waitFor(() => reviewing, "review did not start");
+		} else if (phase === "publication") {
+			fence.deferConfirm();
+			h.privateDriver.respond(h.answerContinue());
+			await waitFor(
+				() => fence.pendingConfirmCount() === 1,
+				"missing finalization fence",
+			);
+			fence.resolvePendingConfirm(true);
+			await waitFor(
+				() => fence.pendingConfirmCount() === 1,
+				"missing acceptance fence",
+			);
+		}
+		activity.set({ state: "working", ordinaryTasks: 1 });
+		activity.set({ state: "idle", ordinaryTasks: 0 });
+		await Promise.resolve();
+		if (phase === "confirmation" || phase === "publication")
+			fence.resolvePendingConfirm(true);
+		release();
+		if (phase !== "confirmation") await settlePrivateDecision(h.privateDriver);
+		else await Promise.resolve();
+		assert.equal(
+			h.privateDriver.children.length,
+			phase === "confirmation" ? 0 : 1,
+			phase,
+		);
+		assert.equal(h.controller.snapshot.locked, true, phase);
+		assert.equal(h.controller.snapshot.decisionOpen, false, phase);
+		assert.equal(h.controller.snapshot.totalAttempt, 0, phase);
+		assert.equal(h.controller.snapshot.primaryAttempt, 0, phase);
+		assert.equal(h.triggeredTurns, 0, phase);
+		assert.equal(h.aborts, 0, phase);
+		assert.deepEqual(hooks, [], phase);
+		assert.equal(h.runtime.getTriggerStatus().graceRemainingMs, 10_000, phase);
+	}
+});
+
+test("managed work delays only the current terminal signal, never manual or terminal unlock", async () => {
+	for (const stop of ["manual", "error", "aborted", "superseded"] as const) {
+		const hooks: string[] = [];
+		const h = createHarness({
+			nativeAbortGate: true,
+			onHook: (name) => hooks.push(name),
+		});
+		const activity = installSessionActivity(h);
+		await startIdle(h);
+		await h.startUnrelatedRun();
+		activity.set({ state: "working", ordinaryTasks: 1 });
+		if (stop === "manual") await h.unlock();
+		else
+			h.branch.push({
+				id: "terminal",
+				type: "message",
+				message: {
+					role: "assistant",
+					stopReason: stop === "superseded" ? "error" : stop,
+				},
+			});
+		h.streaming = false;
+		await settleOnly(h);
+		assert.equal(h.controller.snapshot.locked, false, stop);
+		assert.deepEqual(hooks, [], stop);
+		assert.equal(h.aborts, 0, stop);
+		activity.set({ state: "idle", ordinaryTasks: 0 });
+		if (stop === "superseded")
+			await h.startUnrelatedRun({
+				role: "custom",
+				customType: "managed-tool-execution-completed",
+			});
+		await Promise.resolve();
+		await settleOnly(h);
+		assert.deepEqual(hooks, stop === "error" ? ["user-ready"] : [], stop);
+	}
+});
+
+test("silent managed completion respects callback suspension and final-budget settlement", async () => {
+	const waiting = createVerifiedCallbackHarness({ config: CALLBACK_REASONS });
+	const activity = installSessionActivity(waiting);
+	await suspendForCallback(waiting);
+	activity.set({ state: "working", ordinaryTasks: 1 });
+	activity.set({ state: "idle", ordinaryTasks: 0 });
+	await Promise.resolve();
+	assert.equal(waiting.controller.snapshot.callbackSuspended, true);
+	assert.equal(waiting.controller.snapshot.totalAttempt, 1);
+	assert.equal(waiting.runtime.getTriggerStatus().gracePhase, "blocked");
+	const hooks: string[] = [];
+	const h = createHarness({
+		config: { maxContinue: 1 },
+		onHook: (name) => hooks.push(name),
+	});
+	const last = installSessionActivity(h);
+	await startIdle(h);
+	await startAcceptedContinuation(h);
+	last.set({ state: "working", longTurnTasks: 1 });
+	h.streaming = false;
+	await settleOnly(h);
+	assert.equal(h.controller.snapshot.exhausted, true);
+	assert.deepEqual(hooks, ["watchdog-continued"]);
+	last.set({ state: "idle", longTurnTasks: 0 });
+	await waitFor(() => hooks.includes("user-ready"), "missing final idle hook");
+	await settleOnly(h);
+	assert.deepEqual(hooks, ["watchdog-continued", "user-ready"]);
+});
+
 test("idle arms one unref timer and opens one isolated private decision", async () => {
 	const harness = createHarness();
 	await startIdle(harness);

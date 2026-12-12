@@ -158,7 +158,11 @@ Ancestry-aware historical association follows the host-selected branch and prese
 
 ## Observable-agent domain
 
-Every extension-loaded attachment registers session ID, UI presence and live public `ctx.isIdle()` state with the process-wide hub. UI-bound attachment wins main; first-bound headless attachment is best-effort main. Others are observer-only. The root main owns config, controller, grace, decisions and publication.
+Every extension-loaded attachment registers its session ID, UI presence and effective idle state with the process-wide hub. UI-bound attachment wins main; first-bound headless attachment is best-effort main. Others are observer-only. The root main owns config, controller, grace, decisions and publication.
+
+`src/runtime.ts` keeps `ctx.isIdle()` as the foreground signal for settlement bookkeeping and takeover. On Pi builds with both session activity methods it subscribes before reading the initial snapshot. The automatic gate additionally requires `state === "idle"` and zero `ordinaryTasks` and `longTurnTasks`. A foreground retry, compaction or branch summary blocks it; the independent `backgroundCompaction` flag does not. Stock hosts without the pair retain the existing foreground and queue checks.
+
+Pi delivers activity edges synchronously. A busy edge preempts stale private work and replaces the idle generation before a queued confirmation can resume. Idle reconciliation runs after the current transition so a native result can start its turn first. An observed run still needs `agent_settled`; a silent last-task completion can rearm the ten-second fence directly. Live checks guard admission and publication. Binding replacement and shutdown detach listeners and reject late callbacks. No task payloads, UI text or new wire fields are needed.
 
 `pi-extension-utils` provides authenticated loopback transport, peer liveness and a fixed one-second reconnect, not watchdog policy. Root creates one ephemeral listener; inherited `PI_EXTENSION_UTILS_PROCESS_DOMAIN` carries its capability and `PI_CONTINUE_WATCHDOG_ROOT_PID` marks creator topology. Business payload is exactly `{agentId, idle}`, with authenticated sender ID equal to `agentId`.
 
