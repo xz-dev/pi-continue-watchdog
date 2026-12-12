@@ -1339,7 +1339,8 @@ test("packed malformed ordinary cw receives a native error and ordinary work con
 		);
 		await session.prompt("/status-continue-watchdog");
 		assert.match(notifications.at(-1) ?? "", /Lock: locked/);
-		assert.match(notifications.at(-1) ?? "", /Attempt: 0\//);
+		assert.match(notifications.at(-1) ?? "", /Primary attempts: 0\/10\b/);
+		assert.match(notifications.at(-1) ?? "", /Hard total attempts: 0\/30\b/);
 		assert.equal(requests.length, 2, "status inspection must not start work");
 		const envelopes = await readProbeEnvelopes(fixture.probeOut ?? "");
 		assert.equal(
@@ -3046,8 +3047,10 @@ for (const tracked of [false, true])
 			fixture.cwd,
 			join(fixture.root, "retry-sessions"),
 		);
+		const notifications: string[] = [];
 		const { session } = await createSession(fixture, provider.baseUrl, {
 			sessionManager: sm,
+			uiContext: tracked ? createRpcUiContext(notifications) : undefined,
 		});
 		try {
 			// Recovery is authorized by the current user request, not a task ledger.
@@ -3074,7 +3077,24 @@ for (const tracked of [false, true])
 				"one terminal private provider failure",
 			);
 			if (tracked) {
-				await waitForReady(fixture, "EXHAUSTED");
+				await waitFor(
+					() =>
+						session.isIdle &&
+						sm
+							.getBranch()
+							.some(
+								(entry) =>
+									entry.type === "message" &&
+									entry.message.role === "assistant" &&
+									contentText(entry.message) ===
+										"Checked the outstanding report.",
+							),
+					45_000,
+					"ordinary recovery response and settlement",
+				);
+				await session.prompt("/status-continue-watchdog");
+				assert.match(notifications.at(-1) ?? "", /Primary attempts: 0\/1\b/);
+				assert.match(notifications.at(-1) ?? "", /Hard total attempts: 1\/3\b/);
 				const handoff = provider.requests[5];
 				assert.ok(handoff);
 				assert.equal(isDecisionRequest(handoff), false);
@@ -3086,17 +3106,10 @@ for (const tracked of [false, true])
 					requestPromptText(handoff),
 					/Synthetic upstream authentication failed|watchdog_result_file/,
 				);
-				const hooks = readFileSync(fixture.probeOut ?? "", "utf8")
-					.trim()
-					.split("\n")
-					.map((line) => JSON.parse(line));
-				assert.equal(
-					hooks.filter(
-						(entry) =>
-							entry.kind === "semantic-hook" &&
-							entry.data?.name === "watchdog-continued",
-					).length,
-					1,
+				const hooks = await readProbeEnvelopes(fixture.probeOut ?? "");
+				assert.deepEqual(
+					hooks.map((hook) => hook.name),
+					["watchdog-continued"],
 				);
 			}
 			const attempts = provider.requests.filter(isDecisionRequest);
