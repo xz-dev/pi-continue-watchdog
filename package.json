@@ -60,7 +60,7 @@
     "@biomejs/biome": "^2.6.9",
     "@earendil-works/pi-ai": "1.8.0",
     "@earendil-works/pi-coding-agent": "1.8.0",
-    "@earendil-works/pi-tui": "1.8.0",
+    "@earendil-works/pi-tui": "1.9.1",
     "@types/node": "^26.6.11",
     "tsx": "^4.23.15",
     "typebox": "1.4.7",
