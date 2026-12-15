@@ -65,6 +65,8 @@ Review is on by default (`unlockReviewEnabled: true`). A valid initial AI `unloc
 
 Review is a second opinion on a proposed end to automatic work, not proof of completion or a source of authority.
 
+When the main reply already asked you for a specific decision only in prose, the initial decision or review can instead hand off one ordinary continuation that asks it through `ask_user_question`. Until you answer, that run may issue only that single questionnaire; a mixed batch runs nothing. Once the questionnaire returns your actual answer (an option, typed reply or selection, including "No"), the restriction ends and the agent continues in the same run under your existing scope and permissions. Cancelling, a failed questionnaire or an empty result keeps the restriction until the run ends. Your answer is not blanket approval, and the release spends no budget and changes no lock.
+
 ### Callback wake messages
 
 Pi public events cannot distinguish typed user-role messages from extension-injected ones. To avoid resetting the budget for known callback wakes, the watchdog recognizes a fixed, non-configurable exact whole-text list:

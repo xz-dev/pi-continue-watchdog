@@ -766,54 +766,149 @@ example :
     (accept demoParent (some (.decision (demoCandidate .waitCallback))) .unknown).callbackSuspended = true ∧
     (accept demoParent (some (.decision (demoCandidate .waitCallback))) .unknown).locked = true := by decide
 
-/-- The ordinary tool path remains outside this model; a scoped relay may emit only a questionnaire. -/
+/-- Tool admission under an ask-only handoff. Before an answer only the questionnaire may run;
+after a matching answer the handoff imposes nothing and ordinary Pi rules decide. -/
 inductive AskTool where
   | questionnaire
   | dependent
   deriving DecidableEq, Repr
 
+/-- The finalized result of the admitted questionnaire, observed at its own completed turn.
+\`mismatched\` covers another call, question, branch, session or retired handoff. -/
 inductive AskReply where
-  | answer | decline | cancel | failed
+  | answer | decline | cancel | failed | empty | mismatched
   deriving DecidableEq, Repr
 
+/-- Only a matching option, typed reply or nonempty selection counts. An explicit refusal is an
+answer; cancellation, failure, empty data and unrelated results are not. Meaning is not judged. -/
+def AskReply.isHumanAnswer : AskReply → Bool
+  | .answer | .decline => true
+  | _ => false
+
+inductive AskAdmission where
+  /-- The handoff imposes nothing; Pi's normal tool and permission rules apply. -/
+  | ordinary
+  /-- The single questionnaire this handoff may dispatch. -/
+  | questionnaireOnly
+  /-- The whole batch executes nothing. -/
+  | rejected
+  deriving DecidableEq, Repr
+
+/-- Lock, budget, hook and authority facts are carried only to prove release leaves them alone. -/
 structure AskOnlyRun where
   owned : Bool
   issued : Bool
+  answered : Bool
+  locked : Bool
+  unitsSpent : Nat
+  hooks : Nat
+  approvals : Nat
   deriving DecidableEq, Repr
 
+def AskOnlyRun.restricted (run : AskOnlyRun) : Bool := run.owned && !run.answered
+
 /-- Admission applies to a whole batch; rejection does not execute any part of it. -/
-def askBatch (run : AskOnlyRun) (batch : List AskTool) : AskOnlyRun × List AskTool :=
-  if run.owned = true ∧ run.issued = false ∧ batch = [.questionnaire] then
-    ({ run with issued := true }, [.questionnaire])
-  else (run, [])
+def askBatch (run : AskOnlyRun) (batch : List AskTool) : AskOnlyRun × AskAdmission :=
+  if run.restricted = false then (run, .ordinary)
+  else if run.issued = false ∧ batch = [.questionnaire] then
+    ({ run with issued := true }, .questionnaireOnly)
+  else (run, .rejected)
 
-/-- A human reply remains evidence for ordinary handling, not a tool release in this run. -/
-def observeAskReply (run : AskOnlyRun) (_reply : AskReply) : AskOnlyRun := run
+/-- A matching human answer to the issued questionnaire ends only the restriction. -/
+def observeAskReply (run : AskOnlyRun) (reply : AskReply) : AskOnlyRun :=
+  if run.restricted = true ∧ run.issued = true ∧ reply.isHumanAnswer = true then
+    { run with answered := true }
+  else run
 
-/-- Only settlement retires the ask-only run; no approval state belongs to this transition. -/
+/-- Settlement, takeover and session replacement retire the handoff with the run. -/
 def settleAsk (run : AskOnlyRun) : AskOnlyRun := { run with owned := false }
 
-theorem ask_only_run_is_bounded (run : AskOnlyRun) (batch : List AskTool) :
-    (askBatch run batch).2 = [] ∨
-      ((askBatch run batch).2 = [.questionnaire] ∧ (askBatch run batch).1.issued = true) := by
+theorem restricted_ask_run_is_bounded (run : AskOnlyRun) (batch : List AskTool)
+    (restricted : run.restricted = true) :
+    (askBatch run batch).2 = .rejected ∨
+      ((askBatch run batch).2 = .questionnaireOnly ∧ batch = [.questionnaire] ∧
+        (askBatch run batch).1.issued = true) := by
   unfold askBatch
+  simp only [restricted, Bool.true_eq_false, ↓reduceIte]
+  split
+  · next h => exact Or.inr ⟨rfl, h.2, rfl⟩
+  · exact Or.inl rfl
+
+theorem mixed_ask_batch_executes_nothing (run : AskOnlyRun) (rest : List AskTool)
+    (restricted : run.restricted = true) (nonempty : rest ≠ []) :
+    (askBatch run (.questionnaire :: rest)).2 = .rejected := by
+  simp [askBatch, restricted, nonempty]
+
+theorem non_answer_does_not_release (run : AskOnlyRun) (reply : AskReply)
+    (notAnswer : reply.isHumanAnswer = false) :
+    observeAskReply run reply = run := by
+  simp [observeAskReply, notAnswer]
+
+theorem non_answer_does_not_reopen_admission (run : AskOnlyRun) (reply : AskReply)
+    (batch : List AskTool) (restricted : run.restricted = true) (issued : run.issued = true)
+    (notAnswer : reply.isHumanAnswer = false) :
+    (askBatch (observeAskReply run reply) batch).2 = .rejected := by
+  simp [non_answer_does_not_release run reply notAnswer, askBatch, restricted, issued]
+
+theorem unissued_question_cannot_be_answered (run : AskOnlyRun) (reply : AskReply)
+    (unissued : run.issued = false) :
+    observeAskReply run reply = run := by
+  simp [observeAskReply, unissued]
+
+theorem answer_releases_ordinary_handling (run : AskOnlyRun) (reply : AskReply)
+    (batch : List AskTool) (restricted : run.restricted = true) (issued : run.issued = true)
+    (answered : reply.isHumanAnswer = true) :
+    (askBatch (observeAskReply run reply) batch).2 = .ordinary := by
+  have released : observeAskReply run reply = { run with answered := true } := by
+    simp [observeAskReply, restricted, issued, answered]
+  rw [released]
+  simp [askBatch, AskOnlyRun.restricted]
+
+/-- Release changes nothing but the restriction: no lock, unit, hook or authority effect. -/
+theorem release_grants_nothing (run : AskOnlyRun) (reply : AskReply) :
+    let next := observeAskReply run reply
+    next.owned = run.owned ∧ next.issued = run.issued ∧ next.locked = run.locked ∧
+      next.unitsSpent = run.unitsSpent ∧ next.hooks = run.hooks ∧
+      next.approvals = run.approvals := by
+  unfold observeAskReply
   split <;> simp
 
-theorem ask_reply_does_not_reopen_admission (run : AskOnlyRun) (reply : AskReply)
-    (batch : List AskTool) (issued : run.issued = true) :
-    (askBatch (observeAskReply run reply) batch).2 = [] := by
-  simp [observeAskReply, askBatch, issued]
+theorem refusal_is_an_answer_not_approval (run : AskOnlyRun)
+    (restricted : run.restricted = true) (issued : run.issued = true) :
+    (observeAskReply run .decline).restricted = false ∧
+      (observeAskReply run .decline).approvals = run.approvals := by
+  have released : observeAskReply run .decline = { run with answered := true } := by
+    simp [observeAskReply, restricted, issued, AskReply.isHumanAnswer]
+  rw [released]
+  simp [AskOnlyRun.restricted]
 
-theorem settled_ask_cannot_dispatch (run : AskOnlyRun) (batch : List AskTool) :
-    (askBatch (settleAsk run) batch).2 = [] := by
-  simp [askBatch, settleAsk]
+theorem duplicate_observation_is_inert (run : AskOnlyRun) (first second : AskReply) :
+    observeAskReply (observeAskReply (observeAskReply run first) second) second =
+      observeAskReply (observeAskReply run first) second := by
+  unfold observeAskReply
+  repeat (first | split | simp_all [AskOnlyRun.restricted])
 
-def demoAsk : AskOnlyRun := ⟨true, false⟩
+theorem settled_ask_imposes_nothing_and_ignores_late_replies (run : AskOnlyRun)
+    (batch : List AskTool) (reply : AskReply) :
+    (askBatch (settleAsk run) batch).2 = .ordinary ∧
+      observeAskReply (settleAsk run) reply = settleAsk run := by
+  simp [askBatch, settleAsk, observeAskReply, AskOnlyRun.restricted]
 
-example : (askBatch demoAsk [.questionnaire, .dependent]).2 = [] := by decide
+def demoAsk : AskOnlyRun := ⟨true, false, false, true, 1, 0, 0⟩
+
+example : (askBatch demoAsk [.questionnaire, .dependent]).2 = .rejected := by decide
+
+example : (askBatch (observeAskReply (askBatch demoAsk [.questionnaire]).1 .cancel)
+    [.dependent]).2 = .rejected := by decide
+
+example : (askBatch (observeAskReply (askBatch demoAsk [.questionnaire]).1 .failed)
+    [.dependent]).2 = .rejected := by decide
 
 example : (askBatch (observeAskReply (askBatch demoAsk [.questionnaire]).1 .answer)
-    [.dependent]).2 = [] := by decide
+    [.dependent, .dependent, .dependent, .dependent]).2 = .ordinary := by decide
+
+example : (askBatch (observeAskReply (askBatch demoAsk [.questionnaire]).1 .decline)
+    [.dependent]).2 = .ordinary := by decide
 
 end UnlockReviewBoundary
 
@@ -827,5 +922,9 @@ def main : IO Unit := do
   IO.println s!"Primary continuation budget: confirmed={(UnlockReviewBoundary.accept UnlockReviewBoundary.demoParent result.terminal .confirmed).primaryUsed}; absent/net unchanged={(UnlockReviewBoundary.accept UnlockReviewBoundary.demoParent result.terminal .absent).primaryUsed}"
   IO.println "Proved: same child; reset {}; one abstract response per attempt; three per inquiry; at most six total; initial-only review; final-only effects; stale and repeated callbacks inert; termination conditional on external settlements."
   let ask := UnlockReviewBoundary.askBatch UnlockReviewBoundary.demoAsk [.questionnaire]
-  IO.println s!"Ask-only: admitted={repr ask.2}; after answer, dependent tool={(UnlockReviewBoundary.askBatch (UnlockReviewBoundary.observeAskReply ask.1 .answer) [.dependent]).2.length}; settled owns={(UnlockReviewBoundary.settleAsk ask.1).owned}"
+  let after (reply : UnlockReviewBoundary.AskReply) :=
+    (UnlockReviewBoundary.askBatch (UnlockReviewBoundary.observeAskReply ask.1 reply) [.dependent]).2
+  let released := UnlockReviewBoundary.observeAskReply ask.1 .answer
+  IO.println s!"Ask-only: admitted={repr ask.2}; mixed={repr (UnlockReviewBoundary.askBatch UnlockReviewBoundary.demoAsk [.questionnaire, .dependent]).2}; after answer={repr (after .answer)}; after refusal={repr (after .decline)}; after cancel={repr (after .cancel)}; after failure={repr (after .failed)}; after mismatch={repr (after .mismatched)}"
+  IO.println s!"Ask-only release: locked={released.locked}, units={released.unitsSpent}, hooks={released.hooks}, approvals={released.approvals} (unchanged); settled owns={(UnlockReviewBoundary.settleAsk ask.1).owned}"
   IO.println "Scope assumptions: truthful host currentness/projection/validation/receipt observations; enforced provider/write boundary and draining; finite observed actions, not actual I/O, LLM quality, hardware, or final wire payload correctness."
