@@ -283,6 +283,7 @@ Decide by field purpose, not JSON type: an enum string such as `status: complete
 ### Requirement: Review only a proposed end and distinguish three decisions
 An ordinary continue SHALL NOT call the reviewer.
 For a valid current initial pause/final-stop proposal, enabled review SHALL accept the proposed disposition, request one reconsideration with feedback, or direct normal continuation of existing authorized work.
+A review-directed question SHALL follow the same answer rules as an initial ask-only decision. After the matching human answer, the agent SHALL evaluate it in the same main run without another review or continuation.
 
 #### Scenario: Review returns continue instead of requesting another reason
 - **WHEN** the reviewer finds a concrete outstanding authorized action and returns a valid continue decision
@@ -358,3 +359,14 @@ For a valid current initial pause/final-stop proposal, enabled review SHALL acce
 #### Scenario: Explicit human stops and other host fences retain precedence
 - **WHEN** this requirement applies
 - **THEN** Explicit human stops and other host fences retain precedence.
+
+#### Scenario: The review verdict is not the user's answer
+- **WHEN** review directs an ask-only question
+- **THEN** the verdict is not a user answer and does not authorize the dependent action
+- **AND** a matching human answer, including a refusal, is what the agent evaluates
+
+#### Scenario: pi-continuity resumes after the user selects Both slices
+- **GIVEN** unlock review redirected `WAIT_USER` to a questionnaire about two requested slices of work
+- **WHEN** the user selects “Both slices” and the agent's next response requests three permitted skill reads and a task update
+- **THEN** those four calls proceed under normal Pi rules in the same main run and their results replace the pending previews
+- **AND** the watchdog does not turn the reply into a text-only stop, wait for idle or submit the work again
