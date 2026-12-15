@@ -7,7 +7,10 @@ Give Pi extensions a live view of session activity that distinguishes an availab
 ## Requirements
 
 ### Requirement: Extensions can read concurrent session activity
-The Pi fork SHALL expose `ctx.getSessionActivity()` as a synchronous read-only snapshot of the bound session, with or without a TUI. `state` SHALL report the first applicable activity in priority order: `branchSummary`, `compaction` (foreground), `retry`, `working` (active run or any active managed execution), otherwise `idle`. `runActive` SHALL report whether a foreground agent run is active. `backgroundCompaction` SHALL independently report concurrent background compaction. `ordinaryTasks` and `longTurnTasks` SHALL be nonnegative counts of active managed executions of each kind, independent of the primary state. A read SHALL NOT expose task inputs, outputs, identifiers or mutable session objects, change `ctx.isIdle()` or `ctx.hasPendingMessages()`, enqueue input, consume a lease round or start a turn.
+The Pi fork SHALL expose `ctx.getSessionActivity()` as a synchronous read-only snapshot of the bound session, with or without a TUI.
+`state` SHALL report the first applicable activity in priority order: `branchSummary`, `compaction` (foreground), `retry`, `working` (active run or any active managed execution), otherwise `idle`.
+`runActive` SHALL report whether a foreground agent run is active.
+`backgroundCompaction` SHALL independently report concurrent background compaction.
 
 #### Scenario: Foreground stops before the build
 - **GIVEN** the foreground run has settled with one active long-turn build and no other activity or queued input
@@ -26,6 +29,13 @@ The Pi fork SHALL expose `ctx.getSessionActivity()` as a synchronous read-only s
 - **THEN** the extension observes `branchSummary` followed by `idle` with both counts zero
 - **AND** a prior success or error does not turn the snapshot into a terminal outcome notification
 
+#### Scenario: ordinaryTasks and longTurnTasks SHALL be nonnegative counts of acti...
+- **WHEN** this requirement applies
+- **THEN** `ordinaryTasks` and `longTurnTasks` SHALL be nonnegative counts of active managed executions of each kind, independent of the primary state.
+#### Scenario: A read SHALL NOT expose task inputs, outputs, identifiers or mutabl...
+- **WHEN** this requirement applies
+- **THEN** A read SHALL NOT expose task inputs, outputs, identifiers or mutable session objects, change `ctx.isIdle()` or `ctx.hasPendingMessages()`, enqueue input, consume a lease round or start a turn.
+
 ### Requirement: Counts agree with the session's managed work
 Pi SHALL count each `ordinary` or `long_turn` execution exactly once while `running`, `awaiting_renewal` or `cancel_requested`, and exclude retained `completed` and `error` records. Counts SHALL match the built-in Working task summary for that session regardless of transport, custom text, visibility or a higher-priority indicator. Observation SHALL leave native completion, failure, renewal, cancellation and disposal behavior unchanged.
 
@@ -41,7 +51,11 @@ Pi SHALL count each `ordinary` or `long_turn` execution exactly once while `runn
 - **AND** the normal Pi completion notice remains eligible to wake or steer the agent exactly as without an observer
 
 ### Requirement: Extensions can observe activity transitions without polling
-The Pi fork SHALL expose `ctx.onSessionActivityChange(listener)` on the same context as the getter. It SHALL return an unsubscribe function and deliver changed snapshots in order, after the corresponding state update, including transitions without a new agent turn. Distinct busy and idle transitions SHALL NOT be collapsed into one final idle read. Unchanged snapshots SHALL NOT emit duplicate notifications. Listener failures SHALL NOT prevent other observers or native task handling. Subscriptions SHALL end on unsubscribe or binding teardown and SHALL NOT follow a replacement session.
+The Pi fork SHALL expose `ctx.onSessionActivityChange(listener)` on the same context as the getter.
+It SHALL return an unsubscribe function and deliver changed snapshots in order, after the corresponding state update, including transitions without a new agent turn.
+Distinct busy and idle transitions SHALL NOT be collapsed into one final idle read.
+Unchanged snapshots SHALL NOT emit duplicate notifications.
+Listener failures SHALL NOT prevent other observers or native task handling.
 
 #### Scenario: Last task ends silently
 - **GIVEN** an observer has subscribed while managed work remains active
@@ -58,3 +72,7 @@ The Pi fork SHALL expose `ctx.onSessionActivityChange(listener)` on the same con
 - **WHEN** a task starts and finishes between two ordinary agent events
 - **THEN** the other observer receives both the active and inactive snapshots in order
 - **AND** after unsubscribing it receives no further snapshots
+
+#### Scenario: Subscriptions SHALL end on unsubscribe or binding teardown and SHAL...
+- **WHEN** this requirement applies
+- **THEN** Subscriptions SHALL end on unsubscribe or binding teardown and SHALL NOT follow a replacement session.

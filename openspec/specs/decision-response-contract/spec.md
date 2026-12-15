@@ -7,9 +7,9 @@ Defines a watchdog-owned continue-or-unlock decision that preserves guarded priv
 ## Requirements
 
 ### Requirement: Watchdog owns decision entry
-A locked current main attachment SHALL open one initial private decision inquiry only after eligible ordinary work settles, the fixed 10-second idle fence elapses, and existing local, child, process-domain, ownership, and generation checks qualify. Suspended, exhausted, and decision-failed cycles SHALL open none. The inquiry SHALL execute in a separately identified full-fork child, not as a trigger-turn message in the main session. Creating the child or result file SHALL NOT authorize a result: the exact current child, inquiry, response attempt, source branch/session, cycle, and ownership SHALL qualify before a file result can act. The private child's own activity SHALL not invalidate its inquiry or qualify a second inquiry; genuine external activity SHALL retain the existing invalidation boundary. Context inheritance SHALL not be described as certification of arbitrary later provider transformations. An enabled unlock review SHALL be allowed to request at most one separately owned semantic reconsideration inquiry after a definite challenge to a valid initial `unlock`-action candidate, including `WAIT_CALLBACK`. That inquiry SHALL run in the same private child, retain live qualification and exact-attempt requirements, and SHALL NOT start a new lock cycle, replenish the plugin budget, or introduce a timed-wait scheduler. The initial inquiry and its optional reconsideration SHALL form one bounded logical decision. Callback suspension SHALL begin only when the final current callback result is accepted, not when an initial candidate is awaiting review.
-
-On a host with the session activity interface, each observed attachment SHALL require `state=idle` and zero active managed tasks in addition to its existing Pi idle checks. Background compaction alone SHALL NOT add a new blocker. Any external busy transition SHALL invalidate the current idle interval, including activity that begins and ends between agent turns. Returning to aggregate idle SHALL start a full new 10-second interval for an otherwise eligible inquiry. Existing pending-message checks SHALL still apply. Hosts without the interface SHALL retain the existing idle and pending-message behavior. The watchdog SHALL NOT infer activity from rendered text, tools in the loadout, past tool calls or elapsed time.
+A locked current main attachment SHALL open one initial private decision inquiry only after eligible ordinary work settles, the fixed 10-second idle fence elapses, and existing local, child, process-domain, ownership, and generation checks qualify.
+Suspended, exhausted, and decision-failed cycles SHALL open none.
+The inquiry SHALL execute in a separately identified full-fork child, not as a trigger-turn message in the main session.
 
 #### Scenario: Eligible ordinary settlement
 - **WHEN** locked ordinary work settles with budget remaining, no callback suspension, and all qualification checks pass
@@ -50,8 +50,53 @@ On a host with the session activity interface, each observed attachment SHALL re
 - **WHEN** legacy idle, queue, ownership and peer checks qualify for ten seconds on an otherwise eligible host without the new interface
 - **THEN** the usual single inquiry opens without requiring a task query or a Pi fork dependency
 
+#### Scenario: Creating the child or result file SHALL NOT authorize a result: the...
+- **WHEN** this requirement applies
+- **THEN** Creating the child or result file SHALL NOT authorize a result: the exact current child, inquiry, response attempt, source branch/session, cycle, and ownership SHALL qualify before a file result can act.
+#### Scenario: The private child's own activity SHALL not invalidate its inquiry o...
+- **WHEN** this requirement applies
+- **THEN** The private child's own activity SHALL not invalidate its inquiry or qualify a second inquiry; genuine external activity SHALL retain the existing invalidation boundary.
+#### Scenario: Context inheritance SHALL not be described as certification of arbi...
+- **WHEN** this requirement applies
+- **THEN** Context inheritance SHALL not be described as certification of arbitrary later provider transformations.
+#### Scenario: An enabled unlock review SHALL be allowed to request at most one se...
+- **WHEN** this requirement applies
+- **THEN** An enabled unlock review SHALL be allowed to request at most one separately owned semantic reconsideration inquiry after a definite challenge to a valid initial `unlock`-action candidate, including `WAIT_CALLBACK`.
+#### Scenario: That inquiry SHALL run in the same private child, retain live quali...
+- **WHEN** this requirement applies
+- **THEN** That inquiry SHALL run in the same private child, retain live qualification and exact-attempt requirements, and SHALL NOT start a new lock cycle, replenish the plugin budget, or introduce a timed-wait scheduler.
+#### Scenario: The initial inquiry and its optional reconsideration SHALL form one...
+- **WHEN** this requirement applies
+- **THEN** The initial inquiry and its optional reconsideration SHALL form one bounded logical decision.
+#### Scenario: Callback suspension SHALL begin only when the final current callbac...
+- **WHEN** this requirement applies
+- **THEN** Callback suspension SHALL begin only when the final current callback result is accepted, not when an initial candidate is awaiting review.
+#### Scenario: On a host with the session activity interface, each observed attach...
+- **WHEN** this requirement applies
+- **THEN** On a host with the session activity interface, each observed attachment SHALL require `state=idle` and zero active managed tasks in addition to its existing Pi idle checks.
+#### Scenario: Background compaction alone SHALL NOT add a new blocker
+- **WHEN** this requirement applies
+- **THEN** Background compaction alone SHALL NOT add a new blocker.
+#### Scenario: Any external busy transition SHALL invalidate the current idle inte...
+- **WHEN** this requirement applies
+- **THEN** Any external busy transition SHALL invalidate the current idle interval, including activity that begins and ends between agent turns.
+#### Scenario: Returning to aggregate idle SHALL start a full new 10-second interv...
+- **WHEN** this requirement applies
+- **THEN** Returning to aggregate idle SHALL start a full new 10-second interval for an otherwise eligible inquiry.
+#### Scenario: Existing pending-message checks SHALL still apply
+- **WHEN** this requirement applies
+- **THEN** Existing pending-message checks SHALL still apply.
+#### Scenario: Hosts without the interface SHALL retain the existing idle and pend...
+- **WHEN** this requirement applies
+- **THEN** Hosts without the interface SHALL retain the existing idle and pending-message behavior.
+#### Scenario: The watchdog SHALL NOT infer activity from rendered text, tools in...
+- **WHEN** this requirement applies
+- **THEN** The watchdog SHALL NOT infer activity from rendered text, tools in the loadout, past tool calls or elapsed time.
+
 ### Requirement: Decision-only two-outcome payload
-The private task and correction guidance SHALL describe exactly `continue` and `unlock` as accepted JSON actions, case-insensitive after trimming. The designated file SHALL contain one complete JSON object. Both actions SHALL require nonblank string `reason_content` and an effective configured `reason_type`: `continueReasonTypes` for continue, `reasonTypes` for unlock. Accepted types SHALL be normalized to uppercase; accepted reasons SHALL be trimmed and limited to 1000 Unicode code points without coercion or truncation. Prompt guidance SHALL retain its 500-code-point target. These two actions SHALL have three execution effects: continue, actual unlock, or callback suspension for the validated built-in `unlock`/`WAIT_CALLBACK` pair. Authorized guidance SHALL state this compatibility exception rather than falsely promise that the callback pair releases the lock. Matching SHALL retain the configured type's validated identity; an unrelated custom label or reason text SHALL NOT acquire callback semantics merely from an uppercase display representation. The retired `wait` action SHALL be invalid regardless of its fields; `wait_seconds` SHALL NOT create timing behavior under any action. XML, prose, function arguments, and JSON outside the designated file SHALL NOT be result transports. Existing treatment of unrelated extra fields in otherwise valid objects is unchanged; no new general strict-object policy is introduced. Validation SHALL NOT fill missing fields, stringify non-strings, truncate reasons, or replace a reason not allowed for the selected action. Property order SHALL not determine validity.
+The private task and correction guidance SHALL describe exactly `continue` and `unlock` as accepted JSON actions, case-insensitive after trimming.
+The designated file SHALL contain one complete JSON object.
+Both actions SHALL require nonblank string `reason_content` and an effective configured `reason_type`: `continueReasonTypes` for continue, `reasonTypes` for unlock.
 
 #### Scenario: Actionable continuation
 - **WHEN** a current private attempt writes `{"action":"continue","reason_type":" verifying ","reason_content":"Run the requested tests."}` to its result file with `VERIFYING` allowed
@@ -92,10 +137,42 @@ The private task and correction guidance SHALL describe exactly `continue` and `
 - **THEN** validation rejects the response
 - **AND** membership in another action's configured list does not authorize an unlock
 
-### Requirement: Decision responses cannot perform ordinary work
-A private inquiry SHALL allow only its designated result-file write and SHALL NOT perform ordinary work. Forbidden, mixed, duplicate-write, or unknown-tool requests SHALL be rejected as a whole before tool effects run. Missing, untouched, malformed, non-object, invalid-field, or truncated file results SHALL be invalid. Ordinary response prose SHALL supply no result and SHALL not substitute for a file; it SHALL remain private rather than creating a separate delivery. An admitted result-file write SHALL finish before validation; provider-required thinking SHALL not be exported as a result or ordinary delivery.
+#### Scenario: Accepted types SHALL be normalized to uppercase; accepted reasons S...
+- **WHEN** this requirement applies
+- **THEN** Accepted types SHALL be normalized to uppercase; accepted reasons SHALL be trimmed and limited to 1000 Unicode code points without coercion or truncation.
+#### Scenario: Prompt guidance SHALL retain its 500-code-point target
+- **WHEN** this requirement applies
+- **THEN** Prompt guidance SHALL retain its 500-code-point target.
+#### Scenario: These two actions SHALL have three execution effects: continue, act...
+- **WHEN** this requirement applies
+- **THEN** These two actions SHALL have three execution effects: continue, actual unlock, or callback suspension for the validated built-in `unlock`/`WAIT_CALLBACK` pair.
+#### Scenario: Authorized guidance SHALL state this compatibility exception rather...
+- **WHEN** this requirement applies
+- **THEN** Authorized guidance SHALL state this compatibility exception rather than falsely promise that the callback pair releases the lock.
+#### Scenario: Matching SHALL retain the configured type's validated identity; an...
+- **WHEN** this requirement applies
+- **THEN** Matching SHALL retain the configured type's validated identity; an unrelated custom label or reason text SHALL NOT acquire callback semantics merely from an uppercase display representation.
+#### Scenario: The retired wait action SHALL be invalid regardless of its fields;...
+- **WHEN** this requirement applies
+- **THEN** The retired `wait` action SHALL be invalid regardless of its fields; `wait_seconds` SHALL NOT create timing behavior under any action.
+#### Scenario: XML, prose, function arguments, and JSON outside the designated fil...
+- **WHEN** this requirement applies
+- **THEN** XML, prose, function arguments, and JSON outside the designated file SHALL NOT be result transports.
+#### Scenario: Existing treatment of unrelated extra fields in otherwise valid obj...
+- **WHEN** this requirement applies
+- **THEN** Existing treatment of unrelated extra fields in otherwise valid objects is unchanged; no new general strict-object policy is introduced.
+#### Scenario: Validation SHALL NOT fill missing fields, stringify non-strings, tr...
+- **WHEN** this requirement applies
+- **THEN** Validation SHALL NOT fill missing fields, stringify non-strings, truncate reasons, or replace a reason not allowed for the selected action.
+#### Scenario: Property order SHALL not determine validity
+- **WHEN** this requirement applies
+- **THEN** Property order SHALL not determine validity.
 
-A completed invalid response SHALL be captured once under the current private attempt and prevented from entering an uncontrolled native tool-error follow-up. Its safe validator diagnostic SHALL be appended to the same child for correction without returning an intermediate result to the main model. Each attempt SHALL admit only one completed model response plus its permitted write and SHALL NOT request a post-tool acknowledgement response. The maximum of three response attempts per inquiry, current-attempt reauthorization for corrections, decision-failed recovery, and no-fourth-attempt rule SHALL remain unchanged. A semantic challenge SHALL NOT be classified as a malformed response. The single optional semantic reconsideration SHALL have its own three-response allowance in the same child; one logical decision SHALL therefore contain at most two inquiries and six consumed decision responses, not counting service-owned transport attempts. Format correction SHALL NOT reset the one-reconsideration limit or authorize ordinary work. Cancellation, stale attempts, setup/host-file failures, and provider failures SHALL remain distinct from consumed invalid model responses.
+### Requirement: Decision responses cannot perform ordinary work
+A private inquiry SHALL allow only its designated result-file write and SHALL NOT perform ordinary work.
+Forbidden, mixed, duplicate-write, or unknown-tool requests SHALL be rejected as a whole before tool effects run.
+Missing, untouched, malformed, non-object, invalid-field, or truncated file results SHALL be invalid.
+Ordinary response prose SHALL supply no result and SHALL not substitute for a file; it SHALL remain private rather than creating a separate delivery.
 
 #### Scenario: Mixed tools
 - **WHEN** an owned response requests both the result-file write and a work-tool call
@@ -127,12 +204,37 @@ A completed invalid response SHALL be captured once under the current private at
 - **THEN** it uses at most its three single-response attempts in the original child and then the existing decision-failed behavior
 - **AND** neither malformed responses nor a valid reconsidered unlock cause another semantic review
 
+#### Scenario: An admitted result-file write SHALL finish before validation; provi...
+- **WHEN** this requirement applies
+- **THEN** An admitted result-file write SHALL finish before validation; provider-required thinking SHALL not be exported as a result or ordinary delivery.
+#### Scenario: A completed invalid response SHALL be captured once under the curre...
+- **WHEN** this requirement applies
+- **THEN** A completed invalid response SHALL be captured once under the current private attempt and prevented from entering an uncontrolled native tool-error follow-up.
+#### Scenario: Its safe validator diagnostic SHALL be appended to the same child f...
+- **WHEN** this requirement applies
+- **THEN** Its safe validator diagnostic SHALL be appended to the same child for correction without returning an intermediate result to the main model.
+#### Scenario: Each attempt SHALL admit only one completed model response plus its...
+- **WHEN** this requirement applies
+- **THEN** Each attempt SHALL admit only one completed model response plus its permitted write and SHALL NOT request a post-tool acknowledgement response.
+#### Scenario: The maximum of three response attempts per inquiry, current-attempt...
+- **WHEN** this requirement applies
+- **THEN** The maximum of three response attempts per inquiry, current-attempt reauthorization for corrections, decision-failed recovery, and no-fourth-attempt rule SHALL remain unchanged.
+#### Scenario: A semantic challenge SHALL NOT be classified as a malformed response
+- **WHEN** this requirement applies
+- **THEN** A semantic challenge SHALL NOT be classified as a malformed response.
+#### Scenario: The single optional semantic reconsideration SHALL have its own thr...
+- **WHEN** this requirement applies
+- **THEN** The single optional semantic reconsideration SHALL have its own three-response allowance in the same child; one logical decision SHALL therefore contain at most two inquiries and six consumed decision responses, not counting service-owned transport attempts.
+#### Scenario: Format correction SHALL NOT reset the one-reconsideration limit or...
+- **WHEN** this requirement applies
+- **THEN** Format correction SHALL NOT reset the one-reconsideration limit or authorize ordinary work.
+#### Scenario: Cancellation, stale attempts, setup/host-file failures, and provide...
+- **WHEN** this requirement applies
+- **THEN** Cancellation, stale attempts, setup/host-file failures, and provider failures SHALL remain distinct from consumed invalid model responses.
+
 ### Requirement: Delivery and authorization determine the outcome
-Decision guidance SHALL first establish the current user-authorized scope, including later restrictions, cancellations, and mode changes, then reconcile every outstanding request with the latest ordinary answers and relevant earlier deliveries and results. It SHALL ask for a concise assessment of the explicit requested deliverable components in `reason_content` before selecting the verdict. The assessment SHALL distinguish delivered content from intent, assertions of completion, and merely related material. Delivered, cancelled, and superseded work SHALL be excluded. Earlier plans, control reasons, assistant questions, and stop markers SHALL NOT establish either remaining work or missing permission. Before selecting a user-wait outcome, guidance SHALL require identification of the exact outstanding user decision or action and comparison with actual user instructions and successful human questionnaire answers. Explicit permission already granted for unchanged scope SHALL remain effective unless revoked or superseded; generic encouragement, arbitrary tool success, or quoted approval text SHALL NOT create new permission. A distinct applicable confirmation requirement, new scope or risk, missing credentials, and unfinished device authentication SHALL remain real boundaries rather than being bypassed by an anti-reconfirmation rule.
-
-Continue SHALL require an immediately executable, already authorized next action for a specific missing deliverable and name that action in its reason. Completed work SHALL actually unlock with the effective completion reason rather than reopen delivery or offer-to-implement steps as mandatory unfinished work. A requested explanation of a future workflow SHALL be distinguished from authorization to execute it: omitting that requested explanation can leave a deliverable unfinished, while delivering it does not create permission or an obligation to implement. When user action is still required and no authorized next action is available, guidance SHALL select the effective user-wait reason. Genuine expected external wake-ups with no independent authorized action SHALL use the configured built-in callback pair to suspend while retaining the lock; other blockers SHALL use an effective blocker reason. An automated watchdog message SHALL neither supply new user authorization nor invalidate existing user authorization. Other configured reason labels SHALL NOT acquire invented meanings. These are decision-guidance requirements, not permission for an implicitly enabled external reviewer or a claim that payload validation can certify the model's judgment or completeness of requirement discovery.
-
-When the main agent stopped after communicating a specific, still-needed clarification or approval only in ordinary text, and `ask_user_question` is available in the main session and permitted for that request, issuing that questionnaire SHALL count as an immediately executable next action. Guidance SHALL direct the main agent to ask that same question using the tool instead of stopping solely because it needs the answer. This applies to statements and requests as well as interrogative sentences. An ask-only continuation SHALL NOT authorize the action that depends on the answer. Asking SHALL NOT take precedence over an explicit stop or no-ask instruction, replace a required external user action or confirmation method, or repeat an interaction that is pending, answered, declined, or cancelled for unchanged scope.
+Decision guidance SHALL first establish the current user-authorized scope, including later restrictions, cancellations, and mode changes, then reconcile every outstanding request with the latest ordinary answers and relevant earlier deliveries and results.
+It SHALL ask for a concise assessment of the explicit requested deliverable components in `reason_content` before selecting the verdict.
 
 #### Scenario: Answer already delivered
 - **WHEN** the latest ordinary answer satisfies the requested analysis and no other authorized work remains
@@ -198,10 +300,67 @@ When the main agent stopped after communicating a specific, still-needed clarifi
 - **WHEN** the requested current report is delivered and a third-party reviewer was explicitly deferred as an optional future feature
 - **THEN** guidance does not reopen that feature as a required remaining action
 
-### Requirement: Recheck a reported prerequisite before repeating a continuation
-When an ordinary watchdog continuation is followed by a main-assistant report that a specific prerequisite prevents the directed action, the next initial private decision SHALL assess that prerequisite against the user's instructions, applicable workflow restrictions, and observed results before directing that action again. A repeated ordinary continue for that action SHALL identify in `reason_content` the evidence that satisfies the prerequisite or shows why it does not apply. This evidence need not be new. An unfinished task, an earlier automated recommendation, or the absence of a user objection SHALL NOT by itself establish that the action is executable.
+#### Scenario: The assessment SHALL distinguish delivered content from intent, ass...
+- **WHEN** this requirement applies
+- **THEN** The assessment SHALL distinguish delivered content from intent, assertions of completion, and merely related material.
+#### Scenario: Delivered, cancelled, and superseded work SHALL be excluded
+- **WHEN** this requirement applies
+- **THEN** Delivered, cancelled, and superseded work SHALL be excluded.
+#### Scenario: Earlier plans, control reasons, assistant questions, and stop marke...
+- **WHEN** this requirement applies
+- **THEN** Earlier plans, control reasons, assistant questions, and stop markers SHALL NOT establish either remaining work or missing permission.
+#### Scenario: Before selecting a user-wait outcome, guidance SHALL require identi...
+- **WHEN** this requirement applies
+- **THEN** Before selecting a user-wait outcome, guidance SHALL require identification of the exact outstanding user decision or action and comparison with actual user instructions and successful human questionnaire answers.
+#### Scenario: Explicit permission already granted for unchanged scope SHALL remai...
+- **WHEN** this requirement applies
+- **THEN** Explicit permission already granted for unchanged scope SHALL remain effective unless revoked or superseded; generic encouragement, arbitrary tool success, or quoted approval text SHALL NOT create new permission.
+#### Scenario: A distinct applicable confirmation requirement, new scope or risk,...
+- **WHEN** this requirement applies
+- **THEN** A distinct applicable confirmation requirement, new scope or risk, missing credentials, and unfinished device authentication SHALL remain real boundaries rather than being bypassed by an anti-reconfirmation rule.
+#### Scenario: Continue SHALL require an immediately executable, already authorize...
+- **WHEN** this requirement applies
+- **THEN** Continue SHALL require an immediately executable, already authorized next action for a specific missing deliverable and name that action in its reason.
+#### Scenario: Completed work SHALL actually unlock with the effective completion...
+- **WHEN** this requirement applies
+- **THEN** Completed work SHALL actually unlock with the effective completion reason rather than reopen delivery or offer-to-implement steps as mandatory unfinished work.
+#### Scenario: A requested explanation of a future workflow SHALL be distinguished...
+- **WHEN** this requirement applies
+- **THEN** A requested explanation of a future workflow SHALL be distinguished from authorization to execute it: omitting that requested explanation can leave a deliverable unfinished, while delivering it does not create permission or an obligation to implement.
+#### Scenario: When user action is still required and no authorized next action is...
+- **WHEN** this requirement applies
+- **THEN** When user action is still required and no authorized next action is available, guidance SHALL select the effective user-wait reason.
+#### Scenario: Genuine expected external wake-ups with no independent authorized a...
+- **WHEN** this requirement applies
+- **THEN** Genuine expected external wake-ups with no independent authorized action SHALL use the configured built-in callback pair to suspend while retaining the lock; other blockers SHALL use an effective blocker reason.
+#### Scenario: An automated watchdog message SHALL neither supply new user authori...
+- **WHEN** this requirement applies
+- **THEN** An automated watchdog message SHALL neither supply new user authorization nor invalidate existing user authorization.
+#### Scenario: Other configured reason labels SHALL NOT acquire invented meanings
+- **WHEN** this requirement applies
+- **THEN** Other configured reason labels SHALL NOT acquire invented meanings.
+#### Scenario: These are decision-guidance requirements, not permission for an imp...
+- **WHEN** this requirement applies
+- **THEN** These are decision-guidance requirements, not permission for an implicitly enabled external reviewer or a claim that payload validation can certify the model's judgment or completeness of requirement discovery.
+#### Scenario: When the main agent stopped after communicating a specific, still-n...
+- **WHEN** this requirement applies
+- **THEN** When the main agent stopped after communicating a specific, still-needed clarification or approval only in ordinary text, and `ask_user_question` is available in the main session and permitted for that request, issuing that questionnaire SHALL count as an immediately executable next action.
+#### Scenario: Guidance SHALL direct the main agent to ask that same question usin...
+- **WHEN** this requirement applies
+- **THEN** Guidance SHALL direct the main agent to ask that same question using the tool instead of stopping solely because it needs the answer.
+#### Scenario: This applies to statements and requests as well as interrogative se...
+- **WHEN** this requirement applies
+- **THEN** This applies to statements and requests as well as interrogative sentences.
+#### Scenario: An ask-only continuation SHALL NOT authorize the action that depend...
+- **WHEN** this requirement applies
+- **THEN** An ask-only continuation SHALL NOT authorize the action that depends on the answer.
+#### Scenario: Asking SHALL NOT take precedence over an explicit stop or no-ask in...
+- **WHEN** this requirement applies
+- **THEN** Asking SHALL NOT take precedence over an explicit stop or no-ask instruction, replace a required external user action or confirmation method, or repeat an interaction that is pending, answered, declined, or cancelled for unchanged scope.
 
-If the prerequisite remains unresolved, the decision SHALL NOT direct the blocked action, even under a different description. It SHALL retain independently executable authorized work if any; otherwise it SHALL use the existing disposition for the outstanding prerequisite. A questionnaire SHALL NOT substitute for a required workflow invocation. An assistant's assertion alone SHALL NOT revoke the user's existing authorization. Silence or lack of tool use alone SHALL establish neither a new prerequisite nor resolution of a reported one.
+### Requirement: Recheck a reported prerequisite before repeating a continuation
+When an ordinary watchdog continuation is followed by a main-assistant report that a specific prerequisite prevents the directed action, the next initial private decision SHALL assess that prerequisite against the user's instructions, applicable workflow restrictions, and observed results before directing that action again.
+A repeated ordinary continue for that action SHALL identify in `reason_content` the evidence that satisfies the prerequisite or shows why it does not apply.
 
 #### Scenario: An explicit workflow switch is still required
 - **WHEN** the current workflow requires a separate user invocation before implementation, a continuation directs implementation, and the main assistant reports that it is waiting for that invocation
@@ -220,14 +379,30 @@ If the prerequisite remains unresolved, the decision SHALL NOT direct the blocke
 - **WHEN** a continuation produces a partial written deliverable without tool calls and the remaining writing is authorized and executable
 - **THEN** the next decision can continue the writing without inventing a blocker, requiring new user evidence, or adding stop review
 
+#### Scenario: This evidence need not be new
+- **WHEN** this requirement applies
+- **THEN** This evidence need not be new.
+#### Scenario: An unfinished task, an earlier automated recommendation, or the abs...
+- **WHEN** this requirement applies
+- **THEN** An unfinished task, an earlier automated recommendation, or the absence of a user objection SHALL NOT by itself establish that the action is executable.
+#### Scenario: If the prerequisite remains unresolved, the decision SHALL NOT dire...
+- **WHEN** this requirement applies
+- **THEN** If the prerequisite remains unresolved, the decision SHALL NOT direct the blocked action, even under a different description.
+#### Scenario: It SHALL retain independently executable authorized work if any; ot...
+- **WHEN** this requirement applies
+- **THEN** It SHALL retain independently executable authorized work if any; otherwise it SHALL use the existing disposition for the outstanding prerequisite.
+#### Scenario: A questionnaire SHALL NOT substitute for a required workflow invoca...
+- **WHEN** this requirement applies
+- **THEN** A questionnaire SHALL NOT substitute for a required workflow invocation.
+#### Scenario: An assistant's assertion alone SHALL NOT revoke the user's existing...
+- **WHEN** this requirement applies
+- **THEN** An assistant's assertion alone SHALL NOT revoke the user's existing authorization.
+#### Scenario: Silence or lack of tool use alone SHALL establish neither a new pre...
+- **WHEN** this requirement applies
+- **THEN** Silence or lack of tool use alone SHALL establish neither a new prerequisite nor resolution of a reported one.
+
 ### Requirement: Continuation and callback suspension share the plugin budget
 Within one genuine user-message cycle, the watchdog SHALL maintain two cumulative continuation ledgers: a primary non-fallback allowance and a hard total automatic continuation ceiling. The effective `maxContinue` SHALL be the primary allowance, whose default is ten. The hard total ceiling SHALL be exactly three times the effective primary allowance. The ceiling is derived from that allowance and SHALL NOT be a separately configured value.
-
-An accepted, durably published non-recovery continuation SHALL consume exactly one unit from both ledgers. An accepted callback-suspension transition SHALL consume exactly one unit from both ledgers. A callback suspension SHALL spend its units once at the guarded transition that retains the lock and stops automatic inquiries. Its later status/hook publication or a repeated observation SHALL NOT spend another unit or refund the accepted suspension. An accepted, durably published `WATCHDOG_RECOVERY` continuation SHALL consume exactly one unit from the hard total ledger and SHALL NOT consume the primary allowance.
-
-Actual unlock, invalid responses, inquiry dispatch, corrections, optional review/reconsideration, stale results, and transport deferrals SHALL consume neither ledger. Failed continuation publication SHALL retain the existing guarded rollback policy and SHALL refund exactly the ledger units charged for that outcome type. A staged or invalidated callback candidate that never commits SHALL consume neither ledger. Native callback work SHALL neither consume another unit merely by starting nor reset either ledger, including when a known built-in callback wake text is transported as a user-role message. Genuine new user work SHALL retain the existing fresh-cycle behavior and SHALL reset both ledgers.
-
-When either ledger reaches its limit, no new automatic inquiry or ordinary continuation SHALL start. The last accepted continue SHALL still run its ordinary work; the last accepted callback suspension SHALL still wait and retain its `WAIT_CALLBACK` outcome. Exhaustion SHALL become eligible after that actual resumed work successfully settles, under current aggregate-idle and ownership guards, and at most once for the current terminal observation. No retired wait deadline or fabricated callback SHALL trigger it.
 
 #### Scenario: Two continuations exhaust two attempts
 - **GIVEN** a lock cycle permits two primary units
@@ -263,8 +438,53 @@ When either ledger reaches its limit, no new automatic inquiry or ordinary conti
 - **THEN** the session stays locked and suspended with its one primary unit and one hard total unit still consumed
 - **AND** publication retries cannot charge another unit, create a model turn, or turn the accepted suspension into a free additional allowance
 
+#### Scenario: An accepted, durably published non-recovery continuation SHALL cons...
+- **WHEN** this requirement applies
+- **THEN** An accepted, durably published non-recovery continuation SHALL consume exactly one unit from both ledgers.
+#### Scenario: An accepted callback-suspension transition SHALL consume exactly on...
+- **WHEN** this requirement applies
+- **THEN** An accepted callback-suspension transition SHALL consume exactly one unit from both ledgers.
+#### Scenario: A callback suspension SHALL spend its units once at the guarded tra...
+- **WHEN** this requirement applies
+- **THEN** A callback suspension SHALL spend its units once at the guarded transition that retains the lock and stops automatic inquiries.
+#### Scenario: Its later status/hook publication or a repeated observation SHALL N...
+- **WHEN** this requirement applies
+- **THEN** Its later status/hook publication or a repeated observation SHALL NOT spend another unit or refund the accepted suspension.
+#### Scenario: An accepted, durably published WATCHDOG_RECOVERY continuation SHALL...
+- **WHEN** this requirement applies
+- **THEN** An accepted, durably published `WATCHDOG_RECOVERY` continuation SHALL consume exactly one unit from the hard total ledger and SHALL NOT consume the primary allowance.
+#### Scenario: Actual unlock, invalid responses, inquiry dispatch, corrections, op...
+- **WHEN** this requirement applies
+- **THEN** Actual unlock, invalid responses, inquiry dispatch, corrections, optional review/reconsideration, stale results, and transport deferrals SHALL consume neither ledger.
+#### Scenario: Failed continuation publication SHALL retain the existing guarded r...
+- **WHEN** this requirement applies
+- **THEN** Failed continuation publication SHALL retain the existing guarded rollback policy and SHALL refund exactly the ledger units charged for that outcome type.
+#### Scenario: A staged or invalidated callback candidate that never commits SHALL...
+- **WHEN** this requirement applies
+- **THEN** A staged or invalidated callback candidate that never commits SHALL consume neither ledger.
+#### Scenario: Native callback work SHALL neither consume another unit merely by s...
+- **WHEN** this requirement applies
+- **THEN** Native callback work SHALL neither consume another unit merely by starting nor reset either ledger, including when a known built-in callback wake text is transported as a user-role message.
+#### Scenario: Genuine new user work SHALL retain the existing fresh-cycle behavio...
+- **WHEN** this requirement applies
+- **THEN** Genuine new user work SHALL retain the existing fresh-cycle behavior and SHALL reset both ledgers.
+#### Scenario: When either ledger reaches its limit, no new automatic inquiry or o...
+- **WHEN** this requirement applies
+- **THEN** When either ledger reaches its limit, no new automatic inquiry or ordinary continuation SHALL start.
+#### Scenario: The last accepted continue SHALL still run its ordinary work; the l...
+- **WHEN** this requirement applies
+- **THEN** The last accepted continue SHALL still run its ordinary work; the last accepted callback suspension SHALL still wait and retain its `WAIT_CALLBACK` outcome.
+#### Scenario: Exhaustion SHALL become eligible after that actual resumed work suc...
+- **WHEN** this requirement applies
+- **THEN** Exhaustion SHALL become eligible after that actual resumed work successfully settles, under current aggregate-idle and ownership guards, and at most once for the current terminal observation.
+#### Scenario: No retired wait deadline or fabricated callback SHALL trigger it
+- **WHEN** this requirement applies
+- **THEN** No retired wait deadline or fabricated callback SHALL trigger it.
+
 ### Requirement: No new timed-wait lifecycle
-New decisions SHALL NOT create watchdog-owned wait deadlines, requested-duration state, completed-wait timing preambles, legacy wait or elapsed-wait events, or duration-bearing waiting hooks. A quiet callback-suspension status and a typed `user-ready` signal SHALL be permitted without introducing timed waiting. While suspended, the fixed aggregate-idle fence SHALL NOT schedule another inquiry; after real ordinary work resumes and settles with budget remaining, the same fixed fence SHALL apply. Unrelated Pi or task-owned retry/wait mechanisms SHALL remain unchanged. Legacy wait history SHALL NOT rearm a timer or regain decision authority.
+New decisions SHALL NOT create watchdog-owned wait deadlines, requested-duration state, completed-wait timing preambles, legacy wait or elapsed-wait events, or duration-bearing waiting hooks.
+A quiet callback-suspension status and a typed `user-ready` signal SHALL be permitted without introducing timed waiting.
+While suspended, the fixed aggregate-idle fence SHALL NOT schedule another inquiry; after real ordinary work resumes and settles with budget remaining, the same fixed fence SHALL apply.
 
 #### Scenario: Resume legacy wait history
 - **WHEN** a session containing a prior accepted timed wait is reopened
@@ -274,8 +494,17 @@ New decisions SHALL NOT create watchdog-owned wait deadlines, requested-duration
 - **WHEN** the session stays suspended for longer than the fixed inquiry fence
 - **THEN** no new inquiry, wake-up, or elapsed-wait notification is created
 
+#### Scenario: Unrelated Pi or task-owned retry/wait mechanisms SHALL remain uncha...
+- **WHEN** this requirement applies
+- **THEN** Unrelated Pi or task-owned retry/wait mechanisms SHALL remain unchanged.
+#### Scenario: Legacy wait history SHALL NOT rearm a timer or regain decision auth...
+- **WHEN** this requirement applies
+- **THEN** Legacy wait history SHALL NOT rearm a timer or regain decision authority.
+
 ### Requirement: Accepted outcomes remain current and idempotent
-Ownership, cycle, child/inquiry/response identity, source branch/session, and external-activity guards SHALL be rechecked before committing a staged file result. Manual unlock, takeover, ownership loss, shutdown, and lifecycle replacement SHALL invalidate old effects and revoke access to the current result authority. The internal child's own execution SHALL not be classified as external-work invalidation. When cross-process subagent activity invalidates an owned inquiry whose private task was already submitted, one bounded `Other error` status SHALL disclose that the check was invalidated by subagent activity and its answer discarded; activity before submission SHALL remain silent. This disclosure SHALL NOT change invalidation, lock, or budget behavior. Repeated delivery or settlement SHALL NOT duplicate transitions, status records, continuation messages, or semantic hooks. Existing main-run abort and terminal-error unlock behavior SHALL remain independent from model-selected outcomes; private child cancellation SHALL not be mistaken for an ordinary main abort.
+Ownership, cycle, child/inquiry/response identity, source branch/session, and external-activity guards SHALL be rechecked before committing a staged file result.
+Manual unlock, takeover, ownership loss, shutdown, and lifecycle replacement SHALL invalidate old effects and revoke access to the current result authority.
+The internal child's own execution SHALL not be classified as external-work invalidation.
 
 #### Scenario: User takes over after submission
 - **WHEN** a user starts new work after a file decision is staged but before publication finishes
@@ -290,8 +519,23 @@ Ownership, cycle, child/inquiry/response identity, source branch/session, and ex
 - **WHEN** the decision child starts generating or writes its result
 - **THEN** that owned activity does not discard its own answer or open another decision
 
+#### Scenario: When cross-process subagent activity invalidates an owned inquiry w...
+- **WHEN** this requirement applies
+- **THEN** When cross-process subagent activity invalidates an owned inquiry whose private task was already submitted, one bounded `Other error` status SHALL disclose that the check was invalidated by subagent activity and its answer discarded; activity before submission SHALL remain silent.
+#### Scenario: This disclosure SHALL NOT change invalidation, lock, or budget beha...
+- **WHEN** this requirement applies
+- **THEN** This disclosure SHALL NOT change invalidation, lock, or budget behavior.
+#### Scenario: Repeated delivery or settlement SHALL NOT duplicate transitions, st...
+- **WHEN** this requirement applies
+- **THEN** Repeated delivery or settlement SHALL NOT duplicate transitions, status records, continuation messages, or semantic hooks.
+#### Scenario: Existing main-run abort and terminal-error unlock behavior SHALL re...
+- **WHEN** this requirement applies
+- **THEN** Existing main-run abort and terminal-error unlock behavior SHALL remain independent from model-selected outcomes; private child cancellation SHALL not be mistaken for an ordinary main abort.
+
 ### Requirement: Assessment-first guidance preserves the existing result protocol
-The fixed private inquiry guidance SHALL request a concise delivery assessment in the existing `reason_content` before `reason_type` and `action`, using only the designated JSON file. That assessment-first guidance by itself SHALL NOT add result properties, ordinary work permissions, a different decision model, or visible reasoning messages. The AI-unlock review SHALL be governed by the unlock-review capability and its own setting, not by the assessment wording. Both assessment-first and action-first valid objects SHALL remain accepted. The existing configured reason types, 500-code-point guidance target, 1000-code-point acceptance limit, unrelated-extra-field handling, ownership checks, and per-inquiry correction bounds SHALL remain unchanged. Shared `maxContinue` charging SHALL be governed by the accepted final effect, not property order, review count, or assessment wording. Property order, citations, and source identifiers SHALL NOT become new semantic acceptance gates. Accepted fields SHALL not undergo a main-model confirmation or rewrite.
+The fixed private inquiry guidance SHALL request a concise delivery assessment in the existing `reason_content` before `reason_type` and `action`, using only the designated JSON file.
+That assessment-first guidance by itself SHALL NOT add result properties, ordinary work permissions, a different decision model, or visible reasoning messages.
+The AI-unlock review SHALL be governed by the unlock-review capability and its own setting, not by the assessment wording.
 
 #### Scenario: New guidance with an existing client
 - **WHEN** a current private inquiry receives a valid action-first object in its result file
@@ -307,8 +551,26 @@ The fixed private inquiry guidance SHALL request a concise delivery assessment i
 - **WHEN** assessment-first guidance is used while unlock review is disabled
 - **THEN** the guidance does not discover a reviewer, send a review request, or add a reconsideration inquiry
 
+#### Scenario: Both assessment-first and action-first valid objects SHALL remain a...
+- **WHEN** this requirement applies
+- **THEN** Both assessment-first and action-first valid objects SHALL remain accepted.
+#### Scenario: The existing configured reason types, 500-code-point guidance targe...
+- **WHEN** this requirement applies
+- **THEN** The existing configured reason types, 500-code-point guidance target, 1000-code-point acceptance limit, unrelated-extra-field handling, ownership checks, and per-inquiry correction bounds SHALL remain unchanged.
+#### Scenario: Shared maxContinue charging SHALL be governed by the accepted final...
+- **WHEN** this requirement applies
+- **THEN** Shared `maxContinue` charging SHALL be governed by the accepted final effect, not property order, review count, or assessment wording.
+#### Scenario: Property order, citations, and source identifiers SHALL NOT become...
+- **WHEN** this requirement applies
+- **THEN** Property order, citations, and source identifiers SHALL NOT become new semantic acceptance gates.
+#### Scenario: Accepted fields SHALL not undergo a main-model confirmation or rewrite
+- **WHEN** this requirement applies
+- **THEN** Accepted fields SHALL not undergo a main-model confirmation or rewrite.
+
 ### Requirement: Unlock review retains callback candidates
-When review is enabled, a current valid initial callback pause SHALL be reviewed before commit like any other proposed pause or final stop. Neither a supported verdict, an agent's promise, a past goal nor a background handle establishes wake registration, spends budget or creates permission. Accept a callback wait only after verifying an exact current registration; otherwise use an eligible authorized continuation or a truthful manual pause if no authorized step remains. Use the existing shared budget, current-owner checks and at-most-one reconsideration rule. A verified live wait or a genuine permission boundary still governs if review is unavailable.
+When review is enabled, a current valid initial callback pause SHALL be reviewed before commit like any other proposed pause or final stop.
+Neither a supported verdict, an agent's promise, a past goal nor a background handle establishes wake registration, spends budget or creates permission.
+Accept a callback wait only after verifying an exact current registration; otherwise use an eligible authorized continuation or a truthful manual pause if no authorized step remains.
 
 #### Scenario: Review supports callback waiting
 - **WHEN** review accepts a current callback candidate and its exact live wake is registered
@@ -330,8 +592,17 @@ When review is enabled, a current valid initial callback pause SHALL be reviewed
 - **WHEN** new main work or user takeover invalidates pending review
 - **THEN** the old candidate produces no suspension, continuation, status or budget charge on replacement work
 
+#### Scenario: Use the existing shared budget, current-owner checks and at-most-on...
+- **WHEN** this requirement applies
+- **THEN** Use the existing shared budget, current-owner checks and at-most-one reconsideration rule.
+#### Scenario: A verified live wait or a genuine permission boundary still governs...
+- **WHEN** this requirement applies
+- **THEN** A verified live wait or a genuine permission boundary still governs if review is unavailable.
+
 ### Requirement: Private file correction identifies the actual rejection
-A current normally completed invalid file decision SHALL use the common inquiry rejection reason to identify the failed submission rule or safe field when known. The re-ask SHALL request one complete designated-file write using Continue's existing action/reason schema. It SHALL NOT echo raw payloads, arbitrary arguments or unintended paths, or alter result-only admission. The shared transition SHALL preserve the current same-child response bound, absence of default whole-child retries, configured native recovery, and separate consumer-authorized reconsideration. Continue's existing live status, warning policy, provider-body exclusion, final failure evidence, decision gates and accounting SHALL remain authoritative.
+A current normally completed invalid file decision SHALL use the common inquiry rejection reason to identify the failed submission rule or safe field when known.
+The re-ask SHALL request one complete designated-file write using Continue's existing action/reason schema.
+It SHALL NOT echo raw payloads, arbitrary arguments or unintended paths, or alter result-only admission.
 
 #### Scenario: Mixed response and wrong destination are distinguishable
 - **WHEN** a current response mixes a work tool with a result write, or requests a lone write to the wrong destination
@@ -341,8 +612,19 @@ A current normally completed invalid file decision SHALL use the common inquiry 
 - **WHEN** one file inquiry exhausts its three invalid answers
 - **THEN** no new child or semantic review is started for that exhaustion and the existing terminal behavior applies without publishing a raw provider body.
 
+#### Scenario: The shared transition SHALL preserve the current same-child respons...
+- **WHEN** this requirement applies
+- **THEN** The shared transition SHALL preserve the current same-child response bound, absence of default whole-child retries, configured native recovery, and separate consumer-authorized reconsideration.
+#### Scenario: Continue's existing live status, warning policy, provider-body excl...
+- **WHEN** this requirement applies
+- **THEN** Continue's existing live status, warning policy, provider-body exclusion, final failure evidence, decision gates and accounting SHALL remain authoritative.
+
 ### Requirement: Exactly three operational outcomes
-For a current owned decision the watchdog SHALL distinguish continue, pause, and final stop. Continue means dispatch one ordinary authorized agent turn. Pause means stop driving for now with a stated reason and an identifiable resume condition or responsible party. Only a matching live registration SHALL be described as an automatic wake; a pause for user input does not promise one. Final stop means end this automatic cycle with no scheduled wake; it SHALL NOT imply that all work succeeded. Real user stop/cancel, abort, terminal host fault, permission and ownership fences take precedence over any model verdict. The three outcomes SHALL NOT require a new public tool or a third private wire action. Reconsideration is an internal decision step, not an operational outcome.
+For a current owned decision the watchdog SHALL distinguish continue, pause, and final stop.
+Continue means dispatch one ordinary authorized agent turn.
+Pause means stop driving for now with a stated reason and an identifiable resume condition or responsible party.
+Only a matching live registration SHALL be described as an automatic wake; a pause for user input does not promise one.
+Final stop means end this automatic cycle with no scheduled wake; it SHALL NOT imply that all work succeeded.
 
 #### Scenario: Continue goes directly to delivery
 - **WHEN** the agent proposes a valid, authorized next action
@@ -356,6 +638,16 @@ For a current owned decision the watchdog SHALL distinguish continue, pause, and
 - **WHEN** the cycle ends on explicit cancellation rather than completion
 - **THEN** no continuation or wake is scheduled; cancellation is the reason, not job completion
 
+#### Scenario: Real user stop/cancel, abort, terminal host fault, permission and o...
+- **WHEN** this requirement applies
+- **THEN** Real user stop/cancel, abort, terminal host fault, permission and ownership fences take precedence over any model verdict.
+#### Scenario: The three outcomes SHALL NOT require a new public tool or a third p...
+- **WHEN** this requirement applies
+- **THEN** The three outcomes SHALL NOT require a new public tool or a third private wire action.
+#### Scenario: Reconsideration is an internal decision step, not an operational ou...
+- **WHEN** this requirement applies
+- **THEN** Reconsideration is an internal decision step, not an operational outcome.
+
 ### Requirement: Result-only corrections retain the original bound
 A Continue decision SHALL use the existing three-invalid-answer limit without adding grace rounds. A consumer-authorized reconsideration SHALL remain separately bounded in the same child.
 
@@ -364,7 +656,9 @@ A Continue decision SHALL use the existing three-invalid-answer limit without ad
 - **THEN** the decision ends through existing failure policy without a fourth correction or a finalization prompt.
 
 ### Requirement: External activity preempts uncommitted watchdog effects
-The watchdog SHALL recheck live activity at inquiry admission and before any idle-gated effect commits, including after asynchronous confirmation, review or publication. Newly observed external managed work SHALL invalidate an outstanding private decision just like ordinary external work. A stale result SHALL NOT start work, unlock, suspend, spend either allowance, trigger failure recovery or publish an outcome. Activity observations alone SHALL NOT change lock ownership, synthesize settlement, resume a suspended cycle or control Pi's tasks. Manual controls and authoritative main abort and terminal error handling SHALL remain independent of this prerequisite.
+The watchdog SHALL recheck live activity at inquiry admission and before any idle-gated effect commits, including after asynchronous confirmation, review or publication.
+Newly observed external managed work SHALL invalidate an outstanding private decision just like ordinary external work.
+A stale result SHALL NOT start work, unlock, suspend, spend either allowance, trigger failure recovery or publish an outcome.
 
 #### Scenario: Managed work starts during confirmation or review
 - **WHEN** external managed work begins during an idle confirmation, private inquiry or review, before the effect commits
@@ -382,3 +676,10 @@ The watchdog SHALL recheck live activity at inquiry admission and before any idl
 #### Scenario: An explicit stop remains effective
 - **WHEN** the user manually unlocks or Pi reports an authoritative main abort or terminal error while a background task remains active
 - **THEN** the corresponding existing unlock path takes effect immediately without starting a watchdog inquiry or cancelling the task
+
+#### Scenario: Activity observations alone SHALL NOT change lock ownership, synthe...
+- **WHEN** this requirement applies
+- **THEN** Activity observations alone SHALL NOT change lock ownership, synthesize settlement, resume a suspended cycle or control Pi's tasks.
+#### Scenario: Manual controls and authoritative main abort and terminal error han...
+- **WHEN** this requirement applies
+- **THEN** Manual controls and authoritative main abort and terminal error handling SHALL remain independent of this prerequisite.

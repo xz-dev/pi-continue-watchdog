@@ -24,7 +24,9 @@ The system SHALL state that an automatic continuation message is not user approv
 - **AND** instructs the agent to stop and ask the user before performing the approval-gated action
 
 ### Requirement: Bounded resumed work
-The system SHALL direct the agent to resume only still-needed work already requested and authorized by the user. It SHALL compare all outstanding session requests against actual delivery, excluding delivered, cancelled, or superseded work. When new input, approval, or assistance is necessary, it SHALL direct the agent to stop that action and ask the user normally, not call a control function proactively. Guidance SHALL preserve explicit permission for unchanged scope and SHALL not create a new confirmation step merely because the watchdog resumed the agent or a prior assistant reply asked for the same permission. Later scope restrictions and genuinely unsatisfied confirmation requirements SHALL remain controlling. A watchdog-generated next-action suggestion SHALL NOT override the user's scope, constraints, permissions, or latest actual delivery evidence.
+The system SHALL direct the agent to resume only still-needed work already requested and authorized by the user.
+It SHALL compare all outstanding session requests against actual delivery, excluding delivered, cancelled, or superseded work.
+When new input, approval, or assistance is necessary, it SHALL direct the agent to stop that action and ask the user normally, not call a control function proactively.
 
 #### Scenario: Remaining work needs no new approval
 - **WHEN** requested, authorized verification remains incomplete
@@ -39,8 +41,20 @@ The system SHALL direct the agent to resume only still-needed work already reque
 - **WHEN** a continuation is selected for an earlier outstanding request
 - **THEN** its guidance preserves that request while excluding already delivered or superseded work
 
+#### Scenario: Guidance SHALL preserve explicit permission for unchanged scope and...
+- **WHEN** this requirement applies
+- **THEN** Guidance SHALL preserve explicit permission for unchanged scope and SHALL not create a new confirmation step merely because the watchdog resumed the agent or a prior assistant reply asked for the same permission.
+#### Scenario: Later scope restrictions and genuinely unsatisfied confirmation req...
+- **WHEN** this requirement applies
+- **THEN** Later scope restrictions and genuinely unsatisfied confirmation requirements SHALL remain controlling.
+#### Scenario: A watchdog-generated next-action suggestion SHALL NOT override the...
+- **WHEN** this requirement applies
+- **THEN** A watchdog-generated next-action suggestion SHALL NOT override the user's scope, constraints, permissions, or latest actual delivery evidence.
+
 ### Requirement: Configurable guidance preservation
-The accepted next-action reason SHALL appear prominently in a fixed plugin-attributed continuation envelope together with the effective configured continuation guidance, delivery check, and authorization boundary. The same immutable body SHALL be available to the human and the model, with only presentation styling differences. Redraw or later configuration changes SHALL NOT regenerate old event text. Fixed ordinary continuation text SHALL NOT disclose the reserved function's argument contract or require its proactive use.
+The accepted next-action reason SHALL appear prominently in a fixed plugin-attributed continuation envelope together with the effective configured continuation guidance, delivery check, and authorization boundary.
+The same immutable body SHALL be available to the human and the model, with only presentation styling differences.
+Redraw or later configuration changes SHALL NOT regenerate old event text.
 
 #### Scenario: Custom continuation guidance is configured
 - **WHEN** a continuation is published with custom guidance
@@ -50,6 +64,10 @@ The accepted next-action reason SHALL appear prominently in a fixed plugin-attri
 #### Scenario: Guidance changes after acceptance
 - **WHEN** configuration changes after publication
 - **THEN** rendering or reopening the event preserves its original body
+
+#### Scenario: Fixed ordinary continuation text SHALL NOT disclose the reserved fu...
+- **WHEN** this requirement applies
+- **THEN** Fixed ordinary continuation text SHALL NOT disclose the reserved function's argument contract or require its proactive use.
 
 ### Requirement: Provider-facing semantics
 The provider-bound continuation SHALL identify Continue watchdog as an automated extension source, not a user message, request, approval, confirmation, consent, or authorization, regardless of provider role conversion. Its accepted reason SHALL be labeled as the plugin's suggested next step, not a verified fact or a user's instruction. Its canonical human-visible body SHALL survive as a text segment without a duplicate independently constructed reason or summary.
@@ -68,7 +86,9 @@ A continuation SHALL remain an extension-owned message distinguishable from user
 - **AND** no additional `Decision received.` row appears for its successful internal exchange
 
 ### Requirement: Watchdog events are not additional authority
-New shared continuation, exhaustion, and decision-failure bodies SHALL identify the extension as their source and explicitly deny being a user message, request, approval, confirmation, consent, or authorization. An AI-unlock status SHALL be excluded from model-bound conversation rather than repeating that disclaimer to the user. No outcome SHALL expand the user's authorization. The fixed continuation guidance SHALL also make clear that absence of new authorization from the plugin does not revoke or reset permission already granted by the user; permission is reevaluated only against actual scope changes, revocations, and applicable unsatisfied requirements.
+New shared continuation, exhaustion, and decision-failure bodies SHALL identify the extension as their source and explicitly deny being a user message, request, approval, confirmation, consent, or authorization.
+An AI-unlock status SHALL be excluded from model-bound conversation rather than repeating that disclaimer to the user.
+No outcome SHALL expand the user's authorization.
 
 #### Scenario: Continuation while approval remains pending
 - **WHEN** an automatic continuation is published while a required approval is unresolved
@@ -79,8 +99,14 @@ New shared continuation, exhaustion, and decision-failure bodies SHALL identify 
 - **WHEN** the continuation says that it is not user authorization
 - **THEN** its guidance preserves the existing permission instead of asking for the same approval again
 
+#### Scenario: The fixed continuation guidance SHALL also make clear that absence...
+- **WHEN** this requirement applies
+- **THEN** The fixed continuation guidance SHALL also make clear that absence of new authorization from the plugin does not revoke or reset permission already granted by the user; permission is reevaluated only against actual scope changes, revocations, and applicable unsatisfied requirements.
+
 ### Requirement: Action-oriented continuation reason
-Each accepted continuation SHALL introduce its normalized reason type and trimmed reason as the Continue watchdog next-action hint. It SHALL NOT wrap the reason merely as a quoted previous automated result or a JSON history object. The reason SHALL remain plugin-generated guidance, not new permission, task-completion evidence, or an unconditional instruction. Guidance SHALL require reconciliation against current user scope and latest delivered results rather than repeating an already-delivered answer or reopening an answered permission question solely because a watchdog reason requests it. No extra model request SHALL be used solely to rephrase that reason.
+Each accepted continuation SHALL introduce its normalized reason type and trimmed reason as the Continue watchdog next-action hint.
+It SHALL NOT wrap the reason merely as a quoted previous automated result or a JSON history object.
+The reason SHALL remain plugin-generated guidance, not new permission, task-completion evidence, or an unconditional instruction.
 
 #### Scenario: Specific next action
 - **WHEN** a current decision accepts `VERIFYING` with reason `Run the requested tests.`
@@ -91,6 +117,13 @@ Each accepted continuation SHALL introduce its normalized reason type and trimme
 - **WHEN** a continuation asks for a proposal summary already present in the latest ordinary reply
 - **THEN** its fixed guidance requires checking actual delivery instead of treating that hint as proof of unfinished work
 - **AND** the hint supplies neither a requirement to repeat the answer nor permission to start an unrequested next phase
+
+#### Scenario: Guidance SHALL require reconciliation against current user scope an...
+- **WHEN** this requirement applies
+- **THEN** Guidance SHALL require reconciliation against current user scope and latest delivered results rather than repeating an already-delivered answer or reopening an answered permission question solely because a watchdog reason requests it.
+#### Scenario: No extra model request SHALL be used solely to rephrase that reason
+- **WHEN** this requirement applies
+- **THEN** No extra model request SHALL be used solely to rephrase that reason.
 
 ### Requirement: Accepted continue starts one ordinary turn
 A current accepted continue verdict SHALL publish one attributed continuation, consume one retry attempt, and start one ordinary work turn under the existing durable-publication, ownership, rollback, and cancellation safeguards. Inquiry dispatch, corrections, unlock status, and invalid decisions SHALL start no ordinary work turn by themselves.

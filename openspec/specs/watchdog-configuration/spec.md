@@ -9,16 +9,6 @@ Defines which configuration keys the continue watchdog honors and how removed ke
 ### Requirement: Effective configuration keys
 The watchdog SHALL honor these configuration keys with existing per-field validation and precedence of built-ins, global, then trusted project:
 - `maxContinue`, the plugin-specific primary non-fallback allowance for accepted callback suspensions and accepted, durably published non-recovery continuations per genuine user-message cycle, defaulting to `10`; the hard total automatic continuation ceiling is three times the effective allowance;
-- `decisionPrompt`, internal guidance before the fixed two-action decision contract;
-- `continuePrompt`, configured continuation guidance retained alongside the accepted next-action reason;
-- `reasonTypes`, allowed types for the `unlock` wire action, including the configured built-in callback-suspension exception, used by runtime validation, public structural constraints, and authorized decision guidance;
-- `continueReasonTypes`, allowed continue types defaulting to `WORK_REMAINS` and `VERIFYING`, used by the same three surfaces;
-- `unlockShortcut`;
-- `unlockReviewEnabled`, governed by the unlock-review capability, whose existing eligibility includes the callback wire pair;
-- `decisionThinkingCap`, the highest thinking level of the private decision child, governed by the private-fork-decisions capability, defaulting to `medium`;
-- `decisionThinkingCapExclude`, model substrings for which the private-fork-decisions capability skips that cap, defaulting to `claude-3`, `claude-opus-4`, `claude-sonnet-4`, `claude-haiku-4`, `gpt-5`, `/o1`, `/o3` and `/o4-`.
-
-`maxContinue` SHALL be a safe integer from 1 through 10. The hard total automatic continuation ceiling SHALL be exactly three times the effective `maxContinue` and SHALL NOT be separately configurable. Invalid higher-precedence values SHALL preserve valid lower-precedence values, without coercion or clamping. This setting SHALL NOT change Pi/provider transport retries, decision-format allowances, or review/reconsideration limits. `decisionThinkingCap` SHALL be exactly one of the strings `inherit`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; any other value, including other letter case or surrounding whitespace, SHALL be diagnosed and SHALL preserve the valid lower-precedence value. `decisionThinkingCap` SHALL NOT change the main session's thinking level. `decisionThinkingCapExclude` SHALL be an array whose entries are strings that are nonblank after trimming; entries SHALL be trimmed and compared case-insensitively as substrings of the lowercase `provider/id`. A valid list, including an empty list, SHALL replace the default; an empty list disables exclusion. A non-array, or an array with any non-string or blank entry, SHALL be diagnosed and SHALL preserve the valid lower-precedence value. Existing prompt length, nonblank reason-list validation, normalization, safe fallback, and diagnostics SHALL remain unchanged. `idleDelaySeconds` SHALL remain accepted for compatibility without altering the fixed fence. No duration setting, callback-specific budget, or template language SHALL replace retired timed waits. Configured prompt text SHALL NOT bypass runtime authorization or restore acceptance of the wait action. Effective reason types SHALL appear using their configured spellings as enum values in the public `cw` schema without explanatory field descriptions. Schema generation, argument preparation, and runtime validation SHALL use the same effective reason configuration; the schema SHALL NOT freeze built-in types while validation accepts a different loaded configuration.
 
 #### Scenario: Default plugin allowance
 - **WHEN** no valid `maxContinue` is configured
@@ -89,8 +79,81 @@ The watchdog SHALL honor these configuration keys with existing per-field valida
 - **WHEN** trusted project configuration supplies `"gpt-5"`, `[""]`, `["  "]` or `["ok", 1]`
 - **THEN** the invalid value is diagnosed and the effective list remains `["gpt-5"]`
 
+#### Scenario: decisionPrompt, internal guidance before the fixed two-action decis...
+- **WHEN** this requirement applies
+- **THEN** - `decisionPrompt`, internal guidance before the fixed two-action decision contract;
+#### Scenario: continuePrompt, configured continuation guidance retained alongside...
+- **WHEN** this requirement applies
+- **THEN** - `continuePrompt`, configured continuation guidance retained alongside the accepted next-action reason;
+#### Scenario: reasonTypes, allowed types for the unlock wire action, including th...
+- **WHEN** this requirement applies
+- **THEN** - `reasonTypes`, allowed types for the `unlock` wire action, including the configured built-in callback-suspension exception, used by runtime validation, public structural constraints, and authorized decision guidance;
+#### Scenario: continueReasonTypes, allowed continue types defaulting to WORK_REMA...
+- **WHEN** this requirement applies
+- **THEN** - `continueReasonTypes`, allowed continue types defaulting to `WORK_REMAINS` and `VERIFYING`, used by the same three surfaces;
+#### Scenario: unlockShortcut
+- **WHEN** this requirement applies
+- **THEN** - `unlockShortcut`;
+#### Scenario: unlockReviewEnabled, governed by the unlock-review capability, whos...
+- **WHEN** this requirement applies
+- **THEN** - `unlockReviewEnabled`, governed by the unlock-review capability, whose existing eligibility includes the callback wire pair;
+#### Scenario: decisionThinkingCap, the highest thinking level of the private deci...
+- **WHEN** this requirement applies
+- **THEN** - `decisionThinkingCap`, the highest thinking level of the private decision child, governed by the private-fork-decisions capability, defaulting to `medium`;
+#### Scenario: decisionThinkingCapExclude, model substrings for which the private-...
+- **WHEN** this requirement applies
+- **THEN** - `decisionThinkingCapExclude`, model substrings for which the private-fork-decisions capability skips that cap, defaulting to `claude-3`, `claude-opus-4`, `claude-sonnet-4`, `claude-haiku-4`, `gpt-5`, `/o1`, `/o3` and `/o4-`.
+#### Scenario: maxContinue SHALL be a safe integer from 1 through 10
+- **WHEN** this requirement applies
+- **THEN** `maxContinue` SHALL be a safe integer from 1 through 10.
+#### Scenario: The hard total automatic continuation ceiling SHALL be exactly thre...
+- **WHEN** this requirement applies
+- **THEN** The hard total automatic continuation ceiling SHALL be exactly three times the effective `maxContinue` and SHALL NOT be separately configurable.
+#### Scenario: Invalid higher-precedence values SHALL preserve valid lower-precede...
+- **WHEN** this requirement applies
+- **THEN** Invalid higher-precedence values SHALL preserve valid lower-precedence values, without coercion or clamping.
+#### Scenario: This setting SHALL NOT change Pi/provider transport retries, decisi...
+- **WHEN** this requirement applies
+- **THEN** This setting SHALL NOT change Pi/provider transport retries, decision-format allowances, or review/reconsideration limits.
+#### Scenario: decisionThinkingCap SHALL be exactly one of the strings inherit, of...
+- **WHEN** this requirement applies
+- **THEN** `decisionThinkingCap` SHALL be exactly one of the strings `inherit`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; any other value, including other letter case or surrounding whitespace, SHALL be diagnosed and SHALL preserve the valid lower-precedence value.
+#### Scenario: decisionThinkingCap SHALL NOT change the main session's thinking level
+- **WHEN** this requirement applies
+- **THEN** `decisionThinkingCap` SHALL NOT change the main session's thinking level.
+#### Scenario: decisionThinkingCapExclude SHALL be an array whose entries are stri...
+- **WHEN** this requirement applies
+- **THEN** `decisionThinkingCapExclude` SHALL be an array whose entries are strings that are nonblank after trimming; entries SHALL be trimmed and compared case-insensitively as substrings of the lowercase `provider/id`.
+#### Scenario: A valid list, including an empty list, SHALL replace the default; a...
+- **WHEN** this requirement applies
+- **THEN** A valid list, including an empty list, SHALL replace the default; an empty list disables exclusion.
+#### Scenario: A non-array, or an array with any non-string or blank entry, SHALL...
+- **WHEN** this requirement applies
+- **THEN** A non-array, or an array with any non-string or blank entry, SHALL be diagnosed and SHALL preserve the valid lower-precedence value.
+#### Scenario: Existing prompt length, nonblank reason-list validation, normalizat...
+- **WHEN** this requirement applies
+- **THEN** Existing prompt length, nonblank reason-list validation, normalization, safe fallback, and diagnostics SHALL remain unchanged.
+#### Scenario: idleDelaySeconds SHALL remain accepted for compatibility without al...
+- **WHEN** this requirement applies
+- **THEN** `idleDelaySeconds` SHALL remain accepted for compatibility without altering the fixed fence.
+#### Scenario: No duration setting, callback-specific budget, or template language...
+- **WHEN** this requirement applies
+- **THEN** No duration setting, callback-specific budget, or template language SHALL replace retired timed waits.
+#### Scenario: Configured prompt text SHALL NOT bypass runtime authorization or re...
+- **WHEN** this requirement applies
+- **THEN** Configured prompt text SHALL NOT bypass runtime authorization or restore acceptance of the wait action.
+#### Scenario: Effective reason types SHALL appear using their configured spelling...
+- **WHEN** this requirement applies
+- **THEN** Effective reason types SHALL appear using their configured spellings as enum values in the public `cw` schema without explanatory field descriptions.
+#### Scenario: Schema generation, argument preparation, and runtime validation SHA...
+- **WHEN** this requirement applies
+- **THEN** Schema generation, argument preparation, and runtime validation SHALL use the same effective reason configuration; the schema SHALL NOT freeze built-in types while validation accepts a different loaded configuration.
+
 ### Requirement: Removed keys produce an error diagnostic
-A configuration layer containing `maxRetries` or `jevWaitCheck` SHALL produce an error-level diagnostic naming that key as removed and without effect. `maxRetries` SHALL NOT be a compatibility alias for `maxContinue`; its diagnostic SHALL identify `maxContinue` as the replacement without echoing the removed value. Diagnostics SHALL NOT print nested values or credentials. `decisionPrompt` and `continueReasonTypes` SHALL remain active keys rather than removed keys. Other valid values SHALL still apply and extension load SHALL NOT fail. Configuration migration SHALL NOT modify credentials, environment variables, consumer settings, or user configuration files.
+A configuration layer containing `maxRetries` or `jevWaitCheck` SHALL produce an error-level diagnostic naming that key as removed and without effect.
+`maxRetries` SHALL NOT be a compatibility alias for `maxContinue`; its diagnostic SHALL identify `maxContinue` as the replacement without echoing the removed value.
+Diagnostics SHALL NOT print nested values or credentials.
+`decisionPrompt` and `continueReasonTypes` SHALL remain active keys rather than removed keys.
 
 #### Scenario: Old config with decisionPrompt
 - **WHEN** valid `decisionPrompt`, `continueReasonTypes`, and `maxContinue` settings are present
@@ -122,10 +185,23 @@ A configuration layer containing `maxRetries` or `jevWaitCheck` SHALL produce an
 - **WHEN** project config contains only `maxRetries: 1` for the budget
 - **THEN** the effective allowance remains four and the project key is diagnosed as removed
 
+#### Scenario: Other valid values SHALL still apply and extension load SHALL NOT fail
+- **WHEN** this requirement applies
+- **THEN** Other valid values SHALL still apply and extension load SHALL NOT fail.
+#### Scenario: Configuration migration SHALL NOT modify credentials, environment v...
+- **WHEN** this requirement applies
+- **THEN** Configuration migration SHALL NOT modify credentials, environment variables, consumer settings, or user configuration files.
+
 ### Requirement: Removed integration does not resolve shared credentials
-The continue watchdog SHALL NOT resolve TypeSafe or OpenRouter credentials itself for a jev classifier or review, infer enablement from their availability, or activate the removed `jevWaitCheck` integration. Unlock review SHALL use only its separately specified already-loaded shared service, whose owner handles backend selection and credentials. This callback/configuration change SHALL NOT expand that service integration or introduce direct provider requests. The watchdog SHALL NOT remove or modify credentials or integrations used by other providers or extensions.
+The continue watchdog SHALL NOT resolve TypeSafe or OpenRouter credentials itself for a jev classifier or review, infer enablement from their availability, or activate the removed `jevWaitCheck` integration.
+Unlock review SHALL use only its separately specified already-loaded shared service, whose owner handles backend selection and credentials.
+This callback/configuration change SHALL NOT expand that service integration or introduce direct provider requests.
 
 #### Scenario: Shared key remains available
 - **WHEN** Pi or the environment contains TypeSafe or OpenRouter credentials
 - **THEN** ordinary settlement and decision processing make no direct jev classification or review request using those credentials
 - **AND** those credentials remain unchanged for unrelated users of them
+
+#### Scenario: The watchdog SHALL NOT remove or modify credentials or integrations...
+- **WHEN** this requirement applies
+- **THEN** The watchdog SHALL NOT remove or modify credentials or integrations used by other providers or extensions.

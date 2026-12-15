@@ -10,8 +10,7 @@ Defines the complete, optional set of `pi:semantic-hook:v1` notifications the co
 The watchdog SHALL publish only these `pi:semantic-hook:v1` hooks:
 - `watchdog-continued`, carrying normalized `REASON_TYPE` and trimmed `REASON`;
 - `user-ready`, with `STOP_KIND` equal to `AI_UNLOCK`, `WAIT_CALLBACK`, `ERROR_UNLOCK`, `EXHAUSTED`, or `DECISION_FAILED`.
-
-`AI_UNLOCK` and `WAIT_CALLBACK` SHALL additionally carry normalized `REASON_TYPE` and trimmed `REASON`; the other stop kinds SHALL carry no additional values. `WAIT_CALLBACK` SHALL mean a lock-retaining callback suspension, not an unlock, task completion, or required user intervention. Actual AI unlocks SHALL retain `AI_UNLOCK`. The retired `watchdog-waiting` hook and `WAIT_SECONDS` value SHALL NOT be emitted. Existing best-effort listener delivery and lack of consumer dependency SHALL remain unchanged. Hook payloads SHALL NOT themselves be inserted into model conversation.
+`AI_UNLOCK` and `WAIT_CALLBACK` SHALL additionally carry normalized `REASON_TYPE` and trimmed `REASON`; the other stop kinds SHALL carry no additional values.
 
 #### Scenario: Consumer inventories hooks
 - **WHEN** a cycle durably continues once and later accepts callback suspension
@@ -25,6 +24,22 @@ The watchdog SHALL publish only these `pi:semantic-hook:v1` hooks:
 #### Scenario: Real completion remains an unlock signal
 - **WHEN** a current `JOB_DONE` unlock is accepted and its publication qualifies
 - **THEN** `user-ready` carries `STOP_KIND=AI_UNLOCK` and `REASON_TYPE=JOB_DONE`
+
+#### Scenario: WAIT_CALLBACK SHALL mean a lock-retaining callback suspension, not...
+- **WHEN** this requirement applies
+- **THEN** `WAIT_CALLBACK` SHALL mean a lock-retaining callback suspension, not an unlock, task completion, or required user intervention.
+#### Scenario: Actual AI unlocks SHALL retain AI_UNLOCK
+- **WHEN** this requirement applies
+- **THEN** Actual AI unlocks SHALL retain `AI_UNLOCK`.
+#### Scenario: The retired watchdog-waiting hook and WAIT_SECONDS value SHALL NOT...
+- **WHEN** this requirement applies
+- **THEN** The retired `watchdog-waiting` hook and `WAIT_SECONDS` value SHALL NOT be emitted.
+#### Scenario: Existing best-effort listener delivery and lack of consumer depende...
+- **WHEN** this requirement applies
+- **THEN** Existing best-effort listener delivery and lack of consumer dependency SHALL remain unchanged.
+#### Scenario: Hook payloads SHALL NOT themselves be inserted into model conversation
+- **WHEN** this requirement applies
+- **THEN** Hook payloads SHALL NOT themselves be inserted into model conversation.
 
 ### Requirement: Simple continuation signal
 Exactly one `watchdog-continued` hook SHALL follow durable publication of each current accepted continuation. Its values SHALL be the accepted normalized reason type and trimmed next-action reason without a retry count or separately generated explanation. Inquiry dispatch, correction, failed publication, stale ownership, and unlock status SHALL emit no continuation hook.
@@ -52,9 +67,8 @@ Hook publication SHALL be best-effort to current listeners only. The watchdog SH
 - **THEN** the continuation turn and later watchdog behavior are unchanged
 
 ### Requirement: Terminal signals retain aggregate-idle fencing
-AI unlock, callback suspension, terminal-error unlock, exhaustion, and decision failure SHALL emit `user-ready` only while the exact outcome and main claim remain current and all existing local, child, process-domain, and stale-publication guards permit it. AI unlock and callback suspension SHALL require confirmation of their respective human-only status and finalized internal-exchange cleanup rather than a shared model-bound stopping message. Exhaustion SHALL require confirmation of its durable human-only outcome entry before the existing `EXHAUSTED` hook can publish, and SHALL publish that hook at most once for the exhausted cycle, even if work starts and returns the same cycle to aggregate idle. An unconfirmed or stale exhaustion entry SHALL NOT authorize a hook, and a model-bound event SHALL NOT substitute for that entry. Repeated settlement and publication observations SHALL NOT duplicate signals. A final-budget callback suspension SHALL emit only its eligible `WAIT_CALLBACK` signal while suspended; an `EXHAUSTED` signal SHALL become eligible only after resumed ordinary work successfully settles. A callback that resumes work before its waiting signal becomes eligible SHALL retire that old signal, not replay it afterward. No retired wait deadline SHALL defer exhaustion. Manual unlock, shortcuts, abort, ordinary unlocked idle, and stale or cancelled work SHALL remain silent.
-
-For attachments exposing Pi session activity, aggregate idle SHALL also require idle activity and no active managed tasks. A return to idle without a new model turn SHALL cause pending signals to be reconsidered under their original authority and publication guards. A status transition alone SHALL NOT create a signal, impose the inquiry delay on an otherwise eligible signal or delay the main terminal-error unlock itself.
+AI unlock, callback suspension, terminal-error unlock, exhaustion, and decision failure SHALL emit `user-ready` only while the exact outcome and main claim remain current and all existing local, child, process-domain, and stale-publication guards permit it.
+AI unlock and callback suspension SHALL require confirmation of their respective human-only status and finalized internal-exchange cleanup rather than a shared model-bound stopping message.
 
 #### Scenario: Callback unlock does not bypass native activity guards
 - **WHEN** callback suspension is accepted but observable child work remains busy
@@ -98,3 +112,28 @@ For attachments exposing Pi session activity, aggregate idle SHALL also require 
 #### Scenario: A native wake supersedes a pending notification
 - **WHEN** a managed result starts new work that supersedes the pending outcome before the hook is authorized
 - **THEN** no stale signal is emitted for the former outcome on a later idle observation
+
+#### Scenario: Exhaustion SHALL require confirmation of its durable human-only out...
+- **WHEN** this requirement applies
+- **THEN** Exhaustion SHALL require confirmation of its durable human-only outcome entry before the existing `EXHAUSTED` hook can publish, and SHALL publish that hook at most once for the exhausted cycle, even if work starts and returns the same cycle to aggregate idle.
+#### Scenario: An unconfirmed or stale exhaustion entry SHALL NOT authorize a hook...
+- **WHEN** this requirement applies
+- **THEN** An unconfirmed or stale exhaustion entry SHALL NOT authorize a hook, and a model-bound event SHALL NOT substitute for that entry.
+#### Scenario: Repeated settlement and publication observations SHALL NOT duplicat...
+- **WHEN** this requirement applies
+- **THEN** Repeated settlement and publication observations SHALL NOT duplicate signals.
+#### Scenario: A final-budget callback suspension SHALL emit only its eligible WAI...
+- **WHEN** this requirement applies
+- **THEN** A final-budget callback suspension SHALL emit only its eligible `WAIT_CALLBACK` signal while suspended; an `EXHAUSTED` signal SHALL become eligible only after resumed ordinary work successfully settles.
+#### Scenario: A callback that resumes work before its waiting signal becomes elig...
+- **WHEN** this requirement applies
+- **THEN** A callback that resumes work before its waiting signal becomes eligible SHALL retire that old signal, not replay it afterward.
+#### Scenario: No retired wait deadline SHALL defer exhaustion
+- **WHEN** this requirement applies
+- **THEN** No retired wait deadline SHALL defer exhaustion.
+#### Scenario: Manual unlock, shortcuts, abort, ordinary unlocked idle, and stale...
+- **WHEN** this requirement applies
+- **THEN** Manual unlock, shortcuts, abort, ordinary unlocked idle, and stale or cancelled work SHALL remain silent.
+#### Scenario: For attachments exposing Pi session activity, aggregate idle SHALL...
+- **WHEN** this requirement applies
+- **THEN** For attachments exposing Pi session activity, aggregate idle SHALL also require idle activity and no active managed tasks. A return to idle without a new model turn SHALL cause pending signals to be reconsidered under their original authority and publication guards. A status transition alone SHALL NOT create a signal, impose the inquiry delay on an otherwise eligible signal or delay the main terminal-error unlock itself.

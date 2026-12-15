@@ -7,8 +7,9 @@ Let users inspect the exact private watchdog session after a final inquiry failu
 ## Requirements
 
 ### Requirement: Final inquiry failures retain the exact private session
-
-Continue and Reflect SHALL preserve the existing native JSONL of the exact private child when a current logical inquiry ends in an execution failure or exhausts its invalid-result correction allowance. Available history SHALL survive operation cleanup and normal extension teardown without this feature deleting, truncating or replacing it. Partial history SHALL remain inspectable when execution fails before a complete final response. The parent session and other private sessions SHALL NOT substitute for the failed child. Retained history SHALL remain diagnostic evidence, not restored execution or result authority.
+Continue and Reflect SHALL preserve the existing native JSONL of the exact private child when a current logical inquiry ends in an execution failure or exhausts its invalid-result correction allowance.
+Available history SHALL survive operation cleanup and normal extension teardown without this feature deleting, truncating or replacing it.
+Partial history SHALL remain inspectable when execution fails before a complete final response.
 
 #### Scenario: Invalid corrections are exhausted
 - **WHEN** a current inquiry consumes its permitted invalid-result attempts and ends in final failure
@@ -26,9 +27,17 @@ Continue and Reflect SHALL preserve the existing native JSONL of the exact priva
 - **THEN** the retained path identifies the same child used by the initial inquiry and reconsideration
 - **AND** the main session remains separate from those private exchanges
 
-### Requirement: Final failures disclose truthful session availability to the user
+#### Scenario: The parent session and other private sessions SHALL NOT substitute...
+- **WHEN** this requirement applies
+- **THEN** The parent session and other private sessions SHALL NOT substitute for the failed child.
+#### Scenario: Retained history SHALL remain diagnostic evidence, not restored exe...
+- **WHEN** this requirement applies
+- **THEN** Retained history SHALL remain diagnostic evidence, not restored execution or result authority.
 
-Each current failed logical inquiry SHALL produce at most one new human-only session-retention notice, combined with an existing terminal failure notice where possible. If a final Continue inquiry failure stops automatic work, Continue watchdog SHALL put the diagnostic in its durable human-only terminal failure or pause entry rather than relying on a transient notification for the evidence. Reopening the branch SHALL show that entry without publishing another notice. A failure from which Continue successfully recovers and continues SHALL NOT receive a terminal failure presentation. The notice SHALL identify the watchdog, provide a bounded safe failure summary, and show the full copyable absolute path of its retained JSONL when availability has been verified after settlement. The displayed locator SHALL come from the exact operation's actual native session, not model output, an inferred filename or the currently selected parent session. If no private session was created, or its evidence cannot be retained or verified, the notice SHALL explicitly state that evidence is unavailable and give a bounded safe reason without presenting a missing or unverified file as saved. An evidence failure SHALL NOT hide or replace the original inquiry failure.
+### Requirement: Final failures disclose truthful session availability to the user
+Each current failed logical inquiry SHALL produce at most one new human-only session-retention notice, combined with an existing terminal failure notice where possible.
+If a final Continue inquiry failure stops automatic work, Continue watchdog SHALL put the diagnostic in its durable human-only terminal failure or pause entry rather than relying on a transient notification for the evidence.
+Reopening the branch SHALL show that entry without publishing another notice.
 
 #### Scenario: Continue final failure has retained evidence
 - **WHEN** a current Continue inquiry fails, automatic work stops, and its private JSONL is accessible after settlement
@@ -60,9 +69,26 @@ Each current failed logical inquiry SHALL produce at most one new human-only ses
 - **THEN** the inquiry failure may remain diagnostic but does not create a terminal failure or pause entry
 - **AND** the continuation remains the sole indication that work continued
 
-### Requirement: Only final failures trigger the new path notice
+#### Scenario: A failure from which Continue successfully recovers and continues S...
+- **WHEN** this requirement applies
+- **THEN** A failure from which Continue successfully recovers and continues SHALL NOT receive a terminal failure presentation.
+#### Scenario: The notice SHALL identify the watchdog, provide a bounded safe fail...
+- **WHEN** this requirement applies
+- **THEN** The notice SHALL identify the watchdog, provide a bounded safe failure summary, and show the full copyable absolute path of its retained JSONL when availability has been verified after settlement.
+#### Scenario: The displayed locator SHALL come from the exact operation's actual...
+- **WHEN** this requirement applies
+- **THEN** The displayed locator SHALL come from the exact operation's actual native session, not model output, an inferred filename or the currently selected parent session.
+#### Scenario: If no private session was created, or its evidence cannot be retain...
+- **WHEN** this requirement applies
+- **THEN** If no private session was created, or its evidence cannot be retained or verified, the notice SHALL explicitly state that evidence is unavailable and give a bounded safe reason without presenting a missing or unverified file as saved.
+#### Scenario: An evidence failure SHALL NOT hide or replace the original inquiry...
+- **WHEN** this requirement applies
+- **THEN** An evidence failure SHALL NOT hide or replace the original inquiry failure.
 
-Normal success, intermediate invalid responses that later succeed, and provider transport retries that eventually succeed SHALL NOT trigger the new retention/path notice. Existing intermediate invalid-attempt warnings SHALL remain unchanged. Expected cancellation, user takeover, manual unlock or withdrawal, shutdown and stale ownership SHALL NOT be reported as final inquiry failures by this feature. Existing operation/session/ownership fencing SHALL apply immediately before notification so late results cannot publish a failure notice into a replacement session. An optional review-service failure that releases a valid decision SHALL NOT be reclassified as a failed private inquiry.
+### Requirement: Only final failures trigger the new path notice
+Normal success, intermediate invalid responses that later succeed, and provider transport retries that eventually succeed SHALL NOT trigger the new retention/path notice.
+Existing intermediate invalid-attempt warnings SHALL remain unchanged.
+Expected cancellation, user takeover, manual unlock or withdrawal, shutdown and stale ownership SHALL NOT be reported as final inquiry failures by this feature.
 
 #### Scenario: Invalid response is corrected successfully
 - **WHEN** an inquiry first produces an invalid result and later returns a valid accepted result within its allowance
@@ -79,9 +105,17 @@ Normal success, intermediate invalid responses that later succeed, and provider 
 - **THEN** the existing review warning and outcome policy remain unchanged
 - **AND** that review condition alone does not trigger this feature's path notice
 
-### Requirement: Diagnostic retention preserves privacy and outcome behavior
+#### Scenario: Existing operation/session/ownership fencing SHALL apply immediatel...
+- **WHEN** this requirement applies
+- **THEN** Existing operation/session/ownership fencing SHALL apply immediately before notification so late results cannot publish a failure notice into a replacement session.
+#### Scenario: An optional review-service failure that releases a valid decision S...
+- **WHEN** this requirement applies
+- **THEN** An optional review-service failure that releases a valid decision SHALL NOT be reclassified as a failed private inquiry.
 
-The new path and evidence-availability information SHALL be human-only and SHALL NOT enter prompts, model-bound continuation/feedback, normal outcome bodies, main-session private-review/audit records or completion hooks. The diagnostic SHALL NOT echo raw malformed results, provider response bodies, thinking or tool arguments. Evidence SHALL remain local, without automatic upload or expanded access permissions. Existing private-session isolation, temporary result cleanup, response/helper/continuation allowances, outcome validation, cancellation and resource-release behavior SHALL remain unchanged. Retention or notification failure SHALL NOT start another model request, authorize a result, restore a lock or prevent normal slot release. This capability SHALL NOT introduce a new successful-session cleanup or automatic diagnostic-expiry policy.
+### Requirement: Diagnostic retention preserves privacy and outcome behavior
+The new path and evidence-availability information SHALL be human-only and SHALL NOT enter prompts, model-bound continuation/feedback, normal outcome bodies, main-session private-review/audit records or completion hooks.
+The diagnostic SHALL NOT echo raw malformed results, provider response bodies, thinking or tool arguments.
+Evidence SHALL remain local, without automatic upload or expanded access permissions.
 
 #### Scenario: Failure includes sensitive private content
 - **WHEN** a final failed private inquiry contains inherited user material, private thinking, tool payloads or malformed result text
@@ -97,3 +131,13 @@ The new path and evidence-availability information SHALL be human-only and SHALL
 - **WHEN** the plugin reloads with a previously retained failed-session JSONL on disk
 - **THEN** that file remains available for user inspection
 - **AND** its presence does not resume the inquiry, replay a result or restore prior execution authority
+
+#### Scenario: Existing private-session isolation, temporary result cleanup, respo...
+- **WHEN** this requirement applies
+- **THEN** Existing private-session isolation, temporary result cleanup, response/helper/continuation allowances, outcome validation, cancellation and resource-release behavior SHALL remain unchanged.
+#### Scenario: Retention or notification failure SHALL NOT start another model req...
+- **WHEN** this requirement applies
+- **THEN** Retention or notification failure SHALL NOT start another model request, authorize a result, restore a lock or prevent normal slot release.
+#### Scenario: This capability SHALL NOT introduce a new successful-session cleanu...
+- **WHEN** this requirement applies
+- **THEN** This capability SHALL NOT introduce a new successful-session cleanup or automatic diagnostic-expiry policy.

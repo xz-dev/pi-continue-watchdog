@@ -19,7 +19,9 @@ A locked watchdog observing authoritative settlement with the tracked final `sto
 - **THEN** normal guarded decision eligibility applies rather than error auto-unlock
 
 ### Requirement: Successful settlement keeps the decision stage
-A successful eligible ordinary settlement SHALL retain the fixed idle fence and guarded internal inquiry. Its two wire actions SHALL remain `continue` and `unlock`; the validated `unlock`/`WAIT_CALLBACK` pair SHALL have a distinct callback-suspension effect. A decision's own settlement SHALL NOT recursively open another inquiry. Accepted continuation SHALL be followed by ordinary work; actual unlock SHALL stop automatic work without a scheduled wake-up; accepted callback suspension SHALL retain the lock and stop automatic inquiry/work until ordinary main work actually resumes. Abort SHALL retain its immediate unlock path. Suspended, exhausted, or decision-failed cycles SHALL start no new inquiry. Consuming the final `maxContinue` unit with callback suspension SHALL NOT prevent the external callback from starting ordinary work and SHALL NOT produce exhaustion until that work successfully settles under current guards.
+A successful eligible ordinary settlement SHALL retain the fixed idle fence and guarded internal inquiry.
+Its two wire actions SHALL remain `continue` and `unlock`; the validated `unlock`/`WAIT_CALLBACK` pair SHALL have a distinct callback-suspension effect.
+A decision's own settlement SHALL NOT recursively open another inquiry.
 
 #### Scenario: Normal completion while locked
 - **WHEN** ordinary work settles successfully while locked, not suspended, and the 10-second aggregate-idle fence qualifies with budget remaining
@@ -46,8 +48,23 @@ A successful eligible ordinary settlement SHALL retain the fixed idle fence and 
 - **WHEN** actual resumed callback work authoritatively settles in terminal error
 - **THEN** the existing error auto-unlock path applies rather than successful-settlement exhaustion or another inquiry
 
+#### Scenario: Accepted continuation SHALL be followed by ordinary work; actual un...
+- **WHEN** this requirement applies
+- **THEN** Accepted continuation SHALL be followed by ordinary work; actual unlock SHALL stop automatic work without a scheduled wake-up; accepted callback suspension SHALL retain the lock and stop automatic inquiry/work until ordinary main work actually resumes.
+#### Scenario: Abort SHALL retain its immediate unlock path
+- **WHEN** this requirement applies
+- **THEN** Abort SHALL retain its immediate unlock path.
+#### Scenario: Suspended, exhausted, or decision-failed cycles SHALL start no new...
+- **WHEN** this requirement applies
+- **THEN** Suspended, exhausted, or decision-failed cycles SHALL start no new inquiry.
+#### Scenario: Consuming the final maxContinue unit with callback suspension SHALL...
+- **WHEN** this requirement applies
+- **THEN** Consuming the final `maxContinue` unit with callback suspension SHALL NOT prevent the external callback from starting ordinary work and SHALL NOT produce exhaustion until that work successfully settles under current guards.
+
 ### Requirement: Gate only at true settlement
-The watchdog SHALL evaluate only authoritative current settlements. Pi/native transport retries are not independent logical failures and SHALL NOT charge a continuation or correction, open another watchdog inquiry or publish transient terminal errors. Final error settlement of the **ordinary main run** SHALL retain its existing immediate error-unlock behavior. Final execution failure of the **private watchdog inquiry** SHALL accept no private outcome and be routed once to bounded recovery, not mistaken for a main-run terminal error. Existing cancellation, busy and ownership checks SHALL still apply.
+The watchdog SHALL evaluate only authoritative current settlements.
+Pi/native transport retries are not independent logical failures and SHALL NOT charge a continuation or correction, open another watchdog inquiry or publish transient terminal errors.
+Final error settlement of the **ordinary main run** SHALL retain its existing immediate error-unlock behavior.
 
 #### Scenario: During automatic retry
 - **WHEN** Pi is retrying a private request or the request eventually succeeds
@@ -65,18 +82,34 @@ The watchdog SHALL evaluate only authoritative current settlements. Pi/native tr
 - **WHEN** the source is invalidated before the staged settlement is applied
 - **THEN** it causes neither unlock nor automatic recovery on the new work
 
+#### Scenario: Final execution failure of the **private watchdog inquiry** SHALL a...
+- **WHEN** this requirement applies
+- **THEN** Final execution failure of the **private watchdog inquiry** SHALL accept no private outcome and be routed once to bounded recovery, not mistaken for a main-run terminal error.
+#### Scenario: Existing cancellation, busy and ownership checks SHALL still apply
+- **WHEN** this requirement applies
+- **THEN** Existing cancellation, busy and ownership checks SHALL still apply.
+
 ### Requirement: Contract updated before implementation
-The implementation's behavior documentation and affected executable process models SHALL describe the settlement matrix before or together with their corresponding runtime slice: successful eligible work enters a guarded two-action inquiry; actual unlock releases the lock; the compatible callback pair suspends while retaining it; terminal error auto-unlocks; abort immediately unlocks. They SHALL describe the plugin-specific `maxContinue` default of ten, removal of `maxRetries`, shared continuation/callback accounting, and final-wait exhaustion only after actual resumed work settles. They SHALL retain event-driven callback waiting without timed watchdog waits, and SHALL NOT require proactive ordinary-turn control calls or claim that UI hiding proves context isolation. These shipped-behavior documents SHALL be updated during implementation, not represented as already changed by a proposal alone.
+The implementation's behavior documentation and affected executable process models SHALL describe the settlement matrix before or together with their corresponding runtime slice: successful eligible work enters a guarded two-action inquiry; actual unlock releases the lock; the compatible callback pair suspends while retaining it; terminal error auto-unlocks; abort immediately unlocks.
 
 #### Scenario: Rule 8 reflects the matrix
 - **WHEN** the corresponding implementation slice is ready for review
 - **THEN** rule 8, acceptance examples, and affected process-model claims agree with the two-action, three-effect lifecycle and shared plugin budget
 - **AND** their verification reports distinguish actual source behavior, formal assumptions, and observed host-request evidence
 
-### Requirement: Bounded ordinary recovery from watchdog failure
-When a current logical watchdog decision or required stop review fails to produce a usable stopping basis, the host SHALL prefer an ordinary, already authorized main-agent continuation to an automatic stop. Eligibility SHALL come from the current live work, user authorization, continuation budget state and host fences, not the presence of an inferred goal, a list of remaining items or a previous task disposition. Distinguish a failure to establish a proposed wait with a safe authorized next step from a genuine permission barrier or lack of any safe next step. Each eligible failure SHALL publish at most one ordinary handoff with its cause and next step; a failed decision and failed wake verification in the same logical attempt are one failure. With sufficient hard total automatic continuation allowance and while automatic inquiries remain otherwise eligible, failures one through three SHALL each continue; the fourth SHALL pause, expose the safe cause, exhausted streak and remaining next step if known, and report the actual lock state. A lower remaining hard total allowance wins earlier. Exhaustion of the primary non-fallback allowance SHALL also prevent new automatic inquiry under the decision-response contract.
+#### Scenario: They SHALL describe the plugin-specific maxContinue default of ten,...
+- **WHEN** this requirement applies
+- **THEN** They SHALL describe the plugin-specific `maxContinue` default of ten, removal of `maxRetries`, shared continuation/callback accounting, and final-wait exhaustion only after actual resumed work settles.
+#### Scenario: They SHALL retain event-driven callback waiting without timed watch...
+- **WHEN** this requirement applies
+- **THEN** They SHALL retain event-driven callback waiting without timed watchdog waits, and SHALL NOT require proactive ordinary-turn control calls or claim that UI hiding proves context isolation.
+#### Scenario: These shipped-behavior documents SHALL be updated during implementa...
+- **WHEN** this requirement applies
+- **THEN** These shipped-behavior documents SHALL be updated during implementation, not represented as already changed by a proposal alone.
 
-Only a durably published handoff SHALL spend one hard total automatic continuation unit and increment the streak. It SHALL NOT spend the primary non-fallback allowance. A valid non-fallback decision clears only the streak when its outcome becomes effective; for a continuation, that boundary is durable publication. Fresh genuine user work retains its existing cycle rules and resets both continuation ledgers. Inquiry IDs, routine progress, native retries, callback evidence, and technical failures moving between stages SHALL NOT refresh either allowance. Duplicate delivery, stale owner, failed publication, human stop/cancel, abort, verified wait, and terminal main-agent error SHALL NOT be converted into an extra turn. Independent host boundaries take effect without waiting for model review.
+### Requirement: Bounded ordinary recovery from watchdog failure
+When a current logical watchdog decision or required stop review fails to produce a usable stopping basis, the host SHALL prefer an ordinary, already authorized main-agent continuation to an automatic stop.
+Eligibility SHALL come from the current live work, user authorization, continuation budget state and host fences, not the presence of an inferred goal, a list of remaining items or a previous task disposition.
 
 #### Scenario: Three recovery turns, then stop
 - **GIVEN** sufficient hard total allowance and a safe already authorized next step
@@ -104,3 +137,40 @@ Only a durably published handoff SHALL spend one hard total automatic continuati
 #### Scenario: A cached pause is not a boundary
 - **WHEN** an owned ordinary turn with new attributable evidence settles and a legacy record still says `paused`
 - **THEN** evaluate the current proposal, not the cached disposition; finish with a real handoff, a verified pause, or a visible reason for stopping, never a silent unlock
+
+#### Scenario: Distinguish a failure to establish a proposed wait with a safe auth...
+- **WHEN** this requirement applies
+- **THEN** Distinguish a failure to establish a proposed wait with a safe authorized next step from a genuine permission barrier or lack of any safe next step.
+#### Scenario: Each eligible failure SHALL publish at most one ordinary handoff wi...
+- **WHEN** this requirement applies
+- **THEN** Each eligible failure SHALL publish at most one ordinary handoff with its cause and next step; a failed decision and failed wake verification in the same logical attempt are one failure.
+#### Scenario: With sufficient hard total automatic continuation allowance and whi...
+- **WHEN** this requirement applies
+- **THEN** With sufficient hard total automatic continuation allowance and while automatic inquiries remain otherwise eligible, failures one through three SHALL each continue; the fourth SHALL pause, expose the safe cause, exhausted streak and remaining next step if known, and report the actual lock state.
+#### Scenario: A lower remaining hard total allowance wins earlier
+- **WHEN** this requirement applies
+- **THEN** A lower remaining hard total allowance wins earlier.
+#### Scenario: Exhaustion of the primary non-fallback allowance SHALL also prevent...
+- **WHEN** this requirement applies
+- **THEN** Exhaustion of the primary non-fallback allowance SHALL also prevent new automatic inquiry under the decision-response contract.
+#### Scenario: Only a durably published handoff SHALL spend one hard total automat...
+- **WHEN** this requirement applies
+- **THEN** Only a durably published handoff SHALL spend one hard total automatic continuation unit and increment the streak.
+#### Scenario: It SHALL NOT spend the primary non-fallback allowance
+- **WHEN** this requirement applies
+- **THEN** It SHALL NOT spend the primary non-fallback allowance.
+#### Scenario: A valid non-fallback decision clears only the streak when its outco...
+- **WHEN** this requirement applies
+- **THEN** A valid non-fallback decision clears only the streak when its outcome becomes effective; for a continuation, that boundary is durable publication.
+#### Scenario: Fresh genuine user work retains its existing cycle rules and resets...
+- **WHEN** this requirement applies
+- **THEN** Fresh genuine user work retains its existing cycle rules and resets both continuation ledgers.
+#### Scenario: Inquiry IDs, routine progress, native retries, callback evidence, a...
+- **WHEN** this requirement applies
+- **THEN** Inquiry IDs, routine progress, native retries, callback evidence, and technical failures moving between stages SHALL NOT refresh either allowance.
+#### Scenario: Duplicate delivery, stale owner, failed publication, human stop/can...
+- **WHEN** this requirement applies
+- **THEN** Duplicate delivery, stale owner, failed publication, human stop/cancel, abort, verified wait, and terminal main-agent error SHALL NOT be converted into an extra turn.
+#### Scenario: Independent host boundaries take effect without waiting for model r...
+- **WHEN** this requirement applies
+- **THEN** Independent host boundaries take effect without waiting for model review.

@@ -19,9 +19,10 @@ Continue and Reflect SHALL each present live background progress in their existi
 - **THEN** its row displays progress without requiring the other plugin or a cross-plugin coordinator
 
 ### Requirement: Highlight means owned background work
-Each row SHALL use the same theme-aware active foreground/background semantics while its own background operation is pending, including preparation, review and cancellation drain. A non-active row SHALL return to its existing muted presentation. Ordinary root/subagent activity, enabled state, cooldown and a pending manual request SHALL NOT alone activate the private-operation highlight. An explicit stage label SHALL accompany the color so the indication remains understandable without color. The highlight SHALL end when the exact operation settles or loses its visible session/owner scope.
-
-For an accepted Continue decision, observation of either the exact published continuation on the current branch or the matching continuation starting in the owning main session SHALL end the private publication display immediately, without waiting for that main run to settle. The stage, private elapsed time, attempt counter and highlight SHALL disappear together; ordinary activity and unlock controls SHALL remain. Ending the display SHALL NOT itself acknowledge durable publication, spend or refund a unit, emit a hook, authorize an abort, or cause another send.
+Each row SHALL use the same theme-aware active foreground/background semantics while its own background operation is pending, including preparation, review and cancellation drain.
+A non-active row SHALL return to its existing muted presentation.
+Ordinary root/subagent activity, enabled state, cooldown and a pending manual request SHALL NOT alone activate the private-operation highlight.
+An explicit stage label SHALL accompany the color so the indication remains understandable without color.
 
 #### Scenario: Root works without a private inquiry
 - **WHEN** the root is running and Continue is enabled but no private Continue decision exists
@@ -46,8 +47,24 @@ For an accepted Continue decision, observation of either the exact published con
 - **THEN** the obsolete private progress clears, without adopting or aborting the user's run
 - **AND** neither busy status nor clearing the row counts as a receipt, triggers a resend or emits a continuation hook
 
+#### Scenario: The highlight SHALL end when the exact operation settles or loses i...
+- **WHEN** this requirement applies
+- **THEN** The highlight SHALL end when the exact operation settles or loses its visible session/owner scope.
+#### Scenario: For an accepted Continue decision, observation of either the exact...
+- **WHEN** this requirement applies
+- **THEN** For an accepted Continue decision, observation of either the exact published continuation on the current branch or the matching continuation starting in the owning main session SHALL end the private publication display immediately, without waiting for that main run to settle.
+#### Scenario: The stage, private elapsed time, attempt counter and highlight SHAL...
+- **WHEN** this requirement applies
+- **THEN** The stage, private elapsed time, attempt counter and highlight SHALL disappear together; ordinary activity and unlock controls SHALL remain.
+#### Scenario: Ending the display SHALL NOT itself acknowledge durable publication...
+- **WHEN** this requirement applies
+- **THEN** Ending the display SHALL NOT itself acknowledge durable publication, spend or refund a unit, emit a hook, authorize an abort, or cause another send.
+
 ### Requirement: Progress names observed work rather than inferred completion
-An active row SHALL identify its current observed stage and total elapsed time since operation admission. Observable preparation, model waiting/generation, result validation, format correction, outcome publication and cancellation drain SHALL be represented when they occur. Admitted private evidence-tool execution SHALL identify only safe tool names. Continue SHALL additionally identify optional unlock review and the single review-triggered reconsideration when present. While a private model request is streaming, the model-waiting stage SHALL be replaced by a content-free streaming activity label: the latest official output kind (`thinking`, `writing` or `tool call`), an indicator that advances only as streamed output arrives, and the number of characters streamed in the current response (for example `writing ⠙ 1.2k`). Before the first streamed output of a request, and after that response ends, the stage SHALL return to `waiting for model`. The activity label SHALL be derived only from official streaming delta kinds and lengths; streamed text, thinking, tool names inside the private response, tool arguments and result paths SHALL NOT be read for display, rendered or retained. Unobserved phases SHALL NOT be invented; elapsed time, accounting counters and token silence SHALL NOT be treated as proof of task completion or a percentage/ETA. Brief synchronous stages SHALL update projection without requiring an artificial delay to force a frame.
+An active row SHALL identify its current observed stage and total elapsed time since operation admission.
+Observable preparation, model waiting/generation, result validation, format correction, outcome publication and cancellation drain SHALL be represented when they occur.
+Admitted private evidence-tool execution SHALL identify only safe tool names.
+Continue SHALL additionally identify optional unlock review and the single review-triggered reconsideration when present.
 
 #### Scenario: Long model wait
 - **WHEN** a private decision has waited 18 seconds without another observable phase change
@@ -64,8 +81,27 @@ An active row SHALL identify its current observed stage and total elapsed time s
 - **THEN** its row switches to evidence execution with the safe helper name and then back to model work
 - **AND** neither the file path, arguments, output nor private assistant text is displayed
 
+#### Scenario: While a private model request is streaming, the model-waiting stage...
+- **WHEN** this requirement applies
+- **THEN** While a private model request is streaming, the model-waiting stage SHALL be replaced by a content-free streaming activity label: the latest official output kind (`thinking`, `writing` or `tool call`), an indicator that advances only as streamed output arrives, and the number of characters streamed in the current response (for example `writing ⠙ 1.2k`).
+#### Scenario: Before the first streamed output of a request, and after that respo...
+- **WHEN** this requirement applies
+- **THEN** Before the first streamed output of a request, and after that response ends, the stage SHALL return to `waiting for model`.
+#### Scenario: The activity label SHALL be derived only from official streaming de...
+- **WHEN** this requirement applies
+- **THEN** The activity label SHALL be derived only from official streaming delta kinds and lengths; streamed text, thinking, tool names inside the private response, tool arguments and result paths SHALL NOT be read for display, rendered or retained.
+#### Scenario: Unobserved phases SHALL NOT be invented; elapsed time, accounting c...
+- **WHEN** this requirement applies
+- **THEN** Unobserved phases SHALL NOT be invented; elapsed time, accounting counters and token silence SHALL NOT be treated as proof of task completion or a percentage/ETA.
+#### Scenario: Brief synchronous stages SHALL update projection without requiring...
+- **WHEN** this requirement applies
+- **THEN** Brief synchronous stages SHALL update projection without requiring an artificial delay to force a frame.
+
 ### Requirement: Attempt and review progress retain existing meanings
-Rows SHALL show the current result-attempt ordinal and limit when known. A bounded invalid-result correction SHALL advance the displayed result attempt only when the next attempt is authorized. Continue's review-triggered reconsideration SHALL be named separately and use its existing independent result-attempt allowance. Provider transport retries, helper-only turns and review-service attempts SHALL NOT be counted as invalid-result attempts. Progress SHALL NOT alter any retry limit or enable retries otherwise disabled by plugin policy.
+Rows SHALL show the current result-attempt ordinal and limit when known.
+A bounded invalid-result correction SHALL advance the displayed result attempt only when the next attempt is authorized.
+Continue's review-triggered reconsideration SHALL be named separately and use its existing independent result-attempt allowance.
+Provider transport retries, helper-only turns and review-service attempts SHALL NOT be counted as invalid-result attempts.
 
 #### Scenario: Invalid Continue result is corrected
 - **WHEN** Continue rejects result attempt 1 and authorizes its second result attempt
@@ -82,16 +118,27 @@ Rows SHALL show the current result-attempt ordinal and limit when known. A bound
 - **THEN** the row does not advance the result-attempt count
 - **AND** a retry or compaction label is shown only if an official observation exposes that stage
 
+#### Scenario: Progress SHALL NOT alter any retry limit or enable retries otherwis...
+- **WHEN** this requirement applies
+- **THEN** Progress SHALL NOT alter any retry limit or enable retries otherwise disabled by plugin policy.
+
 ### Requirement: Phase updates and elapsed time remain live
-Under a responsive interactive host, an observed stage or terminal lifecycle change SHALL request a redraw immediately, without waiting for unrelated user input, parent output or an accounting tick. Active-operation elapsed time SHALL refresh at a one-second cadence, measured from a monotonic elapsed-time source rather than callback count, independently of the existing accounting clocks. Long setup and review waits SHALL remain live even when ordinary activity is idle. UI timers SHALL stop when no longer needed; they SHALL NOT start model work, keep a finished session alive or affect accounting/reset rules.
+Under a responsive interactive host, an observed stage or terminal lifecycle change SHALL request a redraw immediately, without waiting for unrelated user input, parent output or an accounting tick.
+Active-operation elapsed time SHALL refresh at a one-second cadence, measured from a monotonic elapsed-time source rather than callback count, independently of the existing accounting clocks.
+Long setup and review waits SHALL remain live even when ordinary activity is idle.
 
 #### Scenario: Review runs without ordinary activity
 - **WHEN** all ordinary agents are idle while a private review is pending
 - **THEN** the visible operation elapsed time continues to update every second under a responsive host
 - **AND** a review completion updates the row without requiring another agent event
 
+#### Scenario: UI timers SHALL stop when no longer needed; they SHALL NOT start mo...
+- **WHEN** this requirement applies
+- **THEN** UI timers SHALL stop when no longer needed; they SHALL NOT start model work, keep a finished session alive or affect accounting/reset rules.
+
 ### Requirement: Existing controls and counters survive responsive rendering
-At sufficient width, Continue SHALL retain its ordinary running/idle state, enabled/disabled state, effective configured unlock shortcut or command, and root/subagent or decision-countdown information. Reflect SHALL retain active duration/loops, task duration/limit, root/all loop budgets, cooldown and any effective pending-request cancellation hint. Both rows SHALL use the same layout order at every width: plugin identity, then the active stage, elapsed time and attempt, then existing controls/counters; full-width rows SHALL NOT place progress after the controls/counters. Compact rows keep that order and drop secondary controls/counters first as space requires. Each SHALL render one line within available terminal columns across resize and theme changes, without mutating stored values. Omitted details SHALL reappear when width permits.
+At sufficient width, Continue SHALL retain its ordinary running/idle state, enabled/disabled state, effective configured unlock shortcut or command, and root/subagent or decision-countdown information.
+Reflect SHALL retain active duration/loops, task duration/limit, root/all loop budgets, cooldown and any effective pending-request cancellation hint.
 
 #### Scenario: Both rows active at full width
 - **WHEN** Continue and Reflect both show private progress at sufficient width
@@ -107,8 +154,23 @@ At sufficient width, Continue SHALL retain its ordinary running/idle state, enab
 - **WHEN** Continue uses a non-default unlock key and the terminal has room for full status
 - **THEN** the row shows the effective binding, not a hardcoded alt+u hint
 
+#### Scenario: Both rows SHALL use the same layout order at every width: plugin id...
+- **WHEN** this requirement applies
+- **THEN** Both rows SHALL use the same layout order at every width: plugin identity, then the active stage, elapsed time and attempt, then existing controls/counters; full-width rows SHALL NOT place progress after the controls/counters.
+#### Scenario: Compact rows keep that order and drop secondary controls/counters f...
+- **WHEN** this requirement applies
+- **THEN** Compact rows keep that order and drop secondary controls/counters first as space requires.
+#### Scenario: Each SHALL render one line within available terminal columns across...
+- **WHEN** this requirement applies
+- **THEN** Each SHALL render one line within available terminal columns across resize and theme changes, without mutating stored values.
+#### Scenario: Omitted details SHALL reappear when width permits
+- **WHEN** this requirement applies
+- **THEN** Omitted details SHALL reappear when width permits.
+
 ### Requirement: UI updates are scoped and cannot change policy
-Progress SHALL belong to one exact operation and visible session ownership scope. On takeover, cancellation, completion, failure, branch/session replacement, ownership loss or shutdown, obsolete progress SHALL be cleared or changed to cancelling while that same operation drains. Late callbacks SHALL NOT repaint a newer operation, clear its highlight or restart its timer. UI observations/rendering failures SHALL NOT change result validation, accounting, control authority, outcome publication or unrelated parent execution.
+Progress SHALL belong to one exact operation and visible session ownership scope.
+On takeover, cancellation, completion, failure, branch/session replacement, ownership loss or shutdown, obsolete progress SHALL be cleared or changed to cancelling while that same operation drains.
+Late callbacks SHALL NOT repaint a newer operation, clear its highlight or restart its timer.
 
 #### Scenario: Cancelled operation reports late
 - **WHEN** an old operation emits a helper or completion event after a new operation is visible
@@ -120,8 +182,14 @@ Progress SHALL belong to one exact operation and visible session ownership scope
 - **THEN** its active highlight and elapsed-time updates end and existing safe failure presentation remains available
 - **AND** progress does not invent success, unlock or a continuation
 
+#### Scenario: UI observations/rendering failures SHALL NOT change result validati...
+- **WHEN** this requirement applies
+- **THEN** UI observations/rendering failures SHALL NOT change result validation, accounting, control authority, outcome publication or unrelated parent execution.
+
 ### Requirement: Live progress stays outside conversation content
-Live stages and elapsed ticks SHALL be ephemeral human UI only, not main transcript messages, model/summary input, per-tick history, notification spam or semantic completion hooks. Private thinking, raw responses, result-file locations, helper arguments/results and credentials SHALL remain hidden. Existing accepted outcome records, bounded safe diagnostics and semantic hooks SHALL retain their existing publication semantics. Non-TUI modes SHALL not require terminal components; existing RPC status support SHALL remain functional with safe plain-text progress where supported.
+Live stages and elapsed ticks SHALL be ephemeral human UI only, not main transcript messages, model/summary input, per-tick history, notification spam or semantic completion hooks.
+Private thinking, raw responses, result-file locations, helper arguments/results and credentials SHALL remain hidden.
+Existing accepted outcome records, bounded safe diagnostics and semantic hooks SHALL retain their existing publication semantics.
 
 #### Scenario: Many redraws during a private inquiry
 - **WHEN** an operation emits phase observations and sixty elapsed-time redraws
@@ -132,3 +200,7 @@ Live stages and elapsed ticks SHALL be ephemeral human UI only, not main transcr
 - **WHEN** a plugin runs in RPC mode
 - **THEN** its operation can finish without a terminal widget
 - **AND** any existing supported status projection remains safe plain text rather than ANSI terminal rendering
+
+#### Scenario: Non-TUI modes SHALL not require terminal components; existing RPC s...
+- **WHEN** this requirement applies
+- **THEN** Non-TUI modes SHALL not require terminal components; existing RPC status support SHALL remain functional with safe plain-text progress where supported.
