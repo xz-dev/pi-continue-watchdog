@@ -71,6 +71,7 @@ interface MockReply {
 		| "cw-mixed"
 		| "batch"
 		| "delayed"
+		| "gated-tool"
 		| "http-502"
 		| "connection-error";
 	readonly action?: "continue" | "unlock";
@@ -89,6 +90,8 @@ interface MockReply {
 	readonly started?: () => void;
 	readonly closed?: () => void;
 	readonly text?: string;
+	/** Resolves when a gated-tool stream may finish sending arguments. */
+	readonly release?: Promise<void>;
 }
 
 interface PackedFixture {
@@ -429,6 +432,60 @@ async function startMockServer(
 						error: { message: "Synthetic upstream authentication failed" },
 					}),
 				);
+				return;
+			}
+			if (reply.kind === "gated-tool") {
+				const argumentsJson = JSON.stringify(
+					reply.args ?? { path: "notes.md" },
+				);
+				const callId = `call-${requests.length}`;
+				response.writeHead(200, {
+					"content-type": "text/event-stream",
+					connection: "keep-alive",
+				});
+				const frame = (delta: unknown, finish: string | null): string =>
+					`data: ${JSON.stringify({
+						id,
+						model: "watchdog-e2e",
+						choices: [{ index: 0, delta, finish_reason: finish }],
+					})}\n\n`;
+				response.write(
+					frame(
+						{
+							tool_calls: [
+								{
+									index: 0,
+									id: callId,
+									type: "function",
+									function: {
+										name: reply.toolName ?? "read_fixture",
+										arguments: argumentsJson.slice(0, 1),
+									},
+								},
+							],
+						},
+						null,
+					),
+					() => reply.started?.(),
+				);
+				void (reply.release ?? Promise.resolve()).then(() => {
+					if (response.writableEnded) return;
+					response.write(
+						frame(
+							{
+								tool_calls: [
+									{
+										index: 0,
+										function: { arguments: argumentsJson.slice(1) },
+									},
+								],
+							},
+							null,
+						),
+					);
+					response.write(frame({}, "tool_calls"));
+					response.end("data: [DONE]\n\n");
+				});
 				return;
 			}
 			if (reply.kind === "delayed") {
@@ -4232,6 +4289,243 @@ test("packed manual unlock cancels private initial, correction, and empty stream
 			}
 		});
 	}
+});
+
+test("packed manual unlock preserves a continuation through tool streaming and execution", {
+	timeout: 180_000,
+}, async (t) => {
+	const fixture = await makePackedFixture(t, {
+		withSemanticProbe: true,
+		watchdogConfig: {
+			unlockReviewEnabled: false,
+			idleDelaySeconds: 1,
+			maxContinue: 3,
+		},
+		piSettings: { compaction: { enabled: false }, retry: { enabled: false } },
+	});
+	const extension = join(fixture.root, "read-fixture.mjs");
+	const calls = join(fixture.root, "read-fixture.log");
+	const releaseFile = join(fixture.root, "read-fixture.release");
+	await writeFile(calls, "");
+	await writeFile(
+		extension,
+		`
+import { appendFileSync, existsSync } from "node:fs";
+import { setTimeout } from "node:timers/promises";
+export default function (pi) {
+  pi.registerTool({
+    name: "read_fixture",
+    label: "read_fixture",
+    description: "Read the fixture notes",
+    parameters: { type: "object", additionalProperties: true },
+    async execute() {
+      appendFileSync(${JSON.stringify(calls)}, "execute-start\\n");
+      const release = process.env.PI_FIXTURE_RELEASE;
+      if (typeof release === "string" && release.length > 0) {
+        while (!existsSync(release)) await setTimeout(20);
+      }
+      appendFileSync(${JSON.stringify(calls)}, "execute-done\\n");
+      return { content: [{ type: "text", text: "fixture-result-once" }], details: { once: true } };
+    },
+  });
+}
+`,
+	);
+
+	const continueReply = {
+		kind: "write" as const,
+		action: "continue" as const,
+		reasonType: "WORK_REMAINS",
+		reason: "Read the notes.",
+	};
+
+	await t.test(
+		"unlock while tool arguments stream",
+		{ timeout: 70_000 },
+		async (sub) => {
+			await writeFile(calls, "");
+			delete process.env.PI_FIXTURE_RELEASE;
+			let releaseArguments: () => void = () => {};
+			const release = new Promise<void>((resolve) => {
+				releaseArguments = resolve;
+			});
+			let argumentsStarted = false;
+			const { baseUrl, requests } = await startMockServer(sub, [
+				{ kind: "text", text: "Notes located." },
+				continueReply,
+				{
+					kind: "gated-tool",
+					toolName: "read_fixture",
+					args: { path: "notes.md" },
+					release,
+					started: () => {
+						argumentsStarted = true;
+					},
+				},
+				{ kind: "text", text: "Follow-up after the real fixture result." },
+			]);
+			const { session } = await createSession(fixture, baseUrl, {
+				additionalExtensionPaths: [extension],
+			});
+			try {
+				const running = session.prompt("Read the notes.");
+				await waitFor(
+					() => argumentsStarted,
+					45_000,
+					"continuation tool arguments streaming",
+				);
+				assert.equal(session.isStreaming, true);
+				await session.prompt("/unlock-continue-watchdog finish this run only");
+				assert.equal(session.isStreaming, true, "unlock must not stop Pi");
+				assert.equal(await readFile(calls, "utf8"), "");
+				releaseArguments();
+				await running;
+				await waitForSessionIdle(session, 20_000, "streamed tool follow-up");
+				assert.equal(
+					await readFile(calls, "utf8"),
+					"execute-start\nexecute-done\n",
+				);
+				const branch = JSON.stringify(session.sessionManager.getBranch());
+				assert.match(branch, /fixture-result-once/);
+				assert.match(branch, /Follow-up after the real fixture result/);
+				assert.doesNotMatch(
+					branch,
+					/Operation aborted|pi-continue-watchdog:cancelled/,
+				);
+				assert.equal(requests.length, 4, "no watchdog restart after unlock");
+				const unlocks = session.sessionManager
+					.getBranch()
+					.filter(
+						(entry) =>
+							entry.type === "custom" &&
+							entry.customType === "pi-continue-watchdog:unlock",
+					);
+				assert.equal(unlocks.length, 1);
+				await new Promise((resolve) => setTimeout(resolve, 2_500));
+				assert.equal(
+					requests.length,
+					4,
+					"idle delay does not open another inquiry",
+				);
+				assert.equal(
+					(await readProbeEnvelopes(fixture.probeOut ?? "")).filter(
+						(entry) => entry.name === "user-ready",
+					).length,
+					0,
+				);
+			} finally {
+				releaseArguments();
+				await shutdownSession(session);
+			}
+		},
+	);
+
+	await t.test(
+		"unlock while a tool is executing",
+		{ timeout: 70_000 },
+		async (sub) => {
+			await writeFile(calls, "");
+			process.env.PI_FIXTURE_RELEASE = releaseFile;
+			sub.after(() => {
+				delete process.env.PI_FIXTURE_RELEASE;
+			});
+			const { baseUrl, requests } = await startMockServer(sub, [
+				{ kind: "text", text: "Notes located." },
+				continueReply,
+				{
+					kind: "cw",
+					toolName: "read_fixture",
+					args: { path: "notes.md" },
+				},
+				{ kind: "text", text: "Follow-up after the executing tool." },
+			]);
+			const { session } = await createSession(fixture, baseUrl, {
+				additionalExtensionPaths: [extension],
+			});
+			try {
+				const running = session.prompt("Read the notes.");
+				await waitFor(
+					() => readFileSync(calls, "utf8").includes("execute-start"),
+					45_000,
+					"tool execution started",
+				);
+				await session.prompt("/unlock-continue-watchdog");
+				assert.equal(
+					await readFile(calls, "utf8"),
+					"execute-start\n",
+					"unlock does not finish or restart the tool",
+				);
+				await writeFile(releaseFile, "go\n");
+				await running;
+				await waitForSessionIdle(session, 20_000, "executed tool follow-up");
+				assert.equal(
+					await readFile(calls, "utf8"),
+					"execute-start\nexecute-done\n",
+				);
+				const branch = JSON.stringify(session.sessionManager.getBranch());
+				assert.match(branch, /fixture-result-once/);
+				assert.match(branch, /Follow-up after the executing tool/);
+				assert.doesNotMatch(
+					branch,
+					/Operation aborted|pi-continue-watchdog:cancelled/,
+				);
+				assert.equal(requests.length, 4);
+				await new Promise((resolve) => setTimeout(resolve, 2_500));
+				assert.equal(requests.length, 4);
+			} finally {
+				await writeFile(releaseFile, "go\n");
+				await shutdownSession(session);
+			}
+		},
+	);
+
+	await t.test(
+		"native interrupt still stops Pi",
+		{ timeout: 70_000 },
+		async (sub) => {
+			delete process.env.PI_FIXTURE_RELEASE;
+			let continuationStarted = false;
+			const { baseUrl } = await startMockServer(sub, [
+				{ kind: "text", text: "Notes located." },
+				continueReply,
+				{
+					kind: "delayed",
+					text: "partial continuation that should abort",
+					started: () => {
+						continuationStarted = true;
+					},
+				},
+			]);
+			const { session } = await createSession(fixture, baseUrl);
+			const aborted: string[] = [];
+			const unsubscribe = session.subscribe((event) => {
+				if (
+					event.type === "message_end" &&
+					event.message.role === "assistant" &&
+					event.message.stopReason === "aborted"
+				) {
+					aborted.push(event.message.stopReason);
+				}
+			});
+			try {
+				const running = session.prompt("Read the notes.");
+				await waitFor(
+					() => continuationStarted,
+					45_000,
+					"continuation stream before native interrupt",
+				);
+				assert.equal(session.isStreaming, true);
+				await session.abort();
+				await running.catch(() => undefined);
+				await waitForSessionIdle(session, 15_000, "native interrupt settled");
+				assert.equal(session.isStreaming, false);
+				assert.ok(aborted.length >= 1, "native interrupt aborts the main run");
+			} finally {
+				unsubscribe();
+				await shutdownSession(session);
+			}
+		},
+	);
 });
 
 const privateFileCases: Array<{
