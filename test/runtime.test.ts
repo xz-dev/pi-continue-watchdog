@@ -1752,6 +1752,604 @@ test("private ask-only continuation uses the same main-source eligibility gate",
 	}
 });
 
+// ---------- ask-only release after a matching human answer ----------
+
+const SLICE_QUESTION = {
+	header: "Slices",
+	question: "Which requested slices should I do now?",
+	multiSelect: false,
+	options: [
+		{ label: "Slice A", description: "Only the first slice." },
+		{ label: "Both slices", description: "Both requested slices." },
+	],
+};
+
+function toolCallBlock(
+	id: string,
+	name: string,
+	args: Record<string, unknown>,
+): unknown {
+	return { type: "toolCall", id, name, arguments: args };
+}
+
+const SLICE_MULTI_QUESTION = { ...SLICE_QUESTION, multiSelect: true };
+
+function questionnaireAssistant(
+	callId = "ask-1",
+	extra: unknown[] = [],
+	question: unknown = SLICE_QUESTION,
+) {
+	return assistant(
+		[
+			toolCallBlock(callId, "ask_user_question", {
+				questions: [question],
+			}),
+			...extra,
+		],
+		"toolUse",
+	);
+}
+
+function questionnaireResult(
+	details: unknown,
+	overrides: Record<string, unknown> = {},
+): unknown {
+	return {
+		role: "toolResult",
+		toolCallId: "ask-1",
+		toolName: "ask_user_question",
+		content: [text("questionnaire receipt")],
+		details,
+		isError: false,
+		timestamp: 1,
+		...overrides,
+	};
+}
+
+const BOTH_SLICES = {
+	cancelled: false,
+	answers: [
+		{
+			questionIndex: 0,
+			question: SLICE_QUESTION.question,
+			kind: "option",
+			answer: "Both slices",
+		},
+	],
+};
+
+// The pi-continuity follow-up: three skill reads and one task update.
+const FOLLOW_UP_CALLS = [
+	["skill-read-1", "read", { path: "skills/openspec-apply/SKILL.md" }],
+	["skill-read-2", "read", { path: "skills/openspec-verify/SKILL.md" }],
+	["skill-read-3", "read", { path: "skills/openspec-archive/SKILL.md" }],
+	["todo-update-1", "todo", { action: "update", id: 1, status: "doing" }],
+] as const;
+
+function followUpAssistant(): unknown {
+	return assistant(
+		[
+			text("Starting both slices."),
+			...FOLLOW_UP_CALLS.map(([id, name, args]) =>
+				toolCallBlock(id, name, args),
+			),
+		],
+		"toolUse",
+	);
+}
+
+async function lastHandlerResult(
+	harness: Harness,
+	name: string,
+	event: unknown,
+): Promise<unknown> {
+	let result: unknown;
+	for (const handler of harness.handlers.get(name) ?? []) {
+		const value = await handler(event as never, harness.ctx);
+		if (value !== undefined) result = value;
+	}
+	return result;
+}
+
+function toolCallEvent(id: string, name: string, input: unknown = {}) {
+	return { type: "tool_call", toolCallId: id, toolName: name, input };
+}
+
+async function endTurn(
+	harness: Harness,
+	message: unknown,
+	toolResults: readonly unknown[],
+): Promise<unknown> {
+	return lastHandlerResult(harness, "turn_end", {
+		type: "turn_end",
+		turnIndex: 0,
+		message,
+		toolResults,
+		messageEntryId: "turn-message",
+		toolResultEntryIds: toolResults.map((_, index) => `turn-result-${index}`),
+		entries: [],
+		continue: false,
+	});
+}
+
+/** Dispatch the admitted questionnaire in the running owned handoff. */
+async function dispatchQuestionnaire(
+	harness: Harness,
+	question: unknown = SLICE_QUESTION,
+): Promise<unknown> {
+	const message = questionnaireAssistant("ask-1", [], question);
+	assert.equal(await harness.endMainMessage(message), undefined);
+	assert.equal(
+		await lastHandlerResult(
+			harness,
+			"tool_call",
+			toolCallEvent("ask-1", "ask_user_question"),
+		),
+		undefined,
+	);
+	return message;
+}
+
+async function startAskOnlyHandoff(
+	entry: "initial" | "review",
+	hooks: string[] = [],
+): Promise<Harness> {
+	let reviews = 0;
+	const harness = createHarness({
+		config: { unlockReviewEnabled: entry === "review" },
+		onHook: (name) => hooks.push(name),
+		reviewService: {
+			async judge() {
+				++reviews;
+				return {
+					stopReason: "stop",
+					backend: "llm",
+					model: "slice-review",
+					dropped: [],
+					answers: {
+						[UNLOCK_REVIEW_QUESTION_ID]: {
+							type: "choice",
+							choice: "ask_only",
+							probabilities: { ask_only: 1 },
+							confidence: 1,
+						},
+					},
+				};
+			},
+		},
+	});
+	harness.activeTools.push("ask_user_question");
+	harness.branch.push(
+		userEntry(
+			"slice-scope",
+			"Prepare the two requested slices. Ask me which slices to do first.",
+		),
+		{
+			id: "slice-request",
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					text("I need your choice of slices before continuing; I will stop."),
+				],
+			},
+		},
+	);
+	await startIdle(harness);
+	await harness.openDecision();
+	await settleResponse(
+		harness,
+		entry === "review"
+			? harness.answerUnlock("The slice choice is still needed.", "WAIT_USER")
+			: harness.answerRaw({
+					...continueArgs("WORK_REMAINS", "Ask which slices to do."),
+					ask_only: true,
+				}),
+	);
+	assert.equal(reviews, entry === "review" ? 1 : 0, entry);
+	assert.equal(harness.triggeredTurns, 1, entry);
+	const continuation = harness.sent.at(-1)?.message.content ?? "";
+	assert.match(continuation, /Use ask_user_question/);
+	await observeContinuationStart(harness);
+	return harness;
+}
+
+function stripped(result: unknown): DecisionMessageReplacement["message"] {
+	assert.ok(result, "expected the restricted reply to be rewritten");
+	const message = (result as DecisionMessageReplacement).message;
+	assert.equal(message.stopReason, "stop");
+	assert.equal(
+		(message.content as Array<{ type: string }>).some(
+			(block) => block.type === "toolCall",
+		),
+		false,
+	);
+	return message;
+}
+
+test("an answered ask-only questionnaire releases ordinary tools in the same run for both entry paths", async () => {
+	for (const entry of ["initial", "review"] as const) {
+		const hooks: string[] = [];
+		const harness = await startAskOnlyHandoff(entry, hooks);
+		const asked = await dispatchQuestionnaire(harness);
+		const before = {
+			turns: harness.triggeredTurns,
+			attempt: harness.controller.snapshot.attempt,
+			locked: harness.controller.snapshot.locked,
+			snapshot: JSON.stringify(harness.controller.snapshot),
+			sent: harness.sent.length,
+			entries: harness.entries.length,
+			hooks: hooks.length,
+			privatePrompts: harness.privateDriver.children.reduce(
+				(sum, child) => sum + child.prompts.length,
+				0,
+			),
+		};
+		assert.equal(
+			await endTurn(harness, asked, [questionnaireResult(BOTH_SLICES)]),
+			undefined,
+			"turn_end only observes",
+		);
+		// The same main run: the follow-up keeps its calls, IDs and toolUse.
+		const followUp = followUpAssistant();
+		assert.equal(await harness.endMainMessage(followUp), undefined, entry);
+		const admitted: string[] = [];
+		for (const [id, name, args] of FOLLOW_UP_CALLS) {
+			assert.equal(
+				await lastHandlerResult(
+					harness,
+					"tool_call",
+					toolCallEvent(id, name, args),
+				),
+				undefined,
+				id,
+			);
+			admitted.push(id);
+		}
+		assert.deepEqual(
+			admitted,
+			FOLLOW_UP_CALLS.map(([id]) => id),
+		);
+		// A duplicate observation of the answer and the follow-up turn are inert.
+		await endTurn(harness, asked, [questionnaireResult(BOTH_SLICES)]);
+		await endTurn(
+			harness,
+			followUp,
+			FOLLOW_UP_CALLS.map(([id, name]) => ({
+				role: "toolResult",
+				toolCallId: id,
+				toolName: name,
+				content: [text(`${id} result`)],
+				isError: false,
+				timestamp: 1,
+			})),
+		);
+		const finalReply = assistant([text("Both slices started.")]);
+		assert.equal(await harness.endMainMessage(finalReply), undefined);
+		assert.equal(harness.triggeredTurns, before.turns, entry);
+		assert.equal(harness.controller.snapshot.attempt, before.attempt, entry);
+		assert.equal(harness.controller.snapshot.locked, before.locked, entry);
+		assert.equal(
+			JSON.stringify(harness.controller.snapshot),
+			before.snapshot,
+			entry,
+		);
+		assert.equal(harness.sent.length, before.sent, entry);
+		assert.equal(harness.entries.length, before.entries, entry);
+		assert.equal(hooks.length, before.hooks, entry);
+		assert.equal(
+			harness.privateDriver.children.reduce(
+				(sum, child) => sum + child.prompts.length,
+				0,
+			),
+			before.privatePrompts,
+			"no second private decision or review",
+		);
+		assert.equal(harness.aborts, 0, entry);
+	}
+});
+
+test("answer forms that end the ask-only restriction include typed, multi-select and refusal", async () => {
+	const variants: Array<[string, unknown, unknown?]> = [
+		[
+			"multi-select without text",
+			{
+				cancelled: false,
+				answers: [
+					{
+						questionIndex: 0,
+						question: SLICE_QUESTION.question,
+						kind: "multi",
+						answer: null,
+						selected: ["Slice A", "Both slices"],
+					},
+				],
+			},
+			SLICE_MULTI_QUESTION,
+		],
+		[
+			"typed",
+			{
+				cancelled: false,
+				answers: [
+					{
+						questionIndex: 0,
+						question: SLICE_QUESTION.question,
+						kind: "custom",
+						answer: "CSV with a header",
+					},
+				],
+			},
+		],
+		[
+			"explicit no",
+			{
+				cancelled: false,
+				answers: [
+					{
+						questionIndex: 0,
+						question: SLICE_QUESTION.question,
+						kind: "custom",
+						answer: "No, keep it local",
+					},
+				],
+			},
+		],
+		[
+			"audited wording",
+			{
+				cancelled: false,
+				answers: [
+					{
+						questionIndex: 0,
+						question: `Review added context.\n\n${SLICE_QUESTION.question}`,
+						kind: "option",
+						answer: "Slice A",
+					},
+				],
+				presentedQuestions: [
+					{
+						originalIndex: 0,
+						question: `Review added context.\n\n${SLICE_QUESTION.question}`,
+					},
+				],
+			},
+		],
+		[
+			"minimal pair",
+			{
+				cancelled: false,
+				answers: [{ question: SLICE_QUESTION.question, answer: "Both" }],
+			},
+		],
+	];
+	for (const [label, details, question] of variants) {
+		const harness = await startAskOnlyHandoff("initial");
+		const asked = await dispatchQuestionnaire(harness, question);
+		await endTurn(harness, asked, [questionnaireResult(details)]);
+		assert.equal(
+			await harness.endMainMessage(followUpAssistant()),
+			undefined,
+			label,
+		);
+		assert.equal(
+			await lastHandlerResult(
+				harness,
+				"tool_call",
+				toolCallEvent("todo-update-1", "todo"),
+			),
+			undefined,
+			label,
+		);
+	}
+});
+
+test("non-answers and unrelated results keep the ask-only restriction", async () => {
+	const answer = BOTH_SLICES.answers[0];
+	const cases: Array<[string, (asked: unknown) => [unknown, unknown[]]]> = [
+		[
+			"cancelled",
+			(m) => [m, [questionnaireResult({ cancelled: true, answers: [] })]],
+		],
+		[
+			"cancelled with answer",
+			(m) => [m, [questionnaireResult({ ...BOTH_SLICES, cancelled: true })]],
+		],
+		[
+			"failed",
+			(m) => [m, [questionnaireResult(BOTH_SLICES, { isError: true })]],
+		],
+		[
+			"provider error",
+			(m) => [
+				m,
+				[questionnaireResult({ ...BOTH_SLICES, error: "audit_failed" })],
+			],
+		],
+		[
+			"empty",
+			(m) => [m, [questionnaireResult({ cancelled: false, answers: [] })]],
+		],
+		[
+			"audit without presented question",
+			(m) => [
+				m,
+				[
+					questionnaireResult({
+						cancelled: false,
+						answers: [],
+						presentedQuestions: [],
+						audit: { dispositions: [] },
+					}),
+				],
+			],
+		],
+		[
+			"note only",
+			(m) => [
+				m,
+				[
+					questionnaireResult({
+						cancelled: false,
+						answers: [{ ...answer, kind: "custom", answer: null, notes: "x" }],
+					}),
+				],
+			],
+		],
+		[
+			"empty selection",
+			(m) => [
+				m,
+				[
+					questionnaireResult({
+						cancelled: false,
+						answers: [{ ...answer, kind: "multi", answer: null, selected: [] }],
+					}),
+				],
+			],
+		],
+		[
+			"skipped question",
+			(m) => [m, [questionnaireResult({ ...BOTH_SLICES, unanswered: [0] })]],
+		],
+		[
+			"wrong question",
+			(m) => [
+				m,
+				[
+					questionnaireResult({
+						cancelled: false,
+						answers: [{ ...answer, question: "Publish now?" }],
+					}),
+				],
+			],
+		],
+		[
+			"conflicting index",
+			(m) => [
+				m,
+				[
+					questionnaireResult({
+						cancelled: false,
+						answers: [{ ...answer, questionIndex: 1 }],
+					}),
+				],
+			],
+		],
+		[
+			"different call",
+			(m) => [m, [questionnaireResult(BOTH_SLICES, { toolCallId: "ask-2" })]],
+		],
+		[
+			"different assistant turn",
+			() => [
+				questionnaireAssistant("ask-2"),
+				[questionnaireResult(BOTH_SLICES, { toolCallId: "ask-2" })],
+			],
+		],
+		["missing result", (m) => [m, []]],
+	];
+	for (const [label, build] of cases) {
+		const harness = await startAskOnlyHandoff("review");
+		const asked = await dispatchQuestionnaire(harness);
+		const [message, results] = build(asked);
+		await endTurn(harness, message, results);
+		stripped(await harness.endMainMessage(followUpAssistant()));
+		assert.deepEqual(
+			await lastHandlerResult(
+				harness,
+				"tool_call",
+				toolCallEvent("ask-3", "ask_user_question"),
+			),
+			{
+				block: true,
+				terminate: true,
+				reason: "This watchdog handoff can only issue one questionnaire.",
+			},
+			label,
+		);
+	}
+});
+
+test("a mixed ask-only batch executes nothing and a later answer cannot revive it", async () => {
+	const harness = await startAskOnlyHandoff("initial");
+	const mixed = questionnaireAssistant("ask-1", [
+		toolCallBlock("edit-1", "edit", { path: "report.csv" }),
+	]);
+	stripped(await harness.endMainMessage(mixed));
+	for (const [id, name] of [
+		["ask-1", "ask_user_question"],
+		["edit-1", "edit"],
+	] as const)
+		assert.ok(
+			await lastHandlerResult(harness, "tool_call", toolCallEvent(id, name)),
+			id,
+		);
+	await endTurn(harness, questionnaireAssistant(), [
+		questionnaireResult(BOTH_SLICES),
+	]);
+	stripped(await harness.endMainMessage(followUpAssistant()));
+});
+
+test("settlement, takeover and native abort still isolate ask-only handoffs", async () => {
+	// Settlement before an answer retires the handoff; a late answer is inert.
+	const settled = await startAskOnlyHandoff("initial");
+	const asked = await dispatchQuestionnaire(settled);
+	settled.streaming = false;
+	await settleOnly(settled);
+	await endTurn(settled, asked, [questionnaireResult(BOTH_SLICES)]);
+	assert.equal(
+		await lastHandlerResult(
+			settled,
+			"tool_call",
+			toolCallEvent("bash-1", "bash"),
+		),
+		undefined,
+	);
+	// User takeover ends watchdog ownership; a later answer cannot be replayed.
+	const takeover = await startAskOnlyHandoff("review");
+	const takeoverAsk = await dispatchQuestionnaire(takeover);
+	await takeover.startUnrelatedRun();
+	await endTurn(takeover, takeoverAsk, [questionnaireResult(BOTH_SLICES)]);
+	assert.equal(await takeover.endMainMessage(followUpAssistant()), undefined);
+	// A native abort yields no result and cannot release; settlement isolates.
+	const aborted = await startAskOnlyHandoff("initial");
+	const abortedAsk = await dispatchQuestionnaire(aborted);
+	await endTurn(
+		aborted,
+		{ ...(abortedAsk as object), stopReason: "aborted" },
+		[],
+	);
+	stripped(await aborted.endMainMessage(followUpAssistant()));
+	aborted.streaming = false;
+	await aborted.fire("agent_settled", { type: "agent_settled", aborted: true });
+	assert.equal(
+		await lastHandlerResult(
+			aborted,
+			"tool_call",
+			toolCallEvent("bash-1", "bash"),
+		),
+		undefined,
+	);
+});
+
+test("both ask-only entry paths emit the same answer-scoped guidance", async () => {
+	for (const entry of ["initial", "review"] as const) {
+		const harness = await startAskOnlyHandoff(entry);
+		const prompt = harness.sent.find(({ options }) => options?.triggerTurn)
+			?.message.content;
+		assert.ok(prompt, entry);
+		assert.match(prompt, /Use ask_user_question to ask the outstanding/);
+		assert.match(prompt, /before the user answers/);
+		assert.match(prompt, /evaluate it in this same run/);
+		assert.match(prompt, /including a refusal, is not blanket authorization/);
+		assert.match(prompt, /respect a refusal or narrower scope/);
+		assert.match(prompt, /separate approval or workflow invocation/);
+		assert.match(prompt, /Do not re-ask an answered question/);
+		assert.match(prompt, /This is not user approval/);
+	}
+});
+
 test("a review that supports a concrete user boundary does not start a questionnaire", async () => {
 	for (const [input, reply, reason] of [
 		[

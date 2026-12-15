@@ -128,6 +128,11 @@ import {
 	type ProcessDomainCoordinator,
 } from "./process-domain.js";
 import {
+	type AdmittedQuestion,
+	admittedQuestion,
+	isAnsweredQuestionnaireTurn,
+} from "./questionnaire-answer.js";
+import {
 	buildReviewSourceView,
 	createReviewSourceMetadata,
 	type ReviewAuditMetadata,
@@ -435,9 +440,21 @@ type WatchdogOwnedRun = {
 	readonly claim: HubMainClaim;
 	readonly exchangeId: string;
 	readonly cycleId: number;
-	readonly askOnly?: { callId?: string; dispatched: boolean };
+	readonly askOnly?: AskOnlyHandoff;
 	phase: "pending-start" | "running";
 	cancelRequested: boolean;
+};
+
+/**
+ * The temporary questionnaire-only restriction of one owned handoff. It is
+ * retired early only by a matching human answer at the admitted call's own
+ * completed turn; otherwise settlement retires it with the run.
+ */
+type AskOnlyHandoff = {
+	callId?: string;
+	question?: AdmittedQuestion;
+	dispatched: boolean;
+	answered: boolean;
 };
 
 type ContinuationIdentity = Pick<
@@ -2891,7 +2908,7 @@ export function createDecisionRuntime(
 						cycleId: active.protocol.currentCycleId,
 						reasonType,
 						reason:
-							"Use ask_user_question to ask the outstanding clarification or approval from your last ordinary reply. Do not perform the action that depends on the answer.",
+							"Use ask_user_question to ask the outstanding clarification or approval from your last ordinary reply. Do not perform the action that depends on it before the user answers.",
 					};
 				}
 			}
@@ -4416,7 +4433,9 @@ export function createDecisionRuntime(
 				claim: pending.active.claim,
 				exchangeId: pending.active.exchangeId,
 				cycleId: pending.cycleId,
-				...(askRelay !== undefined && { askOnly: { dispatched: false } }),
+				...(askRelay !== undefined && {
+					askOnly: { dispatched: false, answered: false },
+				}),
 				phase: "pending-start",
 				cancelRequested: false,
 			};
@@ -4896,9 +4915,12 @@ export function createDecisionRuntime(
 		};
 	};
 
+	// A handoff restricts tools only until its own questionnaire is answered.
 	const ownedAsk = () => {
 		const run = watchdogOwnedRun;
-		return run?.phase === "running" && owns(run.claim)
+		return run?.phase === "running" &&
+			owns(run.claim) &&
+			run.askOnly?.answered === false
 			? run.askOnly
 			: undefined;
 	};
@@ -4916,6 +4938,10 @@ export function createDecisionRuntime(
 			if (calls.length === 0) return;
 			const call = calls[0];
 			const questions = call?.arguments?.questions;
+			const question =
+				Array.isArray(questions) && questions.length === 1
+					? admittedQuestion(questions[0])
+					: undefined;
 			if (
 				!watchdogOwnedRun?.cancelRequested &&
 				ask.callId === undefined &&
@@ -4923,16 +4949,14 @@ export function createDecisionRuntime(
 				calls.length === 1 &&
 				call?.name === HUMAN_QUESTIONNAIRE_TOOL &&
 				call.id &&
-				Array.isArray(questions) &&
-				questions.length === 1 &&
-				typeof questions[0]?.question === "string" &&
-				questions[0].question.trim()
+				question !== undefined
 			) {
 				ask.callId = call.id;
+				ask.question = question;
 				return;
 			}
-			// No part of a mixed batch can run; follow-ups after the answer are
-			// still part of the same ask-only run until the host settles it.
+			// No part of a mixed batch can run. A follow-up reaches this point only
+			// while the admitted questionnaire has no matching human answer.
 			return {
 				message: {
 					...message,
@@ -5852,6 +5876,29 @@ export function createDecisionRuntime(
 		});
 		options.pi.on("tool_result", (_event, ctx) => {
 			observeLiveState(ctx);
+		});
+		// The admitted call's completed turn carries finalized results before the
+		// next model response. Observe it only: no entries, continuation or effect.
+		options.pi.on("turn_end", (event) => {
+			const ask = ownedAsk();
+			if (
+				ask === undefined ||
+				watchdogOwnedRun?.cancelRequested !== false ||
+				!ask.dispatched ||
+				ask.callId === undefined ||
+				ask.question === undefined
+			)
+				return;
+			if (
+				isAnsweredQuestionnaireTurn({
+					message: event.message,
+					toolResults: event.toolResults,
+					callId: ask.callId,
+					toolName: HUMAN_QUESTIONNAIRE_TOOL,
+					question: ask.question,
+				})
+			)
+				ask.answered = true;
 		});
 
 		options.pi.on("agent_settled", async (event, ctx: ExtensionContext) => {

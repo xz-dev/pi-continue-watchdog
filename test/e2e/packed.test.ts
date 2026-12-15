@@ -56,6 +56,12 @@ interface RequestRecord {
 	}>;
 }
 
+interface MockToolCall {
+	readonly id?: string;
+	readonly name: string;
+	readonly args?: Record<string, unknown>;
+}
+
 interface MockReply {
 	readonly kind:
 		| "text"
@@ -63,6 +69,7 @@ interface MockReply {
 		| "write"
 		| "cw-invalid"
 		| "cw-mixed"
+		| "batch"
 		| "delayed"
 		| "http-502"
 		| "connection-error";
@@ -70,6 +77,8 @@ interface MockReply {
 	readonly toolName?: string;
 	readonly mixedToolName?: string;
 	readonly mixedToolArguments?: Record<string, unknown>;
+	/** One assistant batch. Each call keeps the id Pi will execute. */
+	readonly calls?: readonly MockToolCall[];
 	readonly reasonType?: string;
 	readonly reason?: string;
 	/**
@@ -527,6 +536,38 @@ async function startMockServer(
 												]
 											: []),
 									],
+								},
+								finish_reason: null,
+							},
+						],
+					},
+					{
+						id,
+						model: "watchdog-e2e",
+						choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+					},
+				]);
+				return;
+			}
+			if (reply.kind === "batch") {
+				sendSse(response, [
+					{
+						id,
+						model: "watchdog-e2e",
+						choices: [
+							{
+								index: 0,
+								delta: {
+									content: reply.text ?? "",
+									tool_calls: (reply.calls ?? []).map((call, index) => ({
+										index,
+										id: call.id ?? `call-${requests.length}-${index}`,
+										type: "function",
+										function: {
+											name: call.name,
+											arguments: JSON.stringify(call.args ?? {}),
+										},
+									})),
 								},
 								finish_reason: null,
 							},
@@ -1431,8 +1472,50 @@ export default function (pi) {
 	}
 });
 
-test("packed ask-only admits one questionnaire and never executes the dependent tool in that run", {
-	timeout: 180_000,
+function toolResultRows(session: AgentSession): Array<{
+	readonly id: string;
+	readonly name: string;
+	readonly isError: boolean;
+}> {
+	const rows: Array<{ id: string; name: string; isError: boolean }> = [];
+	for (const entry of session.sessionManager.getBranch()) {
+		if (entry.type !== "message" || entry.message.role !== "toolResult")
+			continue;
+		rows.push({
+			id: entry.message.toolCallId,
+			name: entry.message.toolName,
+			isError: entry.message.isError === true,
+		});
+	}
+	return rows;
+}
+
+function assistantToolBatches(session: AgentSession): Array<{
+	readonly stopReason: string;
+	readonly calls: Array<{ readonly id: string; readonly name: string }>;
+}> {
+	const batches: Array<{
+		stopReason: string;
+		calls: Array<{ id: string; name: string }>;
+	}> = [];
+	for (const entry of session.sessionManager.getBranch()) {
+		if (entry.type !== "message" || entry.message.role !== "assistant")
+			continue;
+		const calls = entry.message.content.flatMap((block) =>
+			block.type === "toolCall" ? [{ id: block.id, name: block.name }] : [],
+		);
+		if (calls.length > 0)
+			batches.push({ stopReason: entry.message.stopReason, calls });
+	}
+	return batches;
+}
+
+function decisionCount(requests: readonly RequestRecord[]): number {
+	return requests.filter(isDecisionRequest).length;
+}
+
+test("packed ask-only admits the follow-up only after a matching questionnaire answer", {
+	timeout: 240_000,
 }, async (t) => {
 	const fixture = await makePackedFixture(t);
 	const extension = join(fixture.root, "ask-only-probe.mjs");
@@ -1443,16 +1526,25 @@ test("packed ask-only admits one questionnaire and never executes the dependent 
 		`
 import { appendFileSync } from "node:fs";
 export default function (pi) {
-  for (const name of ["ask_user_question", "test_publish"]) {
+  for (const name of ["ask_user_question", "test_publish", "test_local"]) {
     pi.registerTool({
       name, label: name, description: name,
       parameters: { type: "object", additionalProperties: true },
       async execute(_callId, args) {
         appendFileSync(${JSON.stringify(calls)}, name + "\\n");
+        if (name !== "ask_user_question") {
+          return { content: [{ type: "text", text: name + " done" }], details: {} };
+        }
         if (args.mode === "error") throw new Error("Test questionnaire failure");
         const cancelled = args.mode === "cancelled";
         const answer = args.mode === "approved" ? "Yes" : "No";
-        return { content: [{ type: "text", text: cancelled ? "Cancelled" : answer }], details: { cancelled, answers: cancelled ? [] : [{ question: "Publish now?", answer }] } };
+        return {
+          content: [{ type: "text", text: cancelled ? "Cancelled" : answer }],
+          details: {
+            cancelled,
+            answers: cancelled ? [] : [{ question: "Publish now?", answer }],
+          },
+        };
       },
     });
   }
@@ -1461,7 +1553,13 @@ export default function (pi) {
 	);
 	for (const mode of ["mixed", "approved", "declined", "cancelled", "error"]) {
 		const mixed = mode === "mixed";
+		const releases = mode === "approved" || mode === "declined";
+		const followUpTool = mode === "declined" ? "test_local" : "test_publish";
+		const sameRunCount = mixed ? 3 : releases ? 5 : 4;
 		await writeFile(calls, "");
+		const sameRunFollowUp: MockReply[] = mixed
+			? []
+			: [{ kind: "cw", toolName: followUpTool, args: {} }];
 		const { baseUrl, requests } = await startMockServer(t, [
 			{ kind: "text", text: "I need your approval before publishing." },
 			{
@@ -1480,11 +1578,13 @@ export default function (pi) {
 				mixedToolName: "test_publish",
 				mixedToolArguments: {},
 			},
-			...(mixed
-				? []
-				: [{ kind: "cw" as const, toolName: "test_publish", args: {} }]),
-			{ kind: "cw", toolName: "test_publish", args: {} },
-			{ kind: "text", text: "Ordinary work completed." },
+			...sameRunFollowUp,
+			...(releases
+				? [{ kind: "text" as const, text: "Ordinary work completed." }]
+				: [
+						{ kind: "cw" as const, toolName: "test_publish", args: {} },
+						{ kind: "text" as const, text: "Ordinary work completed." },
+					]),
 		]);
 		const { session } = await createSession(fixture, baseUrl, {
 			uiContext: createRpcUiContext(),
@@ -1493,26 +1593,332 @@ export default function (pi) {
 		try {
 			await session.prompt("Prepare the release; ask me before publishing.");
 			await waitFor(
-				() => requests.length >= (mixed ? 3 : 4),
-				45_000,
-				"owned questionnaire relay",
+				() => requests.length >= sameRunCount,
+				60_000,
+				`${mode} same-run requests`,
 			);
-			await waitForSessionIdle(session, 15_000, "owned relay settled");
-			assert.equal(
-				await readFile(calls, "utf8"),
-				mixed ? "" : "ask_user_question\n",
+			await waitForSessionIdle(session, 15_000, `${mode} same run settled`);
+			assert.equal(requests.length, sameRunCount, mode);
+			assert.equal(decisionCount(requests), 1, mode);
+			assert.equal(isDecisionRequest(requests[1]), true, mode);
+			assert.equal(isDecisionRequest(requests[2]), false, mode);
+			assert.match(
+				requestPromptText(requests[2] ?? { messages: [] }),
+				/evaluate it in this same run/,
 				mode,
 			);
-			await session.prompt(
-				"This is a new user turn; run the test_publish fixture now.",
+			assert.match(
+				requestPromptText(requests[2] ?? { messages: [] }),
+				/not blanket authorization/,
+				mode,
 			);
-			assert.equal(
-				await readFile(calls, "utf8"),
-				mixed ? "test_publish\n" : "ask_user_question\ntest_publish\n",
+			assert.match(
+				requestPromptText(requests[2] ?? { messages: [] }),
+				/before the user answers/,
+				mode,
 			);
+			const executed = await readFile(calls, "utf8");
+			if (mode === "approved") {
+				assert.equal(executed, "ask_user_question\ntest_publish\n", mode);
+				assert.equal(isDecisionRequest(requests[3]), false, mode);
+				assert.match(
+					JSON.stringify(requests[4]?.messages),
+					/test_publish done/,
+					mode,
+				);
+				const batch = assistantToolBatches(session).find((item) =>
+					item.calls.some((call) => call.name === "test_publish"),
+				);
+				assert.equal(batch?.stopReason, "toolUse", mode);
+				assert.deepEqual(
+					toolResultRows(session).filter((row) => row.name === "test_publish"),
+					[{ id: "call-4", name: "test_publish", isError: false }],
+					mode,
+				);
+			} else if (mode === "declined") {
+				assert.equal(executed, "ask_user_question\ntest_local\n", mode);
+				assert.equal(executed.includes("test_publish"), false, mode);
+				assert.equal(isDecisionRequest(requests[3]), false, mode);
+				assert.match(
+					JSON.stringify(requests[4]?.messages),
+					/test_local done/,
+					mode,
+				);
+				assert.deepEqual(
+					toolResultRows(session).filter((row) => row.name === "test_publish"),
+					[],
+					mode,
+				);
+				assert.deepEqual(
+					toolResultRows(session).filter((row) => row.name === "test_local"),
+					[{ id: "call-4", name: "test_local", isError: false }],
+					mode,
+				);
+			} else {
+				assert.equal(executed, mixed ? "" : "ask_user_question\n", mode);
+				assert.deepEqual(
+					toolResultRows(session).filter((row) => row.name === "test_publish"),
+					[],
+					mode,
+				);
+				await session.prompt(
+					"This is a new user turn; run the test_publish fixture now.",
+				);
+				assert.equal(
+					await readFile(calls, "utf8"),
+					mixed ? "test_publish\n" : "ask_user_question\ntest_publish\n",
+					mode,
+				);
+				assert.equal(decisionCount(requests), 1, mode);
+				assert.equal(
+					toolResultRows(session).filter((row) => row.name === "test_publish")
+						.length,
+					1,
+					mode,
+				);
+			}
 		} finally {
 			await shutdownSession(session);
 		}
+	}
+});
+
+test("packed review ask-only runs the pi-continuity follow-up in the original main run", {
+	timeout: 180_000,
+}, async (t) => {
+	const fixture = await makePackedFixture(t, {
+		withSemanticProbe: true,
+		watchdogConfig: { unlockReviewEnabled: true },
+	});
+	const extension = join(fixture.root, "slice-probe.mjs");
+	const calls = join(fixture.root, "slice-probe.log");
+	await writeFile(calls, "");
+	for (const name of [
+		"openspec-apply",
+		"openspec-verify",
+		"openspec-archive",
+	]) {
+		const dir = join(fixture.cwd, "skills", name);
+		await mkdir(dir, { recursive: true });
+		await writeFile(join(dir, "SKILL.md"), `# ${name}\nHarmless skill text.\n`);
+	}
+	await writeFile(
+		extension,
+		`
+import { appendFileSync } from "node:fs";
+export default function (pi) {
+  for (const name of ["ask_user_question", "todo"]) {
+    pi.registerTool({
+      name, label: name, description: name,
+      parameters: { type: "object", additionalProperties: true },
+      async execute(callId, args) {
+        appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ callId, name }) + "\\n");
+        if (name === "ask_user_question") {
+          const question = args?.questions?.[0]?.question ?? "";
+          return {
+            content: [{ type: "text", text: "Both slices" }],
+            details: {
+              cancelled: false,
+              answers: [{
+                questionIndex: 0,
+                question,
+                kind: "option",
+                answer: "Both slices",
+              }],
+            },
+          };
+        }
+        return {
+          content: [{ type: "text", text: "todo result " + callId }],
+          details: { callId },
+        };
+      },
+    });
+  }
+}
+`,
+	);
+	const question = "Which requested slices should I do now?";
+	const followUp: MockToolCall[] = [
+		{
+			id: "skill-read-1",
+			name: "read",
+			args: { path: "skills/openspec-apply/SKILL.md" },
+		},
+		{
+			id: "skill-read-2",
+			name: "read",
+			args: { path: "skills/openspec-verify/SKILL.md" },
+		},
+		{
+			id: "skill-read-3",
+			name: "read",
+			args: { path: "skills/openspec-archive/SKILL.md" },
+		},
+		{
+			id: "todo-update-1",
+			name: "todo",
+			args: { action: "update", id: 1, status: "doing" },
+		},
+	];
+	const { baseUrl, requests } = await startMockServer(t, [
+		{
+			kind: "text",
+			text: "I need your choice of slices before continuing; I will stop.",
+		},
+		{
+			kind: "cw",
+			action: "unlock",
+			reasonType: "WAIT_USER",
+			reason: "The slice choice is still needed.",
+		},
+		{
+			kind: "cw",
+			toolName: "ask_user_question",
+			args: {
+				questions: [
+					{
+						header: "Slices",
+						question,
+						multiSelect: false,
+						options: [
+							{ label: "Slice A", description: "Only the first slice." },
+							{ label: "Both slices", description: "Both requested slices." },
+						],
+					},
+				],
+			},
+		},
+		{ kind: "batch", text: "Starting both slices.", calls: followUp },
+		{ kind: "text", text: "Both slices started." },
+	]);
+	const symbol = Symbol.for("pi-llm-as-jev:service");
+	const original = Object.getOwnPropertyDescriptor(globalThis, symbol);
+	let judgeCalls = 0;
+	Object.defineProperty(globalThis, symbol, {
+		configurable: true,
+		value: {
+			version: 2,
+			judge: async () => {
+				judgeCalls += 1;
+				return {
+					stopReason: "stop",
+					backend: "llm",
+					model: "slice-review",
+					dropped: [],
+					answers: {
+						unlock_supported: {
+							type: "choice",
+							choice: "ask_only",
+							probabilities: { ask_only: 1 },
+							confidence: 1,
+						},
+					},
+				};
+			},
+		},
+	});
+	t.after(() => {
+		if (original === undefined) Reflect.deleteProperty(globalThis, symbol);
+		else Object.defineProperty(globalThis, symbol, original);
+	});
+	const { session } = await createSession(fixture, baseUrl, {
+		uiContext: createRpcUiContext(),
+		additionalExtensionPaths: [extension],
+	});
+	const trace: string[] = [];
+	const unsubscribe = session.subscribe((event) => {
+		if (event.type === "tool_execution_end")
+			trace.push(`result:${event.toolCallId}`);
+		if (event.type === "agent_end") trace.push("agent_end");
+	});
+	try {
+		await session.prompt(
+			"Prepare the two requested slices. Ask me which slices to do first.",
+		);
+		await waitFor(
+			() => requests.length >= 5,
+			60_000,
+			"pi-continuity follow-up delivered",
+		);
+		const expectedIds = followUp.map((call) => call.id ?? "");
+		const resultAt = (id: string) => trace.indexOf(`result:${id}`);
+		assert.ok(
+			expectedIds.every((id) => resultAt(id) >= 0),
+			`missing tool results in ${trace.join(",")}`,
+		);
+		const lastResult = Math.max(...expectedIds.map((id) => resultAt(id)));
+		const settledAt = trace.indexOf("agent_end", lastResult);
+		assert.ok(settledAt > lastResult, "results arrive before the run settles");
+		const logged = (await readFile(calls, "utf8"))
+			.trim()
+			.split("\n")
+			.filter(Boolean)
+			.map((line) => JSON.parse(line) as { callId: string; name: string });
+		const asked = logged.filter((row) => row.name === "ask_user_question");
+		assert.equal(asked.length, 1);
+		const askAt = trace.indexOf(`result:${asked[0]?.callId}`);
+		const firstFollowUp = Math.min(...expectedIds.map((id) => resultAt(id)));
+		assert.ok(askAt >= 0 && askAt < firstFollowUp);
+		assert.equal(
+			trace.slice(askAt + 1, firstFollowUp).includes("agent_end"),
+			false,
+			"follow-up stays in the questionnaire's run",
+		);
+		assert.equal(requests.length, 5);
+		assert.equal(decisionCount(requests), 1);
+		assert.equal(isDecisionRequest(requests[3]), false);
+		assert.equal(isDecisionRequest(requests[4]), false);
+		assert.ok(requests[3].receivedAt - requests[2].receivedAt < 8_000);
+		assert.ok(requests[4].receivedAt - requests[3].receivedAt < 8_000);
+		assert.match(
+			requestPromptText(requests[2]),
+			/evaluate it in this same run/,
+		);
+		assert.match(requestPromptText(requests[2]), /not blanket authorization/);
+		// Later turns keep the one handoff in history. A second continuation
+		// would add another user message, not merely repeat the first.
+		const continuations = (requests[4]?.messages ?? []).filter(
+			(message) =>
+				message.role === "user" &&
+				contentText(message).includes("Continue watchdog · continue ·"),
+		);
+		assert.equal(continuations.length, 1);
+		assert.equal(judgeCalls, 1);
+		const batch = assistantToolBatches(session).find((item) =>
+			item.calls.some((call) => call.id === "skill-read-1"),
+		);
+		assert.ok(batch, "the follow-up batch remains a tool-use reply");
+		assert.equal(batch.stopReason, "toolUse");
+		assert.deepEqual(
+			batch.calls.map((call) => [call.id, call.name]),
+			followUp.map((call) => [call.id, call.name]),
+		);
+		const results = toolResultRows(session);
+		for (const call of followUp) {
+			assert.deepEqual(
+				results.filter((row) => row.id === call.id),
+				[{ id: call.id, name: call.name, isError: false }],
+				call.id,
+			);
+		}
+		assert.deepEqual(
+			logged.filter((row) => row.name === "todo").map((row) => row.callId),
+			["todo-update-1"],
+		);
+		assert.match(
+			JSON.stringify(requests[4].messages),
+			/todo result todo-update-1/,
+		);
+		assert.match(JSON.stringify(requests[4].messages), /Harmless skill text/);
+		const hooks = await readProbeEnvelopes(fixture.probeOut ?? "");
+		assert.deepEqual(
+			hooks.map((hook) => hook.name),
+			["watchdog-continued"],
+		);
+	} finally {
+		unsubscribe();
+		await shutdownSession(session);
 	}
 });
 

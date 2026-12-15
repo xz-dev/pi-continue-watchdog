@@ -264,7 +264,7 @@ Suggested next step: ${event.reason}
 
 ${
 	askOnly
-		? "This handoff is only for the outstanding question. Do not re-ask an answered question. Wait for the actual answer and apply the user's existing scope and approval requirements."
+		? "This handoff is only for the outstanding question: ask it once with ask_user_question and do not act on it before the user answers. Do not re-ask an answered question. When the user's actual answer arrives, evaluate it in this same run under the user's current scope and existing permission and workflow rules. An answer, including a refusal, is not blanket authorization: respect a refusal or narrower scope, and it does not satisfy a separate approval or workflow invocation that is still required."
 		: `Continuation guidance:
 ${continuePrompt}
 
