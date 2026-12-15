@@ -135,3 +135,17 @@ theorem paused_status_preserves_lock_and_resume (locked : Bool) (reason resume :
 theorem uncommitted_proposal_has_no_status : haltStatus none = none := rfl
 
 end WatchdogFailureRecovery
+
+-- Executable examples illustrate the recovery offer, one receipt and halt status.
+-- They do not add assumptions.
+def main : IO Unit := do
+  let ledger : WatchdogFailureRecovery.Ledger := ⟨0, 2, 0, 0, none⟩
+  let ready : WatchdogFailureRecovery.Authority := ⟨true, true, false, false⟩
+  let offered := WatchdogFailureRecovery.offer ledger ready .privateExecution
+  let charged := WatchdogFailureRecovery.settle offered true true
+  let again := WatchdogFailureRecovery.settle charged true true
+  IO.println s!"Eligible failure reserves one recovery offer: {offered.pending == some .privateExecution}"
+  IO.println s!"A durable receipt charges the hard total once: charged={charged.total}, streak={charged.streak}, repeat={again.total}"
+  IO.println s!"No fourth offer: {WatchdogFailureRecovery.offer { charged with streak := 3 } ready .privateFormat == { charged with streak := 3 }}"
+  IO.println s!"Continued work has no second halt notice: {WatchdogFailureRecovery.haltStatus (some .continued) == none}"
+  IO.println s!"A live exact dependency suspends: {WatchdogFailureRecovery.resolveDependency .exactLive true == .suspend}"
