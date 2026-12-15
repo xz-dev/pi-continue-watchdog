@@ -2,7 +2,7 @@
 
 ### Requirement: Manual unlock cancels only the current watchdog-owned run
 
-When the user invokes `/unlock-continue-watchdog` or the configured unlock shortcut, the watchdog SHALL release its lock immediately and stop its own automation. It SHALL cancel pending private decisions, corrections, reviews, reconsideration, waits and unsent continuations for that cycle. It SHALL revoke the private child's result authority before cancelling that exact child through its own control handle. Manual unlock MUST NOT abort the Pi main session or cancel its tools. A continuation already handed to Pi is main work, regardless of its origin or whether Pi has reported its start. This boundary SHALL NOT expand the permissions of any handoff.
+When the user invokes `/unlock-continue-watchdog` or the configured unlock shortcut, the watchdog SHALL release its lock immediately and stop its own automation. It SHALL cancel pending private decisions, corrections, reviews, reconsideration, waits and unsent continuations for that cycle. It SHALL revoke the private child's result authority before cancelling that exact child through its own control handle. Manual unlock MUST NOT abort the Pi main session or cancel its tools.
 
 #### Scenario: Decision run is cancelled
 - **GIVEN** a private watchdog decision is active
@@ -44,6 +44,11 @@ When the user invokes `/unlock-continue-watchdog` or the configured unlock short
 #### Scenario: Late result after cancellation
 - **WHEN** a cancelled child's valid file becomes readable after an ordinary user run has started
 - **THEN** it cannot unlock, abort, clean up or charge attempts to the later run
+
+#### Scenario: Unlock does not expand handoff permissions
+- **GIVEN** a continuation already handed to Pi is main work, whatever its origin
+- **WHEN** the user unlocks before or during that run
+- **THEN** unlock does not authorize tools beyond that handoff's existing permission
 
 ### Requirement: Cancellation removes watchdog-owned abort residue
 

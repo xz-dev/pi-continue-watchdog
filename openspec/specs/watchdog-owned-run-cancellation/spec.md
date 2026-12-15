@@ -2,38 +2,58 @@
 
 ## Purpose
 
-Defines how a human unlock immediately stops a currently running watchdog-owned decision or continuation while preserving an uncorrelated current user run and removing cancellation residue.
+Defines how manual unlock stops watchdog automation without aborting Pi. It cancels the current private decision, review, wait, and any continuation not yet submitted. A continuation already handed to Pi remains main work: unlock does not abort it, cancel its tools, rewrite its messages, or relock when that same run starts, retries, or follows a tool. Uncorrelated user work and an explicit lock still start a fresh cycle. Legacy cancellation records keep their existing read-only treatment.
 
 ## Requirements
 
 ### Requirement: Manual unlock cancels only the current watchdog-owned run
-When a human invokes `/unlock-continue-watchdog` or the configured unlock shortcut while an exact owned private decision/correction is pending, the system SHALL unlock, revoke its file-result authority immediately, and cancel that child through its owned control handle.
-If the current main run is precisely correlated to an automated continuation, the system SHALL retain the existing unlock-and-abort behavior for that main run.
+When the user invokes `/unlock-continue-watchdog` or the configured unlock shortcut, the watchdog SHALL release its lock immediately and stop its own automation. It SHALL cancel pending private decisions, corrections, reviews, reconsideration, waits and unsent continuations for that cycle. It SHALL revoke the private child's result authority before cancelling that exact child through its own control handle. Manual unlock MUST NOT abort the Pi main session or cancel its tools.
 
 #### Scenario: Decision run is cancelled
-- **GIVEN** a private watchdog decision is active and correlated to its logical decision
-- **WHEN** the human invokes manual unlock
-- **THEN** the watchdog unlocks and cancels that child with no replacement model turn
+- **GIVEN** a private watchdog decision is active
+- **WHEN** the user invokes manual unlock
+- **THEN** the watchdog unlocks and cancels that child without a replacement model turn
 - **AND** its file can no longer submit a verdict
 
 #### Scenario: Automated continuation is cancelled
-- **GIVEN** an automated main-session continuation is active and correlated to its accepted continue exchange
-- **WHEN** the human invokes manual unlock
-- **THEN** the watchdog unlocks and aborts that continuation with no replacement model turn
+- **GIVEN** the watchdog has chosen to continue but has not submitted the continuation to Pi
+- **WHEN** the user unlocks before submission
+- **THEN** the watchdog cancels only the unsent continuation and never submits it
+
+#### Scenario: Pi has accepted a continuation but has not announced its start
+- **GIVEN** Pi has accepted a continuation from the watchdog
+- **WHEN** the user unlocks before Pi announces the start of that work
+- **THEN** the watchdog neither recalls nor resubmits it
+- **AND** starting that same work does not restore the lock
+
+#### Scenario: Automated continuation is streaming tool arguments
+- **GIVEN** Pi shows a tool preview in an automated continuation and the model is still sending arguments
+- **WHEN** the user unlocks and the model finishes a valid, permitted call
+- **THEN** Pi can execute the call once, display its actual result and continue the model response
+- **AND** unlock causes neither a stranded preview nor an early end to the stream
+
+#### Scenario: Unlock during tool execution
+- **GIVEN** a tool is running in an automated continuation
+- **WHEN** the user unlocks before the tool returns
+- **THEN** unlock does not cancel or restart the tool or prevent Pi from handling its success or failure
 
 #### Scenario: Ordinary user run is preserved
-- **GIVEN** the current main run was started directly by user work and is not correlated to a watchdog continuation
-- **WHEN** the human invokes manual unlock while an old private child is still settling
-- **THEN** normal manual-unlock behavior applies without aborting that main run
-- **AND** cancellation remains targeted at the old child
+- **GIVEN** user work has started while an old private child is still settling
+- **WHEN** the user invokes manual unlock
+- **THEN** cancellation targets only the private work and leaves the user run intact
 
 #### Scenario: Queued correction is cancelled
-- **WHEN** the human unlocks before the private runner starts an authorized correction
-- **THEN** that correction is not submitted and cannot cause a late verdict, invalid-response charge, or replacement turn
+- **WHEN** the user unlocks before the private runner starts an authorized correction
+- **THEN** that correction is not submitted and cannot cause a late verdict, invalid-response charge or replacement turn
 
 #### Scenario: Late result after cancellation
 - **WHEN** a cancelled child's valid file becomes readable after an ordinary user run has started
-- **THEN** it cannot unlock, abort, clean up, or charge attempts to the later run
+- **THEN** it cannot unlock, abort, clean up or charge attempts to the later run
+
+#### Scenario: Unlock does not expand handoff permissions
+- **GIVEN** a continuation already handed to Pi is main work, whatever its origin
+- **WHEN** the user unlocks before or during that run
+- **THEN** unlock does not authorize tools beyond that handoff's existing permission
 
 #### Scenario: It MUST NOT abort an ordinary user-started or uncorrelated main run...
 - **WHEN** this requirement applies
@@ -43,9 +63,7 @@ If the current main run is precisely correlated to an automated continuation, th
 - **THEN** Later writes, results, tool completions, review callbacks, or settlement callbacks from the cancelled operation SHALL NOT restart it or affect a later cycle.
 
 ### Requirement: Cancellation removes watchdog-owned abort residue
-After cancellation of a private decision, the system SHALL keep its partial output, internal tool results, correction messages, and abort presentation out of the main visible transcript and future main model-bound context.
-These records SHALL remain private from the start rather than being inserted into the main session for later removal.
-After manual unlock aborts a main-session watchdog-owned continuation, the existing exact-owned-run residue cleanup SHALL remain in effect.
+The system SHALL keep private decision output, internal tool results, corrections and abort notices out of the main transcript and future main requests from the outset. Manual unlock MUST NOT erase, replace or splice main assistant output, tool calls or results, or change the main run's actual stop reason or error. Cleanup SHALL NOT invoke the model or remove unrelated entries. Legacy internal cancellation records SHALL retain their existing read-only treatment.
 
 #### Scenario: Partial decision output leaves no residue
 - **GIVEN** a private decision has generated partial output or started writing its result
@@ -54,16 +72,15 @@ After manual unlock aborts a main-session watchdog-owned continuation, the exist
 - **AND** no main cleanup model turn is sent
 
 #### Scenario: Partial continuation output leaves no residue
-- **GIVEN** a correlated main-session automated continuation has streamed partial assistant output
-- **WHEN** manual unlock aborts that continuation
-- **THEN** its existing full owned-residue cleanup removes the partial assistant and abort presentation
-- **AND** the partial content is absent from later model-bound context
+- **GIVEN** a main continuation has produced text and a tool result
+- **WHEN** the user unlocks while the model is still responding
+- **THEN** unlock leaves no cancellation residue: no abort notice, synthetic stop or empty replacement message
+- **AND** Pi retains the text, call, result and subsequent output under its normal history and context rules
 
 #### Scenario: Unrelated entries are preserved
-- **GIVEN** other plugin or user entries appear while a private child is pending or near a cancelled continuation
+- **GIVEN** other plugin or user entries appear while a private child is pending
 - **WHEN** cancellation cleanup completes
-- **THEN** only entries proven to belong to the exact owned continuation are eligible for main-session removal
-- **AND** unrelated entries remain unchanged
+- **THEN** those entries remain unchanged
 
 #### Scenario: Cleanup MUST NOT remove unrelated messages or entries and SHALL NOT...
 - **WHEN** this requirement applies
@@ -73,40 +90,42 @@ After manual unlock aborts a main-session watchdog-owned continuation, the exist
 - **THEN** Legacy internal records SHALL remain eligible only for their existing read-only projections.
 
 ### Requirement: Unlock remains terminal for the cancelled watchdog cycle
-Manual cancellation SHALL leave the watchdog unlocked, suppress abort-outcome handling for that exact internal operation, and SHALL NOT let child or main abort lifecycle callbacks produce another unlock notification or rearm the cancelled cycle. Each explicit human unlock invocation SHALL retain its normal command or shortcut output semantics. Cancellation SHALL revoke the operation's retry, reconsideration, result-file, and publication authority before awaiting child shutdown.
+
+Manual unlock SHALL revoke the cycle's retry, reconsideration, result-file, scheduling and publication authority before awaiting private shutdown. Each explicit invocation SHALL retain its normal human confirmation. Neither late callbacks nor the preserved run's tool follow-ups, retries or settlement SHALL rearm that cycle, duplicate the unlock, publish a stale outcome or schedule another inquiry. New user work and explicit locking SHALL retain their existing ability to start a fresh cycle.
 
 #### Scenario: Abort settle does not unlock twice
-- **GIVEN** manual unlock has cancelled a private child or aborted an owned main continuation
-- **WHEN** that exact operation reaches its aborted terminal lifecycle
-- **THEN** the abort is consumed as internal cancellation
-- **AND** no additional abort-driven unlock notification is emitted and the watchdog remains unlocked
+- **GIVEN** manual unlock has cancelled a private child
+- **WHEN** that child reports its abort and a pending review returns late
+- **THEN** the watchdog remains unlocked without another notice, decision, continuation or budget charge
+
+#### Scenario: Main work finishes after unlock
+- **GIVEN** the user unlocked during the last budgeted continuation and no new work has started
+- **WHEN** Pi completes the tool follow-up and stays idle beyond the normal inquiry delay
+- **THEN** the watchdog stays unlocked without a new inquiry, continuation, exhaustion notice or completion hook from that cycle
 
 #### Scenario: Repeated unlock does not retarget a later run
-- **GIVEN** cancellation of a watchdog-owned operation is already pending or complete
-- **WHEN** manual unlock is invoked again or a later ordinary run starts
-- **THEN** the old identity or result-file path is not reused to abort or clean the later run
-- **AND** each explicit unlock still produces only its normal manual-unlock output
+- **GIVEN** the user unlocks twice while private cancellation is pending
+- **WHEN** a new user request begins and the old operation settles
+- **THEN** the new request starts its normal lock cycle unaffected by the old operation
+- **AND** each explicit unlock has produced only its normal confirmation
 
 ### Requirement: Queued-message behavior remains host-owned
 
-Manual cancellation SHALL NOT inspect, copy, replay, or clear Pi's private steering or follow-up queues. The extension MUST NOT promise delivery, preservation, or automatic resumption of messages that Pi itself consumes or discards as part of abort processing.
+Manual unlock SHALL NOT abort the main session to manage queued work. The watchdog MUST NOT inspect, copy, clear, recall or replay Pi's private steering or follow-up queues. Pi retains control of delivery; unlock SHALL NOT promise resumption of input that Pi itself discards.
 
 #### Scenario: Cancellation does not implement a private queue replay
-- **GIVEN** Pi has queued input while a watchdog-owned run is active
-- **WHEN** manual unlock cancels that run
-- **THEN** the extension performs no private queue access or message re-send
-- **AND** any later queued-message behavior follows Pi's public abort semantics
+- **GIVEN** Pi has queued input during an automated continuation
+- **WHEN** the user unlocks the watchdog
+- **THEN** the watchdog leaves the queue alone and sends no replacement input
+- **AND** Pi handles the input under its normal delivery rules
 
 ### Requirement: Cancellation has bounded side-effect guarantees
-The system SHALL request cancellation through public Pi session/extension controls and the exact private child's owned handle.
-It SHALL stop further watchdog-owned progress once cancellation is observed.
-It MUST NOT claim to roll back completed tool side effects or terminate detached/background work that no longer obeys its cancellation signal.
+The watchdog SHALL stop further private progress using only its own operation handles and public Pi controls for that private work. It MUST NOT claim to roll back completed side effects or terminate detached work. A cancelled child's admitted file write SHALL be drained or permanently quarantined before cleanup or reuse of the path. Its result authority SHALL already be revoked during that wait.
 
 #### Scenario: Completed side effect is not represented as rolled back
-- **GIVEN** an owned main continuation completed a tool side effect before manual cancellation
-- **WHEN** cancellation settles
-- **THEN** the watchdog does not claim that completed side effect was reverted
-- **AND** transcript cleanup remains limited to watchdog-owned cancellation residue
+- **GIVEN** a main continuation completed a tool side effect before manual unlock
+- **WHEN** the user unlocks
+- **THEN** the watchdog leaves the result intact and does not claim to revert the side effect
 
 #### Scenario: A result write settles after cancellation
 - **WHEN** a cancelled private child's already-started write completes late
@@ -207,13 +226,19 @@ Notice suppression for one operation MUST NOT affect another after a new run, ow
 
 ### Requirement: Manual unlock and existing controls remain unchanged
 
-The new native-abort presentation behavior SHALL NOT change Esc dispatch, Pi's double-Esc action, the configured unlock shortcut, or `/unlock-continue-watchdog`. Manual unlock SHALL retain the existing ownership-aware cancellation and full owned-residue cleanup requirements, even though native abort only gains notice suppression.
+The system SHALL keep the configured shortcut, slash command, Pi's native interrupt binding and double-Esc action distinct from abort presentation. Manual unlock SHALL stop watchdog automation only. It MUST NOT simulate a native interrupt, suppress a later genuine abort outcome or produce a second unlock notice when Pi stops. Existing native interrupt and private idle-interrupt handling SHALL remain in effect.
 
 #### Scenario: Alt+U retains existing manual cleanup
-- **GIVEN** a correlated watchdog-owned run is active and the configured unlock shortcut is Alt+U
+- **GIVEN** a private watchdog decision is active and Alt+U is the configured unlock shortcut
 - **WHEN** the user presses Alt+U
-- **THEN** the existing manual unlock, owned-run cancellation, residue cleanup, and notification behavior remains unchanged
-- **AND** the native-abort presentation path does not introduce a second unlock notification
+- **THEN** the watchdog cleans up its private operation and confirms the unlock once
+- **AND** cleanup neither interrupts Pi's main session nor changes its transcript of main work
+
+#### Scenario: Native interrupt after manual unlock
+- **GIVEN** Alt+U has unlocked the watchdog while Pi continues a main run
+- **WHEN** the user then interrupts the main run through Pi
+- **THEN** Pi handles the real abort with its existing presentation rules and the outcome remains aborted
+- **AND** the watchdog does not issue another unlock or restart automation
 
 ### Requirement: Idle interrupt cancels a pending private decision
 
