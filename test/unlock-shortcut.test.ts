@@ -20,7 +20,9 @@ type ShortcutHandler = (ctx: ExtensionCommandContext) => Promise<void> | void;
 
 interface ShortcutHarness {
 	readonly shortcuts: Map<string, ShortcutHandler>;
+	readonly shortcutDescriptions: Map<string, string>;
 	readonly commands: Map<string, ShortcutHandler>;
+	readonly commandDescriptions: Map<string, string>;
 	readonly notifications: string[];
 	readonly entries: Array<{ customType: string; data: unknown }>;
 	readonly handlers: Map<string, LifecycleHandler[]>;
@@ -37,7 +39,9 @@ function createHarness(
 	const hub = createObservableAgentHub();
 	const handlers = new Map<string, LifecycleHandler[]>();
 	const shortcuts = new Map<string, ShortcutHandler>();
+	const shortcutDescriptions = new Map<string, string>();
 	const commands = new Map<string, ShortcutHandler>();
+	const commandDescriptions = new Map<string, string>();
 	const notifications: string[] = [];
 	const entries: Array<{ customType: string; data: unknown }> = [];
 	let aborts = 0;
@@ -63,22 +67,30 @@ function createHarness(
 		registerMessageRenderer(): void {},
 		registerCommand(
 			name: string,
-			{
-				handler,
-			}: {
+			command: {
+				readonly description?: string;
 				readonly handler: (
 					args: string,
 					ctx: ExtensionCommandContext,
 				) => Promise<void> | void;
 			},
 		): void {
-			commands.set(name, (ctx) => handler("", ctx));
+			commands.set(name, (ctx) => command.handler("", ctx));
+			if (command.description !== undefined) {
+				commandDescriptions.set(name, command.description);
+			}
 		},
 		registerShortcut(
 			key: string,
-			{ handler }: { readonly handler: ShortcutHandler },
+			shortcut: {
+				readonly description?: string;
+				readonly handler: ShortcutHandler;
+			},
 		): void {
-			shortcuts.set(key, handler);
+			shortcuts.set(key, shortcut.handler);
+			if (shortcut.description !== undefined) {
+				shortcutDescriptions.set(key, shortcut.description);
+			}
 		},
 		appendEntry(customType: string, data: unknown): void {
 			entries.push({ customType, data });
@@ -113,7 +125,9 @@ function createHarness(
 
 	return {
 		shortcuts,
+		shortcutDescriptions,
 		commands,
+		commandDescriptions,
 		notifications,
 		entries,
 		handlers,
@@ -132,6 +146,14 @@ test("unlock shortcut registers from the effective config with a discoverable de
 	const harness = createHarness("alt+u", { locked: true });
 	await startSession(harness);
 	assert.deepEqual([...harness.shortcuts.keys()], ["alt+u"]);
+	assert.equal(
+		harness.shortcutDescriptions.get("alt+u"),
+		"Stop watchdog automation without interrupting Pi",
+	);
+	assert.equal(
+		harness.commandDescriptions.get("unlock-continue-watchdog"),
+		"Stop watchdog automation and unlock without interrupting Pi (optional reason).",
+	);
 });
 
 test("a custom configured key is the key that gets registered", async () => {
@@ -192,6 +214,7 @@ test("shortcut and slash command share ownership-aware cancellation while ordina
 				? harness.shortcuts.get("alt+u")
 				: harness.commands.get("unlock-continue-watchdog");
 		assert.ok(invoke);
+		await harness.fire("agent_start");
 		await invoke(harness.ctx as unknown as ExtensionCommandContext);
 		assert.equal(harness.controller.snapshot.locked, false);
 		assert.equal(harness.aborts(), 0);

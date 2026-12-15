@@ -2400,7 +2400,7 @@ for (const action of ["continue", "callback"] as const) {
 	});
 }
 
-test("manual unlock still aborts ordinary main continuation after private review completes", async () => {
+test("manual unlock preserves the main continuation after private review completes", async () => {
 	const harness = createHarness({
 		reviewResult: async () => reviewResult("challenged"),
 	});
@@ -2432,7 +2432,7 @@ test("manual unlock still aborts ordinary main continuation after private review
 		},
 	});
 	await harness.unlock();
-	assert.equal(harness.parentAborts, 1);
+	assert.equal(harness.parentAborts, 0);
 	assert.equal(harness.controller.snapshot.locked, false);
 	assert.equal(harness.reviewCalls.length, 1);
 });

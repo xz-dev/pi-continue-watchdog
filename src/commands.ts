@@ -38,7 +38,7 @@ export const MANUAL_LOCK_ENTRY_TYPE = "pi-continue-watchdog:manual-lock";
 
 export const LOCK_COMMAND_DESCRIPTION = "Lock the continue watchdog.";
 export const UNLOCK_COMMAND_DESCRIPTION =
-	"Unlock the continue watchdog (optional reason).";
+	"Stop watchdog automation and unlock without interrupting Pi (optional reason).";
 export const STATUS_COMMAND_DESCRIPTION =
 	"Show why the continue watchdog is waiting.";
 

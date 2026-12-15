@@ -46,7 +46,6 @@ import {
 } from "./config.js";
 import { type LoadedConfig, loadRuntimeConfig } from "./config-loader.js";
 import {
-	CANCELLED_WATCHDOG_RUN_ERROR,
 	CONTINUATION_MESSAGE_TYPE,
 	createDecisionFoldMessage,
 	DECISION_FOLD_MESSAGE_TYPE,
@@ -557,8 +556,17 @@ export interface DecisionRuntime {
 	 * lock/unlock transition so a later settle cannot continue stale work.
 	 */
 	clearOperationalPendingWork(): void;
-	/** Cancel only an exact watchdog-owned run during a human unlock. */
+	/**
+	 * Stop private and unsent watchdog work for a human unlock. A continuation
+	 * already handed to Pi keeps running, and that same run does not relock.
+	 */
 	handleManualUnlock(ctx: RuntimeContext, claim: HubMainClaim): void;
+	/**
+	 * True when manual unlock already released the preserved continuation that
+	 * this claim handed to Pi. A later native abort of that run stays aborted
+	 * and must not record a second unlock.
+	 */
+	manualUnlockReleasedRun(claim: HubMainClaim): boolean;
 	/** Retain terminal-error unlock intent; publication waits for aggregate idle. */
 	retainErrorUnlock(claim: HubMainClaim): void;
 	/**
@@ -834,10 +842,20 @@ export function createDecisionRuntime(
 	} | null = null;
 	let decisionAssistantToSplice: CancellationTarget | null = null;
 	let watchdogOwnedRun: WatchdogOwnedRun | null = null;
+	/**
+	 * Claim, exchange and cycle of a continuation already submitted to Pi when
+	 * the user unlocks. This is not a global "skip next start" flag: agent_start
+	 * defers locking only while this identity is live, and the first meaningful
+	 * message either keeps the preserved run unlocked or applies a normal lock.
+	 */
+	let preservedHandoff: {
+		readonly claim: HubMainClaim;
+		readonly exchangeId: string;
+		readonly cycleId: number;
+	} | null = null;
 	let relayedAsk:
 		| (Pick<AskRelay, "sessionId" | "userEntryId"> & { replyIds: Set<string> })
 		| undefined;
-	let manualCancellation: CancellationTarget | null = null;
 	let pendingFinalization: PendingFinalization | null = null;
 	type ManagedWait = {
 		claim: HubMainClaim;
@@ -1415,10 +1433,8 @@ export function createDecisionRuntime(
 		}
 		activeDecision = null;
 		selfDecisionRun = { kind: "none" };
-		if (manualCancellation === null) {
-			suppressDecisionAbort = false;
-			decisionAssistantToSplice = null;
-		}
+		suppressDecisionAbort = false;
+		decisionAssistantToSplice = null;
 		capturedDecisionResponse = null;
 		pendingFinalization = null;
 		pendingContinuationPublication = null;
@@ -1965,51 +1981,52 @@ export function createDecisionRuntime(
 		retireManagedWait(wait);
 	};
 
+	const sameClaim = (left: HubMainClaim, right: HubMainClaim): boolean =>
+		left.attachmentId === right.attachmentId &&
+		left.generation === right.generation;
+
+	const preservedHandoffLive = (claim?: HubMainClaim | null): boolean =>
+		preservedHandoff !== null &&
+		owns(preservedHandoff.claim) &&
+		(claim == null || sameClaim(preservedHandoff.claim, claim));
+
+	const retirePreservedHandoff = (): void => {
+		preservedHandoff = null;
+	};
+
+	/** The same fresh silent lock agent_start uses for unrelated work. */
+	const ensureFreshLock = (claim: HubMainClaim): void => {
+		const controller = currentController(claim);
+		if (controller === null || !owns(claim)) return;
+		const transition = controller.ensureLocked();
+		if (!transition.applied) return;
+		clearOperationalPendingWork();
+		applyTransition(transition, undefined, {
+			suppressNotify: true,
+			claim,
+		});
+	};
+
+	const manualUnlockReleasedRun = (claim: HubMainClaim): boolean =>
+		preservedHandoffLive(claim);
+
 	const handleManualUnlock = (
-		ctx: RuntimeContext,
+		_ctx: RuntimeContext,
 		claim: HubMainClaim,
 	): void => {
 		if (!owns(claim)) return;
-		let target: CancellationTarget | null = null;
-		const active = activeDecision;
-		if (active?.privateRun !== undefined) {
-			clearOperationalPendingWork();
-			return;
-		}
-		if (active?.submitted && owns(active.claim)) {
-			target = {
-				kind: "decision",
-				claim: active.claim,
-				exchangeId: active.exchangeId,
-				cycleId: active.protocol.currentCycleId,
+		// Remember a continuation Pi has already accepted. Do not abort it, do
+		// not mark it cancelled, and do not drop the identity ask-only and
+		// native-abort quieting still need.
+		const owned = watchdogOwnedRun;
+		if (owned !== null && owns(owned.claim) && sameClaim(owned.claim, claim)) {
+			preservedHandoff = {
+				claim: owned.claim,
+				exchangeId: owned.exchangeId,
+				cycleId: owned.cycleId,
 			};
-			active.invalidated = true;
-			retainInquiryCleanup(active, "preempted");
-			activeDecision = null;
-		} else if (
-			watchdogOwnedRun?.phase === "running" &&
-			!watchdogOwnedRun.cancelRequested &&
-			owns(watchdogOwnedRun.claim)
-		) {
-			target = {
-				kind: "continuation",
-				claim: watchdogOwnedRun.claim,
-				exchangeId: watchdogOwnedRun.exchangeId,
-				cycleId: watchdogOwnedRun.cycleId,
-			};
-			watchdogOwnedRun.cancelRequested = true;
 		}
 		clearOperationalPendingWork();
-		if (target === null || !owns(target.claim)) return;
-		manualCancellation = target;
-		decisionAssistantToSplice = target;
-		suppressDecisionAbort = true;
-		try {
-			ctx.abort();
-		} catch {
-			// The correlated cancellation target remains authoritative for cleanup.
-		}
-		retryInquiryCleanup();
 	};
 
 	/**
@@ -3508,6 +3525,7 @@ export function createDecisionRuntime(
 		const claim = getMainClaim();
 		const controller = currentController(claim);
 		if (claim === null || controller === null || !owns(claim)) return;
+		retirePreservedHandoff();
 
 		const before = controller.snapshot;
 		const interrupted =
@@ -3723,7 +3741,7 @@ export function createDecisionRuntime(
 		options.controllerHolder.controller?.unlock();
 		clearOperationalPendingWork();
 		watchdogOwnedRun = null;
-		manualCancellation = null;
+		retirePreservedHandoff();
 		decisionAssistantToSplice = null;
 		suppressDecisionAbort = false;
 		options.controllerHolder.controller = null;
@@ -4383,6 +4401,12 @@ export function createDecisionRuntime(
 				refund();
 				finalBudgetWork = null;
 				pendingContinuationPublication = null;
+				if (
+					preservedHandoff?.exchangeId === pending.active.exchangeId &&
+					preservedHandoff.cycleId === pending.cycleId
+				) {
+					retirePreservedHandoff();
+				}
 				watchdogOwnedRun = null;
 				pending.active.invalidated = true;
 				finishPrivateProgress(pending.active);
@@ -4988,24 +5012,6 @@ export function createDecisionRuntime(
 				),
 			};
 		}
-		const cancellation = manualCancellation;
-		if (
-			cancellation !== null &&
-			event.message.role === "assistant" &&
-			isAbortedAssistant(event.message)
-		) {
-			return {
-				message: neutralizeDecisionAssistant(
-					{
-						...event.message,
-						stopReason: "stop" as const,
-						errorMessage: CANCELLED_WATCHDOG_RUN_ERROR,
-					},
-					cancellation.exchangeId,
-					cancellation.cycleId,
-				),
-			};
-		}
 		// Suppress the aborted assistant of a watchdog decision preempted by user
 		// input so the TUI does not show `Operation aborted` for the internal run.
 		// The TUI renders abort text from `stopReason`, so neutralize both fields;
@@ -5386,6 +5392,28 @@ export function createDecisionRuntime(
 			}
 			if (matches) return;
 		}
+		const handoff = preservedHandoff;
+		if (handoff !== null && !preservedHandoffLive(handoff.claim)) {
+			retirePreservedHandoff();
+		} else if (handoff !== null && isForeignInput) {
+			// A redelivered continuation fold is still the preserved run. Any other
+			// user or custom input is new work and takes the normal lock.
+			const handoffFold =
+				message?.role === "custom" &&
+				message.customType === DECISION_FOLD_MESSAGE_TYPE
+					? parseDecisionFoldDetails(message.details)
+					: undefined;
+			const matchesPreserved =
+				handoffFold?.inquiryId === handoff.exchangeId &&
+				handoffFold.attempt === handoff.cycleId &&
+				handoffFold.watchdogOutcome === "continue" &&
+				handoffFold.replacement?.customType === CONTINUATION_MESSAGE_TYPE;
+			if (!matchesPreserved) {
+				const claim = handoff.claim;
+				retirePreservedHandoff();
+				ensureFreshLock(claim);
+			}
+		}
 		const active = activeDecision;
 		if (active === null || active.invalidated || !owns(active.claim)) return;
 		const isCurrentDecision = active.inquiry.matchesPrompt(message);
@@ -5583,6 +5611,7 @@ export function createDecisionRuntime(
 			clearStateStatus();
 			++lifecycleGeneration;
 			localActivityGeneration += 1;
+			retirePreservedHandoff();
 			sessionContext = ctx;
 			bindActivity(ctx);
 			localAiBusy = probePiAgentState(ctx).busy;
@@ -5656,6 +5685,7 @@ export function createDecisionRuntime(
 			const previous = activeDecision;
 			const wasLocked = controller.snapshot.locked;
 			localActivityGeneration += 1;
+			retirePreservedHandoff();
 			clearOperationalPendingWork();
 			const transition = controller.unlock();
 			applyTransition(transition, ctx, { claim, suppressNotify: true });
@@ -5752,16 +5782,24 @@ export function createDecisionRuntime(
 					finishPrivateProgress(callbackDecision);
 			}
 			if (claim !== null && controller !== null) {
-				const transition = controller.ensureLocked();
-				if (transition.applied) {
-					// Fresh silent lock: controller first, then operational cleanup.
-					clearOperationalPendingWork();
-					applyTransition(transition, undefined, {
-						suppressNotify: true,
-						claim,
-					});
+				const handoff = preservedHandoff;
+				const handoffLive = preservedHandoffLive(claim);
+				if (handoff !== null && !handoffLive) retirePreservedHandoff();
+				if (!handoffLive) {
+					const transition = controller.ensureLocked();
+					if (transition.applied) {
+						// Fresh silent lock: controller first, then operational cleanup.
+						clearOperationalPendingWork();
+						applyTransition(transition, undefined, {
+							suppressNotify: true,
+							claim,
+						});
+					}
+					// Already locked: preserve cycle/decision; do not clear active work.
 				}
-				// Already locked: preserve cycle/decision; do not clear active work.
+				// A preserved handoff stays unlocked until message_start identifies
+				// the run. A matching continuation, retry or tool follow-up does not
+				// reacquire the lock; foreign input applies ensureLocked then.
 			}
 		});
 
@@ -5918,14 +5956,9 @@ export function createDecisionRuntime(
 			retryInquiryCleanup();
 			confirmContinuationPublication(true);
 			watchdogOwnedRun = null;
-			// manualCancellation belongs to the run whose abort produced this
-			// authoritative settle. Foreign input may already have cleared active
-			// ownership, so retirement cannot depend on watchdogOwnedRun still being
-			// present. The independent splice target remains until presentation cleanup.
-			if (manualCancellation !== null) {
-				manualCancellation = null;
-				suppressDecisionAbort = false;
-			}
+			// Settlement ends the preserved handoff. The abort gate, registered
+			// first, has already observed it and skipped a duplicate unlock.
+			retirePreservedHandoff();
 			const privateFinalization =
 				pendingFinalization?.active.privateRun?.completed === true &&
 				currentConsumedDecision() === pendingFinalization.active;
@@ -6012,7 +6045,7 @@ export function createDecisionRuntime(
 		localActivityGeneration += 1;
 		quarantinedDecision = null;
 		watchdogOwnedRun = null;
-		manualCancellation = null;
+		retirePreservedHandoff();
 		decisionAssistantToSplice = null;
 		suppressDecisionAbort = false;
 		graceCoordinator.dispose();
@@ -6052,6 +6085,7 @@ export function createDecisionRuntime(
 		isCurrentMainClaim: (claim) => options.hub.isCurrentMain(claim),
 		clearOperationalPendingWork,
 		handleManualUnlock,
+		manualUnlockReleasedRun,
 		retainErrorUnlock(claim): void {
 			if (!owns(claim) || currentController(claim)?.snapshot.locked !== false)
 				return;

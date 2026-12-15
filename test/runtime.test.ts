@@ -231,7 +231,7 @@ interface Harness {
 	answerRaw(args: unknown): DriverReply;
 	respondPrivate(reply: DriverReply): Promise<void>;
 	endMainMessage(message: unknown): Promise<unknown>;
-	blockToolCall(): Promise<unknown>;
+	blockToolCall(toolName?: string, toolCallId?: string): Promise<unknown>;
 	unlock(): Promise<void>;
 }
 
@@ -686,6 +686,7 @@ function createHarness(options?: {
 			clearOperationalPendingWork: runtime.clearOperationalPendingWork,
 			retainErrorUnlock: runtime.retainErrorUnlock,
 			consumeDecisionAbortSuppression: runtime.consumeDecisionAbortSuppression,
+			manualUnlockReleasedRun: runtime.manualUnlockReleasedRun,
 			applyEffect: runtime.applyEffect,
 		});
 	}
@@ -817,14 +818,14 @@ function createHarness(options?: {
 		}
 		return result;
 	};
-	harness.blockToolCall = async () => {
+	harness.blockToolCall = async (toolName = "bash", toolCallId = "bash-1") => {
 		let result: unknown;
 		for (const handler of handlers.get("tool_call") ?? []) {
 			result = await handler(
 				{
 					type: "tool_call",
-					toolCallId: "bash-1",
-					toolName: "bash",
+					toolCallId,
+					toolName,
 					input: { command: "true" },
 				} as never,
 				ctx,
@@ -4416,7 +4417,7 @@ test("manual unlock aborts exact private child without aborting parent", async (
 	);
 });
 
-test("manual unlock aborts an exact active automated continuation but preserves ordinary runs", async () => {
+test("manual unlock preserves an active continuation and an ordinary run", async () => {
 	const continuation = createHarness({ spliceBehavior: "success" });
 	await startIdle(continuation);
 	await startAcceptedContinuation(continuation);
@@ -4425,28 +4426,30 @@ test("manual unlock aborts an exact active automated continuation but preserves 
 	await continuation.unlock();
 
 	assert.equal(continuation.controller.snapshot.locked, false);
-	assert.equal(continuation.aborts, 1);
+	assert.equal(continuation.aborts, 0);
 	assert.equal(continuation.triggeredTurns, turnsBefore);
-	const aborted = assistant([text("partial continuation output")], "aborted");
-	const replacement = (await continuation.endMainMessage(
-		aborted,
-	)) as DecisionMessageReplacement;
-	assert.deepEqual(replacement.message.content, []);
-	assert.equal(replacement.message.stopReason, "stop");
-	assert.equal(
-		replacement.message.errorMessage,
-		"pi-continue-watchdog:cancelled",
+	const running = assistant(
+		[
+			text("partial continuation output"),
+			{
+				type: "toolCall",
+				id: "read-1",
+				name: "read",
+				arguments: { path: "notes.md" },
+			},
+		],
+		"toolUse",
 	);
-	const persisted = continuation.branch.at(-1);
-	assert.ok(persisted?.type === "message");
-	(persisted as { message: unknown }).message = replacement.message;
-	assert.equal(continuation.runtime.consumeDecisionAbortSuppression(), true);
+	assert.equal(await continuation.endMainMessage(running), undefined);
+	assert.equal(await continuation.blockToolCall(), undefined);
+	assert.equal(continuation.runtime.consumeDecisionAbortSuppression(), false);
+	assert.deepEqual(continuation.spliceAttempts, []);
 	continuation.streaming = false;
 	await settleOnly(continuation);
-	assert.deepEqual(continuation.spliceAttempts, [persisted.id]);
+	assert.equal(continuation.controller.snapshot.locked, false);
 	assert.equal(
-		continuation.branch.some((entry) => entry.id === persisted.id),
-		false,
+		continuation.branch.some((entry) => entry.type === "message"),
+		true,
 	);
 
 	const ordinary = createHarness();
@@ -4460,13 +4463,275 @@ test("manual unlock aborts an exact active automated continuation but preserves 
 	assert.equal(ordinary.aborts, 0);
 });
 
+test("manual unlock before continuation send never dispatches it", async () => {
+	const fence = createFenceHarness();
+	const harness = createHarness({ processDomain: fence.domain });
+	await startIdle(harness);
+	await harness.openDecision();
+	fence.deferConfirm();
+	harness.privateDriver.respond(harness.answerContinue());
+	await waitFor(() => fence.pendingConfirmCount() === 1, "finalization fence");
+	fence.resolvePendingConfirm(true);
+	await waitFor(
+		() => fence.pendingConfirmCount() === 1,
+		"acceptance fence before send",
+	);
+	await harness.unlock();
+	assert.equal(harness.aborts, 0);
+	assert.equal(harness.controller.snapshot.locked, false);
+	fence.resolvePendingConfirm(true);
+	await settlePrivateDecision(harness.privateDriver);
+	assert.equal(
+		harness.sent.some(
+			(entry) =>
+				parseDecisionFoldDetails(entry.message.details)?.watchdogOutcome ===
+				"continue",
+		),
+		false,
+	);
+	assert.equal(harness.triggeredTurns, 0);
+	assert.equal(harness.controller.snapshot.primaryAttempt, 0);
+});
+
+test("manual unlock after submission does not relock that run's start, retry, or follow-up", async () => {
+	const harness = createHarness();
+	await startIdle(harness);
+	await harness.openDecision();
+	await settleResponse(harness, harness.answerContinue());
+	const fold = harness.sent.at(-1);
+	assert.equal(fold?.message.customType, DECISION_FOLD_MESSAGE_TYPE);
+	const turns = harness.triggeredTurns;
+	assert.ok(turns > 0);
+	await harness.unlock();
+	assert.equal(harness.aborts, 0);
+	assert.equal(harness.controller.snapshot.locked, false);
+	assert.equal(harness.triggeredTurns, turns, "unlock does not resubmit");
+	harness.streaming = true;
+	await harness.fire("agent_start", { type: "agent_start" });
+	assert.equal(harness.controller.snapshot.locked, false);
+	await harness.fire("message_start", {
+		type: "message_start",
+		message: { role: "custom", ...fold?.message, timestamp: 1 },
+	});
+	assert.equal(harness.controller.snapshot.locked, false);
+	await harness.fire("agent_start", { type: "agent_start" });
+	await harness.fire("message_start", {
+		type: "message_start",
+		message: {
+			role: "assistant",
+			content: [text("retrying the same continuation")],
+			timestamp: 2,
+		},
+	});
+	assert.equal(harness.controller.snapshot.locked, false);
+	await harness.fire("message_start", {
+		type: "message_start",
+		message: {
+			role: "toolResult",
+			toolName: "read",
+			toolCallId: "read-1",
+			content: [text("notes")],
+			timestamp: 3,
+		},
+	});
+	assert.equal(harness.controller.snapshot.locked, false);
+});
+
+test("unrelated work and an explicit lock still start a fresh cycle after unlock", async () => {
+	const unrelated = createHarness();
+	await startIdle(unrelated);
+	await startAcceptedContinuation(unrelated);
+	await unrelated.unlock();
+	assert.equal(unrelated.controller.snapshot.locked, false);
+	await unrelated.startUnrelatedRun();
+	assert.equal(unrelated.controller.snapshot.locked, true);
+	assert.equal(unrelated.aborts, 0);
+	assert.equal(unrelated.controller.snapshot.primaryAttempt, 0);
+
+	const explicit = createHarness();
+	await startIdle(explicit);
+	await startAcceptedContinuation(explicit);
+	await explicit.unlock();
+	explicit.runtime.restartLockCycle(explicit.ctx, { notifyLocked: true });
+	assert.equal(explicit.controller.snapshot.locked, true);
+	explicit.streaming = true;
+	await explicit.fire("agent_start", { type: "agent_start" });
+	assert.equal(explicit.controller.snapshot.locked, true);
+	assert.equal(explicit.aborts, 0);
+});
+
+test("native abort after manual unlock stays aborted without a second unlock", async () => {
+	initTheme("dark", false);
+	const harness = createHarness({ nativeAbortGate: true });
+	await startIdle(harness);
+	await startAcceptedContinuation(harness);
+	await harness.unlock();
+	assert.deepEqual(humanUnlockReasons(harness), ["manual unlock"]);
+	const aborted = assistant(
+		[text("partial native output")],
+		"aborted",
+	) as DecisionMessageReplacement["message"];
+	const result = (await harness.endMainMessage(aborted)) as
+		| DecisionMessageReplacement
+		| undefined;
+	assert.ok(result);
+	assert.equal(result.message.stopReason, "aborted");
+	assert.equal(result.message.errorMessage, " ");
+	assert.deepEqual(result.message.content, aborted.content);
+	const persisted = harness.branch.at(-1);
+	assert.ok(persisted?.type === "message");
+	(persisted as { message: unknown }).message = result.message;
+	harness.streaming = false;
+	await settleOnly(harness);
+	assert.equal(harness.aborts, 0);
+	assert.equal(harness.controller.snapshot.locked, false);
+	assert.deepEqual(humanUnlockReasons(harness), ["manual unlock"]);
+	assert.equal(harness.runtime.consumeDecisionAbortSuppression(), false);
+	assert.deepEqual(harness.spliceAttempts, []);
+});
+
+test("manual unlock during final-budget work does not restart that cycle", async () => {
+	const hooks: string[] = [];
+	const harness = createHarness({
+		config: { maxContinue: 1 },
+		onHook: (name) => hooks.push(name),
+	});
+	await startIdle(harness);
+	await startAcceptedContinuation(harness);
+	assert.equal(harness.controller.snapshot.exhausted, true);
+	const sent = harness.sent.length;
+	const operations = harness.privateDriver.operations.length;
+	await harness.unlock();
+	assert.equal(harness.aborts, 0);
+	assert.equal(harness.controller.snapshot.locked, false);
+	harness.streaming = false;
+	await settleOnly(harness);
+	for (const record of [...harness.clock.records]) {
+		if (!record.cleared) record.callback();
+	}
+	await Promise.resolve();
+	await Promise.resolve();
+	harness.clock.advance(20_000);
+	for (const record of [...harness.clock.records]) {
+		if (!record.cleared) record.callback();
+	}
+	await Promise.resolve();
+	assert.equal(harness.controller.snapshot.locked, false);
+	assert.equal(harness.privateDriver.operations.length, operations);
+	assert.equal(harness.sent.length, sent);
+	assert.equal(harness.triggeredTurns, 1);
+	assert.equal(
+		hooks.some(
+			(name) => name === "user-ready" || name === "watchdog-continued",
+		),
+		false,
+	);
+	assert.equal(
+		harness.entries.some((entry) =>
+			JSON.stringify(entry.data).includes("Send a fresh request to resume."),
+		),
+		false,
+	);
+});
+
+test("manual unlock keeps the ask-only questionnaire restriction", async () => {
+	const harness = createHarness({
+		config: { unlockReviewEnabled: true },
+		reviewService: {
+			async judge() {
+				return {
+					stopReason: "stop",
+					backend: "llm",
+					model: "approval-review",
+					dropped: [],
+					answers: {
+						[UNLOCK_REVIEW_QUESTION_ID]: {
+							type: "choice",
+							choice: "ask_only",
+							probabilities: { ask_only: 1 },
+							confidence: 1,
+						},
+					},
+				};
+			},
+		},
+	});
+	harness.activeTools.push("ask_user_question");
+	harness.branch.push(
+		userEntry(
+			"release-scope",
+			"Prepare the release notes. Ask me before publishing.",
+		),
+		{
+			id: "approval-request",
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "text",
+						text: "I need your approval before publishing; I will stop here.",
+					},
+				],
+			},
+		},
+	);
+	await startIdle(harness);
+	await harness.openDecision();
+	await settleResponse(
+		harness,
+		harness.answerUnlock("Publishing needs approval.", "WAIT_USER"),
+	);
+	const fold = harness.sent.find(
+		(entry) =>
+			parseDecisionFoldDetails(entry.message.details)?.watchdogOutcome ===
+			"continue",
+	);
+	assert.ok(fold);
+	harness.streaming = true;
+	await harness.fire("agent_start", { type: "agent_start" });
+	await harness.fire("message_start", {
+		type: "message_start",
+		message: { role: "custom", ...fold.message, timestamp: 1 },
+	});
+	await harness.unlock();
+	assert.equal(harness.aborts, 0);
+	assert.equal(harness.controller.snapshot.locked, false);
+	const questionnaire = assistant(
+		[
+			{
+				type: "toolCall",
+				id: "ask-1",
+				name: "ask_user_question",
+				arguments: { questions: [{ question: "Publish now?" }] },
+			},
+		],
+		"toolUse",
+	);
+	assert.equal(await harness.endMainMessage(questionnaire), undefined);
+	assert.deepEqual(await harness.blockToolCall("bash", "bash-1"), {
+		block: true,
+		terminate: true,
+		reason: "This watchdog handoff can only issue one questionnaire.",
+	});
+	assert.equal(
+		await harness.blockToolCall("ask_user_question", "ask-1"),
+		undefined,
+	);
+	assert.deepEqual(await harness.blockToolCall("ask_user_question", "ask-1"), {
+		block: true,
+		terminate: true,
+		reason: "This watchdog handoff can only issue one questionnaire.",
+	});
+});
+
 test("repeated unlock, ownership loss, and shutdown cannot retarget cancellation", async () => {
 	const repeated = createHarness();
 	await startIdle(repeated);
 	await startAcceptedContinuation(repeated);
 	await repeated.unlock();
 	await repeated.unlock();
-	assert.equal(repeated.aborts, 1);
+	assert.equal(repeated.aborts, 0);
 	assert.deepEqual(repeated.notifications, []);
 	assert.deepEqual(humanUnlockReasons(repeated), [
 		"manual unlock",
@@ -4492,23 +4757,19 @@ test("repeated unlock, ownership loss, and shutdown cannot retarget cancellation
 	assert.equal(shutdown.runtime.consumeDecisionAbortSuppression(), false);
 });
 
-test("cancel settlement retires identity before a later ordinary abort", async () => {
+test("foreign input after unlock starts a fresh lock and leaves later aborts untouched", async () => {
 	const harness = createHarness({ spliceBehavior: "success" });
 	await startIdle(harness);
 	await startAcceptedContinuation(harness);
 	await harness.unlock();
+	assert.equal(harness.aborts, 0);
 	await harness.fire("message_start", {
 		type: "message_start",
 		message: { role: "user", content: [text("queued during abort")] },
 	});
+	assert.equal(harness.controller.snapshot.locked, true);
 	const cancelled = assistant([text("cancelled continuation")], "aborted");
-	const replacement = (await harness.endMainMessage(
-		cancelled,
-	)) as DecisionMessageReplacement;
-	assert.equal(
-		replacement.message.errorMessage,
-		"pi-continue-watchdog:cancelled",
-	);
+	assert.equal(await harness.endMainMessage(cancelled), undefined);
 	harness.streaming = false;
 	await settleOnly(harness);
 
@@ -4516,6 +4777,7 @@ test("cancel settlement retires identity before a later ordinary abort", async (
 	const ordinaryAbort = assistant([text("ordinary partial output")], "aborted");
 	assert.equal(await harness.endMainMessage(ordinaryAbort), undefined);
 	assert.equal(harness.runtime.consumeDecisionAbortSuppression(), false);
+	assert.equal(harness.aborts, 0);
 });
 
 test("genuine user work starting inside a continuation lifecycle clears owned-run cancellation", async () => {
@@ -5507,7 +5769,12 @@ test("system bookkeeping before continuation handoff retires private progress wh
 	assert.equal(harness.controller.snapshot.attempt, 1);
 	assert.equal(harness.triggeredTurns, 1);
 	await harness.unlock();
-	assert.equal(harness.aborts, 1, "the exact continuation is still owned");
+	assert.equal(
+		harness.aborts,
+		0,
+		"unlock does not abort the exact continuation",
+	);
+	assert.equal(harness.controller.snapshot.locked, false);
 });
 
 test("continuation receipt can retire progress before the correlated main start", async () => {
@@ -5521,7 +5788,8 @@ test("continuation receipt can retire progress before the correlated main start"
 		message: { role: "custom", ...fold.message, timestamp: 1 },
 	});
 	await harness.unlock();
-	assert.equal(harness.aborts, 1);
+	assert.equal(harness.aborts, 0);
+	assert.equal(harness.controller.snapshot.locked, false);
 });
 
 test("unrelated main work retires obsolete publication without adopting the run", async () => {
@@ -8870,7 +9138,18 @@ test("presentation-only row before continuation correlation preserves cancellati
 		message: { role: "custom", ...fold.message, timestamp: Date.now() },
 	});
 	await harness.unlock();
-	assert.equal(harness.aborts, 1);
+	assert.equal(
+		harness.aborts,
+		0,
+		"a presentation row does not make unlock abort",
+	);
+	assert.equal(harness.controller.snapshot.locked, false);
+	await harness.fire("agent_start", { type: "agent_start" });
+	assert.equal(
+		harness.controller.snapshot.locked,
+		false,
+		"the preserved continuation does not relock",
+	);
 });
 
 test("foreign parent message cancels exact submitted private child without rewriting parent output", async () => {

@@ -57,6 +57,12 @@ export interface MainAbortUnlockRuntime {
 	 * over the turn.
 	 */
 	consumeDecisionAbortSuppression?(): boolean;
+	/**
+	 * True when manual unlock already released the preserved continuation for
+	 * this claim. The aborted outcome stays aborted; this only skips a second
+	 * unlock record.
+	 */
+	manualUnlockReleasedRun?(claim: HubMainClaim): boolean;
 	applyEffect(
 		effect: AbortUnlockRuntimeEffect,
 		ctx: ExtensionContext,
@@ -235,6 +241,9 @@ export function registerMainAbortUnlock(
 			active.boundaryLeafId,
 		);
 		if (outcome === "aborted") {
+			// Manual unlock already released this preserved run. Pi's aborted
+			// stop reason and quiet owned-run presentation stay as they are.
+			if (runtime.manualUnlockReleasedRun?.(active.claim) === true) return;
 			await performAutoUnlock(pi, runtime, ctx, active.claim, {
 				entryReason: ABORT_AUTO_UNLOCK_REASON,
 			});

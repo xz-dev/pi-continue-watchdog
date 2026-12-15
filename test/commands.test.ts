@@ -230,7 +230,7 @@ test("Slice 4 RED: registers the exact human command names, descriptions, and TU
 	);
 	assert.equal(
 		harness.commands.get(UNLOCK_CONTINUE_WATCHDOG_COMMAND)?.description,
-		"Unlock the continue watchdog (optional reason).",
+		"Stop watchdog automation and unlock without interrupting Pi (optional reason).",
 	);
 	assert.equal(
 		harness.commands.get(STATUS_CONTINUE_WATCHDOG_COMMAND)?.description,
@@ -239,7 +239,7 @@ test("Slice 4 RED: registers the exact human command names, descriptions, and TU
 	assert.equal(LOCK_COMMAND_DESCRIPTION, "Lock the continue watchdog.");
 	assert.equal(
 		UNLOCK_COMMAND_DESCRIPTION,
-		"Unlock the continue watchdog (optional reason).",
+		"Stop watchdog automation and unlock without interrupting Pi (optional reason).",
 	);
 	assert.equal(
 		STATUS_COMMAND_DESCRIPTION,

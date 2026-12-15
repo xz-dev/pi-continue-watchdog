@@ -436,27 +436,39 @@ theorem foreign_append_blocks_source (scope : Scope) (entries : List SourceAppen
     sourceCurrent scope ⟨scope, entries ++ [.foreignOrModelContent]⟩ = false := by
   simp [sourceCurrent, List.all_append]
 
--- The separate ordinary-work path may abort only an exactly owned main continuation; genuine user work clears that ownership.
+-- Manual unlock never selects a main-session abort. Native abort quieting is a separate predicate.
 inductive AbortTarget where
   | none
   | main (scope : Scope)
   deriving DecidableEq, Repr
 
-def ordinaryManualUnlockTarget (claim : Scope) (run : MainRun) : AbortTarget :=
+def ordinaryManualUnlockTarget (_claim : Scope) (_run : MainRun) : AbortTarget :=
+  .none
+
+/-- Exact current continuation ownership, independent of manual unlock. -/
+def nativeAbortEligible (claim : Scope) (run : MainRun) : Bool :=
   match run with
-  | .ownedContinuation owner => if owner == claim then .main owner else .none
-  | _ => .none
+  | .ownedContinuation owner => owner == claim
+  | _ => false
 
 def foreignUserTakesContinuation (_run : MainRun) (newIdentity : Nat) : MainRun :=
   .foreign newIdentity
 
 theorem ordinary_cancellation_exact (scope owner : Scope) (identity : Nat) :
-    ordinaryManualUnlockTarget scope (.ownedContinuation scope) = .main scope ∧
-    (owner ≠ scope → ordinaryManualUnlockTarget scope (.ownedContinuation owner) = .none) ∧
+    ordinaryManualUnlockTarget scope (.ownedContinuation scope) = .none ∧
+    ordinaryManualUnlockTarget scope (.ownedContinuation owner) = .none ∧
     ordinaryManualUnlockTarget scope (.foreign identity) = .none ∧
     ordinaryManualUnlockTarget scope
       (foreignUserTakesContinuation (.ownedContinuation scope) identity) = .none := by
-  simp [ordinaryManualUnlockTarget, foreignUserTakesContinuation]
+  simp [ordinaryManualUnlockTarget]
+
+theorem native_abort_eligibility_exact (scope owner : Scope) (identity : Nat) :
+    nativeAbortEligible scope (.ownedContinuation scope) = true ∧
+    (owner ≠ scope → nativeAbortEligible scope (.ownedContinuation owner) = false) ∧
+    nativeAbortEligible scope (.foreign identity) = false ∧
+    nativeAbortEligible scope
+      (foreignUserTakesContinuation (.ownedContinuation scope) identity) = false := by
+  simp [nativeAbortEligible, foreignUserTakesContinuation]
 
 -- This projection owns only the visible progress, not the publication transaction or main-run authority.
 -- Its input is a classified host observation; the runtime must verify the scope before producing it.
@@ -621,7 +633,8 @@ theorem callback_resume_costs_zero (parent : ParentState) :
       (resumeCallback parent).callbackSuspended = false := by
   simp [resumeCallback]
 
--- Native main-abort presentation is fenced by actual aborted outcome and exact current continuation ownership, not text or a child notice.
+-- Native main-abort presentation is fenced by actual aborted outcome and exact current continuation ownership.
+-- That eligibility is not the manual-unlock target: proving unlock never aborts main does not vacate these guarantees.
 structure NativeAbort where
   run : MainRun
   claim : Scope
@@ -635,13 +648,13 @@ structure NativeAbort where
   deriving DecidableEq, Repr
 
 def quietNativeAbort (state : NativeAbort) : NativeAbort :=
-  if state.actualAborted && ordinaryManualUnlockTarget state.claim state.run != .none then
+  if state.actualAborted && nativeAbortEligible state.claim state.run then
     { state with noticeVisible := false }
   else state
 
 theorem exact_native_abort_hides_notice (state : NativeAbort)
     (aborted : state.actualAborted = true)
-    (owned : ordinaryManualUnlockTarget state.claim state.run ≠ .none) :
+    (owned : nativeAbortEligible state.claim state.run = true) :
     (quietNativeAbort state).noticeVisible = false := by
   simp [quietNativeAbort, aborted, owned]
 
@@ -650,23 +663,23 @@ theorem native_abort_exact_and_control_preserved (state : NativeAbort) :
     (quietNativeAbort state).partialOutput = state.partialOutput ∧
     (quietNativeAbort state).toolResults = state.toolResults ∧
     (state.actualAborted = false → quietNativeAbort state = state) ∧
-    (ordinaryManualUnlockTarget state.claim state.run = .none →
+    (nativeAbortEligible state.claim state.run = false →
       quietNativeAbort state = state) ∧
     quietNativeAbort (quietNativeAbort state) = quietNativeAbort state := by
   by_cases abort : state.actualAborted = true <;>
-    by_cases target : ordinaryManualUnlockTarget state.claim state.run = .none <;>
+    by_cases target : nativeAbortEligible state.claim state.run = true <;>
     simp_all [quietNativeAbort]
 
 -- Native settlement records its handled bit before another callback can unlock again; actual abort state and prior output/tool results survive.
 def settleNativeAbort (state : NativeAbort) : NativeAbort :=
   if state.settled then state else
-    if state.actualAborted && ordinaryManualUnlockTarget state.claim state.run != .none then
+    if state.actualAborted && nativeAbortEligible state.claim state.run then
       { state with settled := true, unlockCount := state.unlockCount + 1, locked := false }
     else { state with settled := true }
 
 theorem exact_native_abort_unlocks_once (state : NativeAbort)
     (unhandled : state.settled = false) (aborted : state.actualAborted = true)
-    (owned : ordinaryManualUnlockTarget state.claim state.run ≠ .none) :
+    (owned : nativeAbortEligible state.claim state.run = true) :
     (settleNativeAbort state).settled = true ∧
       (settleNativeAbort state).unlockCount = state.unlockCount + 1 ∧
       (settleNativeAbort state).locked = false := by
@@ -674,7 +687,7 @@ theorem exact_native_abort_unlocks_once (state : NativeAbort)
 
 theorem native_settlement_is_once_and_fenced (state : NativeAbort) :
     settleNativeAbort (settleNativeAbort state) = settleNativeAbort state ∧
-    (ordinaryManualUnlockTarget state.claim state.run = .none →
+    (nativeAbortEligible state.claim state.run = false →
       (settleNativeAbort state).unlockCount = state.unlockCount ∧
       (settleNativeAbort state).locked = state.locked) ∧
     (settleNativeAbort state).actualAborted = state.actualAborted ∧
@@ -682,7 +695,7 @@ theorem native_settlement_is_once_and_fenced (state : NativeAbort) :
     (settleNativeAbort state).toolResults = state.toolResults := by
   by_cases settled : state.settled = true <;>
     by_cases abort : state.actualAborted = true <;>
-    by_cases target : ordinaryManualUnlockTarget state.claim state.run = .none <;>
+    by_cases target : nativeAbortEligible state.claim state.run = true <;>
     simp_all [settleNativeAbort]
 
 -- Historical projection removes only exactly classified owned residue; unrelated plugin/user records remain available unchanged.
@@ -809,11 +822,17 @@ structure BoundaryGuarantees : Prop where
   foreignSource : ∀ scope entries,
     sourceCurrent scope ⟨scope, entries ++ [.foreignOrModelContent]⟩ = false
   exactMainTarget : ∀ scope owner identity,
-    ordinaryManualUnlockTarget scope (.ownedContinuation scope) = .main scope ∧
-    (owner ≠ scope → ordinaryManualUnlockTarget scope (.ownedContinuation owner) = .none) ∧
+    ordinaryManualUnlockTarget scope (.ownedContinuation scope) = .none ∧
+    ordinaryManualUnlockTarget scope (.ownedContinuation owner) = .none ∧
     ordinaryManualUnlockTarget scope (.foreign identity) = .none ∧
     ordinaryManualUnlockTarget scope
       (foreignUserTakesContinuation (.ownedContinuation scope) identity) = .none
+  nativeEligibility : ∀ scope owner identity,
+    nativeAbortEligible scope (.ownedContinuation scope) = true ∧
+    (owner ≠ scope → nativeAbortEligible scope (.ownedContinuation owner) = false) ∧
+    nativeAbortEligible scope (.foreign identity) = false ∧
+    nativeAbortEligible scope
+      (foreignUserTakesContinuation (.ownedContinuation scope) identity) = false
   receiptRequired : ∀ transaction, transaction.publication.confirmedReceipt = false →
     applyPublished transaction = transaction
   terminalOnly : ∀ transaction, transaction.publication.terminal = false →
@@ -845,10 +864,10 @@ structure BoundaryGuarantees : Prop where
   callbackResume : ∀ parent, (resumeCallback parent).primarySpent = parent.primarySpent ∧
     (resumeCallback parent).callbackSuspended = false
   nativeNoticeHidden : ∀ state, state.actualAborted = true →
-    ordinaryManualUnlockTarget state.claim state.run ≠ .none →
+    nativeAbortEligible state.claim state.run = true →
     (quietNativeAbort state).noticeVisible = false
   nativeUnlockOnce : ∀ state, state.settled = false → state.actualAborted = true →
-    ordinaryManualUnlockTarget state.claim state.run ≠ .none →
+    nativeAbortEligible state.claim state.run = true →
     (settleNativeAbort state).settled = true ∧
     (settleNativeAbort state).unlockCount = state.unlockCount + 1 ∧
     (settleNativeAbort state).locked = false
@@ -857,11 +876,11 @@ structure BoundaryGuarantees : Prop where
     (quietNativeAbort state).partialOutput = state.partialOutput ∧
     (quietNativeAbort state).toolResults = state.toolResults ∧
     (state.actualAborted = false → quietNativeAbort state = state) ∧
-    (ordinaryManualUnlockTarget state.claim state.run = .none → quietNativeAbort state = state) ∧
+    (nativeAbortEligible state.claim state.run = false → quietNativeAbort state = state) ∧
     quietNativeAbort (quietNativeAbort state) = quietNativeAbort state
   nativeSettlement : ∀ state,
     settleNativeAbort (settleNativeAbort state) = settleNativeAbort state ∧
-    (ordinaryManualUnlockTarget state.claim state.run = .none →
+    (nativeAbortEligible state.claim state.run = false →
       (settleNativeAbort state).unlockCount = state.unlockCount ∧
       (settleNativeAbort state).locked = state.locked) ∧
     (settleNativeAbort state).actualAborted = state.actualAborted ∧
@@ -883,6 +902,7 @@ theorem boundaries_are_correct : BoundaryGuarantees := by
     ownedAudit := exact_owned_audit_keeps_source
     foreignSource := foreign_append_blocks_source
     exactMainTarget := ordinary_cancellation_exact
+    nativeEligibility := native_abort_eligibility_exact
     receiptRequired := no_receipt_no_effect
     terminalOnly := no_intermediate_parent_effect
     revokedPublication := revoked_has_no_publication
@@ -1028,4 +1048,19 @@ def main : IO Unit := do
   IO.println s!"Original text/images pass once; no capture/replay: {takeover.actions == [.signalChild scope.child, .drainOrQuarantineWrites scope.child, .passOriginalInput payload]}"
   IO.println s!"Foreign main run/context/budget unchanged: {disposed.parent == parent}"
   IO.println s!"Drain then owned disposal completes: {disposed.phase == .disposed}"
+  let ownedRun : WatchdogUserTakeover.MainRun := .ownedContinuation scope
+  let native : WatchdogUserTakeover.NativeAbort := {
+    run := ownedRun
+    claim := scope
+    actualAborted := true
+    noticeVisible := true
+    partialOutput := "partial"
+    toolResults := ["result"]
+    settled := false
+    unlockCount := 0
+    locked := true
+  }
+  let quiet := WatchdogUserTakeover.quietNativeAbort native
+  IO.println s!"Manual unlock does not abort main: {WatchdogUserTakeover.ordinaryManualUnlockTarget scope ownedRun == .none}"
+  IO.println s!"Genuine owned abort stays quiet and aborted: {quiet.noticeVisible == false && quiet.actualAborted == true && quiet.partialOutput == native.partialOutput}"
   IO.println "Proof scope: modeled cancellation interleavings; host/source/provider observations assumed, not live I/O or LLM judgment."

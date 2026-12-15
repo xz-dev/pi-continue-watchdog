@@ -93,7 +93,7 @@ export function createContinueWatchdogExtension(
 				if (config.unlockShortcut === false) return;
 				const key = config.unlockShortcut;
 				pi.registerShortcut(key as KeyId, {
-					description: "Unlock continue watchdog (pi-continue-watchdog)",
+					description: "Stop watchdog automation without interrupting Pi",
 					handler: (shortcutCtx) => {
 						if (commandRuntime === null) return;
 						return handleUnlock(
@@ -169,6 +169,8 @@ export function createContinueWatchdogExtension(
 			retainErrorUnlock: runtime.retainErrorUnlock,
 			consumeDecisionAbortSuppression: () =>
 				runtime.consumeDecisionAbortSuppression(),
+			manualUnlockReleasedRun: (claim) =>
+				runtime.manualUnlockReleasedRun(claim),
 			applyEffect: runtime.applyEffect,
 		});
 
