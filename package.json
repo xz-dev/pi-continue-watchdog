@@ -4,7 +4,7 @@
   "type": "module",
   "private": true,
   "description": "Continue-watchdog extension for Pi with a watchdog-owned continue/unlock decision inquiry and automatic continuation.",
-  "license": "BSD-3-Clause",
+  "license": "AGPL-3.0-only",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/xz-dev/pi-continue-watchdog.git"
@@ -32,7 +32,7 @@
   "files": [
     "src",
     "docs",
-    "LICENSE",
+    "LICENSE", "LICENSE-BSD-3-Clause",
     "README.md"
   ],
   "scripts": {
