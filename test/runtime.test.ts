@@ -402,6 +402,7 @@ function createHarness(options?: {
 	readonly spliceBehavior?: "success" | "false" | "throw" | "absent";
 	readonly branchThrows?: boolean;
 	readonly onReadBranch?: () => void;
+	readonly onActivity?: (snapshot: unknown) => void;
 	readonly onHook?: (name: string) => void;
 	readonly appendUnrelatedAssistantBeforeFold?: boolean;
 	readonly hasUI?: boolean;
@@ -501,7 +502,11 @@ function createHarness(options?: {
 			harness.activeTools.splice(0, harness.activeTools.length, ...names);
 		},
 		events: {
-			emit(_topic: string, envelope: { readonly name: string }): void {
+			emit(topic: string, envelope: { readonly name: string }): void {
+				if (topic === "pi-continue-watchdog:activity") {
+					options?.onActivity?.(envelope);
+					return;
+				}
 				options?.onHook?.(envelope.name);
 			},
 		},
@@ -4850,7 +4855,8 @@ function installSessionActivity(harness: Harness) {
 }
 
 test("a settled foreground with a long-turn task does not qualify for a private inquiry", async () => {
-	const harness = createHarness();
+	const reports: unknown[] = [];
+	const harness = createHarness({ onActivity: (event) => reports.push(event) });
 	const activity = installSessionActivity(harness);
 	activity.set({ state: "working", longTurnTasks: 1 });
 	await startIdle(harness);
@@ -4868,6 +4874,12 @@ test("a settled foreground with a long-turn task does not qualify for a private 
 	assert.equal(harness.controller.snapshot.primaryAttempt, 0);
 	assert.equal(harness.controller.snapshot.totalAttempt, 0);
 	assert.equal(harness.triggeredTurns, 0);
+	assert.deepEqual(reports.at(-1), { sessionId: "main", activity: "running" });
+	activity.set({ state: "idle", longTurnTasks: 0 });
+	await Promise.resolve(); // The watchdog rechecks idle after Pi can start its completion turn.
+	assert.deepEqual(reports.at(-1), { sessionId: "main", activity: "idle" });
+	await harness.runtime.shutdown();
+	assert.deepEqual(reports.at(-1), { sessionId: "main", activity: null });
 });
 
 test("session activity requires idle and zero counts, but not an empty background compaction flag", async () => {
@@ -5468,7 +5480,11 @@ test("observable child busy cancels and full idle restarts the same delay", asyn
 
 test("TUI state row tracks enablement and currently running observable participants", async () => {
 	const fence = createFenceHarness();
-	const harness = createHarness({ processDomain: fence.domain });
+	const activity: unknown[] = [];
+	const harness = createHarness({
+		processDomain: fence.domain,
+		onActivity: (snapshot) => activity.push(snapshot),
+	});
 	await startIdle(harness);
 	assert.equal(
 		harness.widgetPlacements.get("pi-continue-watchdog:state"),
@@ -5516,6 +5532,11 @@ test("TUI state row tracks enablement and currently running observable participa
 	fence.setBusyParticipants(0);
 	assert.deepEqual(widget.render(120), [
 		"Continue Watchdog | idle (enabled · alt+u unlock) | asking in 10s",
+	]);
+	assert.deepEqual(activity, [
+		{ sessionId: "main", activity: "idle" },
+		{ sessionId: "main", activity: "running" },
+		{ sessionId: "main", activity: "idle" },
 	]);
 	assert.deepEqual(widget.render(20), ["CW | idle/on | T-10s"]);
 	const narrow = widget.render(14);

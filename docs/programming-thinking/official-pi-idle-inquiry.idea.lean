@@ -1154,8 +1154,19 @@ theorem fixed_fence_and_busy_guard (s : RuntimeState) :
   · intro h; simp [replaceFence, h]
   · intro h; simp [eligible, h]
 
+-- The TUI owner publishes row activity, independent of the lock, pending messages and inquiry timer.
+def publishedRunning (ownsTui : Bool) (s : RuntimeState) : Option Bool :=
+  if ownsTui then some (!s.mainIdle || !s.busyChildren.isEmpty) else none
+
+theorem published_activity_matches_row (s : RuntimeState) :
+    publishedRunning false s = none ∧
+    (publishedRunning true s = some false ↔ s.mainIdle = true ∧ s.busyChildren.isEmpty = true) := by
+  simp [publishedRunning]
+
 -- An observed busy edge retires the old generation even if the next observation is idle.
 def ActivitySafety : Prop :=
+  (∀ s, publishedRunning false s = none ∧
+    (publishedRunning true s = some false ↔ s.mainIdle = true ∧ s.busyChildren.isEmpty = true)) ∧
   (∀ s idle, reportActivity idle .stock s = reportMain "stock" idle s) ∧
   (∀ s idle, eligible (reportActivity idle .unavailable s) = false) ∧
   (∀ s phase ordinary longTurn, ordinary + longTurn ≠ 0 →
@@ -1166,7 +1177,7 @@ def ActivitySafety : Prop :=
     (eligible resumed = true → resumed.fenceRemaining = some 10))
 
 theorem activity_is_safe : ActivitySafety := by
-  refine ⟨fun _ _ => rfl, fun s idle => ?_, fun s phase ordinary longTurn active => ?_⟩
+  refine ⟨published_activity_matches_row, fun _ _ => rfl, fun s idle => ?_, fun s phase ordinary longTurn active => ?_⟩
   · simp [reportActivity, reportMain, replaceFence, eligible, aggregateIdle]
   · simp [reportActivity, reportMain, replaceFence, eligible, aggregateIdle, timerExpiry]
     grind

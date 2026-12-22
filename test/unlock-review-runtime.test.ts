@@ -270,7 +270,8 @@ function createHarness(options?: {
 		getActiveTools: () =>
 			options?.questionnaireAvailable ? ["ask_user_question"] : [],
 		events: {
-			emit(_topic: string, envelope: { readonly name: string }): void {
+			emit(topic: string, envelope: { readonly name: string }): void {
+				if (topic !== "pi:semantic-hook:v1") return;
 				harness.hooks.push(envelope.name);
 				options?.onHook?.(envelope.name);
 			},

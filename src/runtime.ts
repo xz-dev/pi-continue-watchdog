@@ -1175,7 +1175,33 @@ export function createDecisionRuntime(
 		];
 	};
 
+	let publishedActivity: {
+		sessionId: string;
+		activity: "idle" | "running";
+	} | null = null;
+	const publishActivity = (next: typeof publishedActivity): void => {
+		if (
+			next?.activity === publishedActivity?.activity &&
+			next?.sessionId === publishedActivity?.sessionId
+		)
+			return;
+		const snapshot = next ?? {
+			sessionId: publishedActivity?.sessionId,
+			activity: null,
+		};
+		publishedActivity = next;
+		try {
+			options.pi.events.emit(
+				"pi-continue-watchdog:activity",
+				Object.freeze(snapshot),
+			);
+		} catch {
+			// An observer must not interfere with the watchdog or its widget.
+		}
+	};
+
 	const clearStateStatus = (): void => {
+		publishActivity(null);
 		const ctx = sessionContext;
 		stateStatusWidgetOwner = null;
 		if (
@@ -1224,14 +1250,16 @@ export function createDecisionRuntime(
 	const refreshStateStatus = (): void => {
 		try {
 			const ctx = sessionContext;
-			if (
-				stateStatusProjection() === null ||
-				ctx === null ||
-				typeof ctx.ui.setWidget !== "function"
-			) {
+			const status = stateStatusProjection();
+			if (status === null || ctx === null) {
 				clearStateStatus();
 				return;
 			}
+			publishActivity({
+				sessionId: ctx.sessionManager.getSessionId(),
+				activity: status.activity,
+			});
+			if (typeof ctx.ui.setWidget !== "function") return;
 			if (stateStatusTickNeeded()) scheduleStateStatusTick();
 			else stopStateStatusTick();
 			if (!stateStatusWidgetRegistered) {
