@@ -1,3 +1,19 @@
+import {
+	DEFAULT_DECISION_THINKING_CAP,
+	DEFAULT_DECISION_THINKING_CAP_EXCLUDE,
+	type DecisionThinkingCap,
+	THINKING_LEVELS,
+} from "pi-extension-utils/thinking-cap";
+
+export {
+	capThinkingLevel,
+	DEFAULT_DECISION_THINKING_CAP_EXCLUDE,
+	type DecisionThinkingCap,
+	skipsThinkingCap,
+	THINKING_LEVELS,
+	type ThinkingCapModel,
+} from "pi-extension-utils/thinking-cap";
+
 /**
  * Built-in defaults, validation, and field-level merge for continue-watchdog config.
  * Precedence: builtins < global < trusted project.
@@ -55,89 +71,11 @@ export const MIN_CONTINUE = 1;
  */
 export const MAX_CONTINUE = 10;
 
-/** Pi thinking levels, lowest first. */
-export const THINKING_LEVELS = Object.freeze([
-	"off",
-	"minimal",
-	"low",
-	"medium",
-	"high",
-	"xhigh",
-	"max",
-] as const);
-
-export type DecisionThinkingCap = "inherit" | (typeof THINKING_LEVELS)[number];
-
 function isDecisionThinkingCap(value: unknown): value is DecisionThinkingCap {
 	return (
 		value === "inherit" ||
 		(THINKING_LEVELS as readonly unknown[]).includes(value)
 	);
-}
-
-/**
- * Private decision child level: the parent level lowered to the cap, never
- * raised. An unknown parent level passes through unchanged.
- */
-export function capThinkingLevel(
-	parent: string,
-	cap: DecisionThinkingCap,
-): string {
-	if (cap === "inherit") return parent;
-	const rank = (THINKING_LEVELS as readonly string[]).indexOf(parent);
-	return rank > THINKING_LEVELS.indexOf(cap) ? cap : parent;
-}
-
-/** Built-in old-model substrings whose effort changes rewrite the cached prefix. */
-export const DEFAULT_DECISION_THINKING_CAP_EXCLUDE: readonly string[] =
-	Object.freeze([
-		"claude-3",
-		"claude-opus-4",
-		"claude-sonnet-4",
-		"claude-haiku-4",
-		"gpt-5",
-		"/o1",
-		"/o3",
-		"/o4-",
-	]);
-
-/** pi-ai APIs that carry effort mid-conversation when compat allows it. */
-const MID_CONVO_EFFORT_APIS = new Set([
-	"anthropic-messages",
-	"openai-responses",
-]);
-/** Responses/Messages-family APIs whose request-level effort is part of the cached prefix. */
-const EFFORT_PREFIX_APIS = new Set([
-	...MID_CONVO_EFFORT_APIS,
-	"azure-openai-responses",
-	"openai-codex-responses",
-]);
-
-export interface ThinkingCapModel {
-	readonly provider: string;
-	readonly id: string;
-	readonly api: string;
-	readonly compat?: unknown;
-}
-
-/**
- * True when lowering the child level would likely discard the inherited
- * prompt cache: a blacklisted provider/id, or an effort-prefix API on which
- * pi does not carry effort mid-conversation.
- */
-export function skipsThinkingCap(
-	model: ThinkingCapModel,
-	exclude: readonly string[],
-): boolean {
-	const name = `${model.provider}/${model.id}`.toLowerCase();
-	if (exclude.some((entry) => name.includes(entry))) return true;
-	if (!EFFORT_PREFIX_APIS.has(model.api)) return false;
-	const midConvo =
-		typeof model.compat === "object" &&
-		model.compat !== null &&
-		(model.compat as { supportsMidConvoEffort?: unknown })
-			.supportsMidConvoEffort === true;
-	return !(MID_CONVO_EFFORT_APIS.has(model.api) && midConvo);
 }
 
 export interface ContinueWatchdogConfig {
@@ -188,7 +126,7 @@ export const BUILT_IN_CONFIG: Readonly<ContinueWatchdogConfig> = Object.freeze({
 	continueReasonTypes: DEFAULT_CONTINUE_REASON_TYPES,
 	unlockShortcut: "alt+u",
 	unlockReviewEnabled: true,
-	decisionThinkingCap: "medium",
+	decisionThinkingCap: DEFAULT_DECISION_THINKING_CAP,
 	decisionThinkingCapExclude: DEFAULT_DECISION_THINKING_CAP_EXCLUDE,
 });
 
