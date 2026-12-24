@@ -62,8 +62,7 @@ function userInputText(content: unknown): {
 
 /**
  * Capture trusted active-branch evidence for local host verification. Tool
- * text never leaves the privacy boundary; reviewers receive only the typed
- * projection built by unlock-review.ts.
+ * text stays inside the host and is not exported as an audit submission.
  */
 export function captureAuthorizedWorkEvidence(
 	session: ExtensionContext["sessionManager"],

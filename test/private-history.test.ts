@@ -145,6 +145,33 @@ test("private history keeps local response association through correction and re
 	assert.equal(history.records[0]?.publishedOutcome, "unlock");
 });
 
+test("a repeated reconsideration cannot borrow the prior round's response", () => {
+	const h = fixture();
+	h.started();
+	h.response(1);
+	h.started("reconsideration");
+	h.response(1, "reconsideration");
+	h.manager.appendCustomEntry("pi-continue-watchdog:private-decision", {
+		version: 1,
+		exchangeId,
+		cycleId: 1,
+		childSessionId: sessionId,
+		inquiry: "reconsideration",
+		phase: "started",
+		round: 3,
+		sourceView: h.view.text,
+		review: h.metadata,
+	});
+	assert.equal(
+		readReviewHistory(h.manager).records[0]?.responseOutcome,
+		undefined,
+	);
+	h.response(2, "reconsideration");
+	const history = readReviewHistory(h.manager);
+	assert.match(history.diagnostic ?? "", /private response.*association/);
+	assert.equal(history.records[0]?.responseOutcome, undefined);
+});
+
 test("a private response cannot borrow another inquiry's start", () => {
 	const h = fixture();
 	h.started("initial");

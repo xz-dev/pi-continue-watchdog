@@ -82,7 +82,7 @@ export const WATCHDOG_STOP_NOTICE_ENTRY_TYPE =
 	"pi-continue-watchdog:stop-notice";
 
 export interface WatchdogStopNoticeEntry {
-	readonly kind: "exhausted" | "disabled";
+	readonly kind: "exhausted" | "disabled" | "unresolved";
 	readonly locked: boolean;
 	readonly reason: string;
 }
@@ -355,7 +355,9 @@ function stopNoticeText(
 	if (typeof data !== "object" || data === null) return null;
 	const notice = data as Partial<WatchdogStopNoticeEntry>;
 	if (
-		(notice.kind !== "exhausted" && notice.kind !== "disabled") ||
+		(notice.kind !== "exhausted" &&
+			notice.kind !== "disabled" &&
+			notice.kind !== "unresolved") ||
 		typeof notice.locked !== "boolean" ||
 		typeof notice.reason !== "string" ||
 		notice.reason.trim().length === 0
@@ -364,7 +366,9 @@ function stopNoticeText(
 	const title =
 		notice.kind === "exhausted"
 			? "Continue watchdog · Continuation limit reached"
-			: "Continue watchdog · Disabled";
+			: notice.kind === "unresolved"
+				? "Continue watchdog · Unresolved disagreement"
+				: "Continue watchdog · Disabled";
 	const lock = notice.locked ? "locked" : "unlocked";
 	return {
 		title,

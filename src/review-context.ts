@@ -676,6 +676,7 @@ export function readReviewHistory(manager: ReviewHistorySource): ReviewHistory {
 		file?: {
 			sessionId: string;
 			inquiry: "initial" | "reconsideration";
+			round?: number;
 			started?: boolean;
 			attempt?: number;
 			view?: string;
@@ -743,9 +744,16 @@ export function readReviewHistory(manager: ReviewHistorySource): ReviewHistory {
 					accum.file.issues.push("private child association mismatch");
 					continue;
 				}
+				const round = data.round ?? (data.inquiry === "initial" ? 1 : 2);
 				if (
-					!started &&
-					(accum.file.started !== true || accum.file.inquiry !== data.inquiry)
+					typeof round !== "number" ||
+					(data.inquiry === "initial"
+						? round !== 1
+						: round !== 2 && round !== 3) ||
+					(!started &&
+						(accum.file.started !== true ||
+							accum.file.inquiry !== data.inquiry ||
+							accum.file.round !== round))
 				) {
 					accum.file.issues.push(
 						"private response inquiry association mismatch",
@@ -758,6 +766,10 @@ export function readReviewHistory(manager: ReviewHistorySource): ReviewHistory {
 						continue;
 					}
 					accum.file.inquiry = data.inquiry;
+					accum.file.round = round;
+					accum.file.attempt = undefined;
+					accum.file.outcome = undefined;
+					accum.auditEntryId = undefined;
 					accum.file.started = true;
 					if (
 						typeof data.sourceView === "string" &&

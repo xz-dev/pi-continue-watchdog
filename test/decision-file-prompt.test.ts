@@ -11,6 +11,28 @@ const reasons = ["JOB_DONE", "WAIT_USER", "WAIT_CALLBACK"];
 const continueReasons = ["WORK_REMAINS", "VERIFYING"];
 const file = '/var/tmp/private decision/quoted "result".json';
 
+test("an explicit stop precedes alternatives, but silence does not force review", () => {
+	const prompt = buildDecisionFilePrompt(
+		"Check work.",
+		reasons,
+		continueReasons,
+		file,
+		false,
+		true,
+	);
+	assert.match(
+		prompt,
+		/explicitly explains why it stopped, first submit unlock/,
+	);
+	assert.match(prompt, /disputed next step and any gap/);
+	assert.match(prompt, /format correction is not a rejection/);
+	assert.match(prompt, /address that objection directly/);
+	assert.match(prompt, /unexplained stop, continue directly/);
+	assert.ok(
+		prompt.indexOf("faithful Advocate") < prompt.indexOf("Choose the outcome"),
+	);
+});
+
 test("file decision guidance preserves scope and delivery rules without a result function", () => {
 	const prompt = buildDecisionFilePrompt(
 		"Assess the authorized work.",

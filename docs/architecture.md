@@ -9,8 +9,8 @@ Support Pi **>=1.3.0** and Node.js **>=22.19.0**. Development/test SDK and TUI a
 One logical decision owns:
 
 - one main ownership claim, source session/leaf, model/thinking selection, cycle and external-activity generation;
-- one distinct private child session and cancellation signal;
-- one private result directory and `decision.json` file;
+- an Advocate and, only for a reviewable stop, a separate Auditor with shared cancellation;
+- independent temporary directories and guarded result files (`decision.json` and `inquiry.json`);
 - one outer terminal promise, spanning format corrections and optional review/reconsideration.
 
 The watchdog imports only its private runtime entry, not the public pi-subagents extension. It registers no public result functions (`cw` or legacy unlock tools), subagent tools, commands, RPC/delegation listeners or user agent catalog. Human watchdog commands remain. No public subagent installation or configuration is required; an independently installed public extension retains its own runtime and tools.
@@ -30,9 +30,9 @@ real main user message starts
        → at most one admitted write → stop before automatic follow-up
        → validate designated file
           ├─ invalid: correct in same child, at most 3 responses per inquiry
-          ├─ valid initial unlock: optional shared review
-          │    └─ challenged: one reconsideration inquiry in same child,
-          │                   with separate 3-response allowance, no second review
+          ├─ proposed unlock: optionally audit in a separate private fork
+          │    ├─ rejection 1 or 2 this user cycle: return objection and recheck revised stops
+          │    └─ rejection 3: unlock, publish one unresolved notice, no further turn
           └─ terminal decision / decision-failed / cancellation / execution failure
   → recheck source / claim / cycle / external activity
   → apply existing controller and durable-publication path
@@ -53,11 +53,12 @@ A terminal ordinary main error unlocks immediately; an actual main abort keeps i
 | `src/activity-grace.ts` | One replaceable fixed ten-second idle fence |
 | `src/controller.ts` | Pure lock, dual primary/hard-total continue/callback ledgers, suspension, invalid-response and exhaustion state |
 | `src/runtime.ts` | Source/owner fencing, private operation lifecycle, optional review, terminal finalization, publication receipts, continuation scheduling and hooks |
-| `src/private-decision.ts` | Owned temporary file, same-child inquiry/correction loop, one optional reconsideration and terminal cleanup |
+| `src/private-decision.ts` | Advocate result validation and private role lifecycle |
+| `src/private-audit.ts`, `src/audit-evidence.ts` | Same-session objection exchange and approved evidence snapshots |
 | `src/decision-protocol.ts` | Shared payload validation, file-result prompt/correction policy and retained legacy protocol helpers |
 | `src/decision-tool.ts` | Retained legacy declarations/helpers; not registered as the current transport |
 | `src/review-context.ts` | Bounded source view and ancestry-aware historical associations |
-| `src/unlock-review.ts` | Decision evidence packet, local admission and v2 judgment adapter |
+| `src/unlock-review.ts` | Local questionnaire eligibility and terminal-response usage validation |
 | `src/github-run-watcher.ts` | Exact run identity normalization, verification and managed wait registration |
 | `src/watchdog-event.ts` | Versioned events, immutable bodies and local-offset RFC 3339 timestamps |
 | `src/context-fold.ts`, `src/summary-projection.ts` | Read-only legacy exchange isolation for ordinary requests and native summaries |
@@ -100,7 +101,9 @@ After settlement, the adapter first checks for an **own** completed assistant re
 
 The outer private operation stays pending while `runInquiry` appends corrections to the same child. Each inquiry allows three consumed responses: initial plus at most two corrections. Reset occurs only after prior admitted writes have settled. The correction carries the concrete safe diagnostic and file contract, never raw invalid bodies. Third invalid response returns one decision-failed terminal result without spending continuation budget.
 
-A valid initial `unlock` candidate (pause or final stop) may enter optional review without resolving the outer promise. The Jev v2 `judge()` request freezes the original user intent, proposed end and latest ten eligible loops of the **owning main conversation**. A normal continuation never needs that projection or a reviewer. Missing or inadequate review is not approval. The live parent applies its authorization, wake, ownership and budget checks before committing a disposition; a technical failure with an eligible next action uses bounded ordinary recovery, independent of a task ledger. A valid direct-continue answer does not need a second inquiry. A challenge asks the same child to reconsider once with its own three-response allowance and never reviews the replacement. At most six private decision responses belong to a logical decision; service/provider transport attempts remain distinct.
+The host derives the rejection budget from the session and latest trusted user entry. A new fork does not renew it. With `r` charged rejections, the Advocate and Auditor each have at most `3 - r` submission rounds in a negotiation. The Auditor waits in its own inquiry while the Advocate responds. A concession closes the exchange without a second review of `continue`. Revised stops are always reviewed when enabled. No objection can grant permission.
+
+The Auditor receives the same effective branch as the Advocate, not a separate export of ten loops. Only questionnaire eligibility still uses the last ten eligible replies. Each role has a private system instruction. The provider may fold that instruction into the inherited prefix, increasing cost. Only the Auditor can call `read`, and only on named text snapshots; its ten-call allowance spans revisions. After cancellation or terminal handoff the host drains both children. To roll back, stop automation and restore the prior package and dependency lock together; older enabled review expects JEV. Never replay pending verdicts.
 
 An ask-only handoff (initial `ask_only` or review-directed) shares one owned-run record. `message_end` admits exactly one single-question `ask_user_question` batch and `tool_call` dispatches only that call ID; `src/questionnaire-answer.ts` validates the admitted call's finalized result at Pi's public `turn_end` (after `tool_result` mutation, before the next model response). A matching human answer marks the record answered, so both guards take the ordinary path for the rest of the run; the observer returns nothing and touches no lock, budget, hook or entry.
 
@@ -121,7 +124,7 @@ Before/after asynchronous boundaries and before commit, currentness includes:
 
 The source leaf is an anchor, not a requirement that JSONL never append. Context-excluded audit/usage descendants do not introduce a new model source. Non-owned source content, branch moves, takeover, model/thinking changes and session/lifecycle replacement invalidate old authority. Old callbacks cannot act merely because they completed successfully.
 
-Manual unlock and, when the host provides it, Pi's `onIdleInterrupt` revoke authority and cancel the exact private child, not `ctx.abort()` on an unrelated main run. The idle-interrupt hook is focus-correct: Pi calls it only after `app.interrupt` reaches the main editor while the agent is idle, so the extension follows the user's binding and does not sniff Escape or read keybindings. The durable record is the human unlock reason `user cancel`. A handled result is returned only when a decision was cancelled. Stock Pi without the method keeps manual unlock (default Alt+U or `/unlock-continue-watchdog`) for stopping watchdog automation. Pi's own interrupt stops a main run, and settlement of an actual abort still unlocks when the watchdog was locked. The subscription is removed on session shutdown and reload. See the retired sniffer design in `openspec/changes/archive/2026-12-07-retire-private-escape-sniffer/design.md` for why a raw terminal listener cannot make this distinction. Genuine interactive/RPC takeover cancels the private operation and lets Pi handle the complete input normally: no decision queue capture/copy/replay. Lifecycle cleanup and shutdown revoke before awaiting disposal. The adapter drains/cancels and disposes its child before removing owned temporary resources, then rechecks currentness before returning an actionable result. Late files, reviews, cleanup and duplicate terminal callbacks remain inert. Native private cancellation must be correlated to that operation; arbitrary child abort does not imply main abort.
+Manual unlock and, when the host provides it, Pi's `onIdleInterrupt` revoke authority and cancel the owned private children, not `ctx.abort()` on an unrelated main run. The idle-interrupt hook is focus-correct: Pi calls it only after `app.interrupt` reaches the main editor while the agent is idle, so the extension follows the user's binding and does not sniff Escape or read keybindings. The durable record is the human unlock reason `user cancel`. A handled result is returned only when a decision was cancelled. Stock Pi without the method keeps manual unlock (default Alt+U or `/unlock-continue-watchdog`) for stopping watchdog automation. Pi's own interrupt stops a main run, and settlement of an actual abort still unlocks when the watchdog was locked. The subscription is removed on session shutdown and reload. See the retired sniffer design in `openspec/changes/archive/2026-12-07-retire-private-escape-sniffer/design.md` for why a raw terminal listener cannot make this distinction. Genuine interactive/RPC takeover cancels the private operation and lets Pi handle the complete input normally: no decision queue capture/copy/replay. Lifecycle cleanup and shutdown revoke before awaiting disposal. The adapter drains/cancels and disposes its child before removing owned temporary resources, then rechecks currentness before returning an actionable result. Late files, reviews, cleanup and duplicate terminal callbacks remain inert. Native private cancellation must be correlated to that operation; arbitrary child abort does not imply main abort.
 
 Manual unlock does not abort a continuation Pi has already accepted, and it does not rewrite or splice that main output. It cancels private work and unsent automation only. The preserved run's start, retry and tool follow-up do not reacquire the lock. Foreign or user work, and an explicit lock, still start a fresh cycle. Legacy cancelled-run records keep their read-only filtering. Completed effects cannot be rolled back, and detached work may outlive a run signal.
 

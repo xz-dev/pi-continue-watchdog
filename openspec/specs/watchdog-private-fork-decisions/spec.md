@@ -29,7 +29,7 @@ Internal agent selection and retry policy SHALL NOT use user-defined agent profi
 - **THEN** This is API and session isolation, not an operating-system sandbox against trusted code in the same process.
 
 ### Requirement: One logical decision inherits a full effective fork
-Each logical decision SHALL create one distinct child session from the owning main session's qualified active leaf.
+Each logical decision SHALL create one distinct Advocate session from the owning main session's qualified active leaf. Only a reviewable proposal with review enabled SHALL start a separate Auditor from that same effective anchor. Each role SHALL retain its own session identity, result file, applicable model policy and history throughout the negotiation.
 The child SHALL use the parent's current provider/model and SHALL use the parent's current thinking level capped by the effective `decisionThinkingCap`: when the cap is `inherit`, or the parent's level is at or below the cap in the order `off` < `minimal` < `low` < `medium` < `high` < `xhigh` < `max`, the child SHALL use the parent's level; otherwise the child SHALL use the cap.
 
 #### Scenario: The main model differs from the configured default
@@ -161,7 +161,7 @@ A result SHALL be read only after that attempt's one model response and admitted
 - **THEN** The temporary file SHALL NOT be a durable recovery or authorization store.
 
 ### Requirement: Child effects are restricted to the designated result write
-The child SHALL be able to write its designated result file without a specialized decision-result function.
+The Advocate SHALL be able to write its designated result file without a specialized decision-result function.
 Its execution permission SHALL permit at most the one designated result-file write for a response and SHALL reject ordinary work tools, delegation, shell commands, other paths, and replacement through a symbolic link.
 
 #### Scenario: A response includes a file result and ordinary work
@@ -182,6 +182,16 @@ Its execution permission SHALL permit at most the one designated result-file wri
 #### Scenario: Parent tool declarations and executable child tools SHALL remain se...
 - **WHEN** this requirement applies
 - **THEN** Parent tool declarations and executable child tools SHALL remain separate concepts.
+
+#### Scenario: Auditor can investigate but cannot do the work
+- **WHEN** a proposal disputes a dependency
+- **THEN** the Auditor alone may use bounded allowlisted read-only evidence lookups in permitted scope, separately from its guarded result write
+- **AND** the host prevents arbitrary shell, delegation, source edits, secret access, cross-role writes and mixed submission batches before effects
+
+#### Scenario: Branch replacement during review
+- **WHEN** takeover, cancellation, branch replacement or loss of ownership invalidates either role
+- **THEN** revoke both result authorities before cleanup, cancel both owned children and discard late results without aborting ordinary main work
+- **AND** normal completion also releases both sessions and their temporary resources
 
 ### Requirement: Each response attempt has a hard one-response boundary
 One attempt SHALL admit at most one completed model response and the permitted result write requested by that response.
@@ -254,7 +264,7 @@ The single-response limit SHALL be enforced by execution control rather than pro
 - **THEN** The private child session and its retained JSONL remain diagnostic evidence only.
 
 ### Requirement: Format correction stays in the same child session
-The private runner SHALL retain one child session for the initial inquiry, its format corrections, and any one optional review-triggered reconsideration.
+The private runner SHALL retain one Advocate session for the initial inquiry, its format corrections, and at most two review-triggered reconsiderations, subject to the remaining user-cycle allowance. A new fork pair SHALL NOT replenish that allowance.
 Each inquiry SHALL permit at most three consumed response attempts: the initial response and at most two corrections.
 
 #### Scenario: Invalid fields are corrected locally
@@ -269,7 +279,7 @@ Each inquiry SHALL permit at most three consumed response attempts: the initial 
 - **AND** the terminal-outcome gate applies bounded ordinary recovery in the main session, subject to the shared `maxContinue` budget and the consecutive-failure ceiling
 
 #### Scenario: Reconsideration also needs correction
-- **WHEN** the one permitted semantic reconsideration begins after an initial valid unlock candidate
+- **WHEN** either permitted semantic reconsideration begins after a valid unlock candidate
 - **THEN** it uses the same child session and at most three single-response attempts of it
 
 #### Scenario: After an invalid response, the runner SHALL append its concrete saf...
@@ -280,7 +290,7 @@ Each inquiry SHALL permit at most three consumed response attempts: the initial 
 - **THEN** A valid candidate awaiting review SHALL not settle the handoff.
 #### Scenario: One definite review challenge SHALL start a separate reconsideratio...
 - **WHEN** this requirement applies
-- **THEN** One definite review challenge SHALL start a separate reconsideration inquiry in the same child with its own three-response allowance; no second review or reconsideration SHALL occur.
+- **THEN** Only cumulative rejections one and two in the same user-message cycle SHALL start a separate inquiry in the current Advocate with its own three-response allowance. The third SHALL end negotiation even on the first audit of a fresh fork pair.
 #### Scenario: Cancellation, stale ownership, setup failure, and provider failure...
 - **WHEN** this requirement applies
 - **THEN** Cancellation, stale ownership, setup failure, and provider failure SHALL NOT be charged as model-format errors.

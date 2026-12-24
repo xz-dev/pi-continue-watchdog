@@ -144,11 +144,6 @@ inductive FileValue where
   | object (v : Verdict)
   deriving DecidableEq, Repr
 
-inductive Inquiry where
-  | initial
-  | reconsideration
-  deriving DecidableEq, Repr
-
 inductive AttemptOutcome where
   | valid (v : Verdict)
   | invalid (diagnostic : String)
@@ -556,21 +551,14 @@ theorem invalid_responses_exhaust_exact_allowance (source : Source) (policy : Po
           unfold responseRequests formatCharges at next
           exact ⟨next.1, by omega, by omega, by omega⟩
 
--- Continue starts result-only: no evidence budget is spent, so the shared
--- post-evidence finalization window cannot add requests to either inquiry.
--- One initial unlock may receive review; one challenge consumes a separate three-response inquiry.
+-- Review is the host-validated, proposal-matched Auditor output, not a raw model reply.
 inductive Review where
-  | disabled
-  | supported
-  | incomplete
-  | challenged
+  | supported | incomplete | askOnly | challenged (safeObjection : String)
   deriving DecidableEq, Repr
 
 inductive Terminal where
   | decision (v : Verdict)
-  | decisionFailed
-  | cancelled
-  | executionError
+  | decisionFailed | cancelled | executionError | reviewIncomplete | askOnly | disagreement
   deriving DecidableEq, Repr
 
 def terminalOf : AttemptOutcome → Terminal
@@ -595,192 +583,6 @@ structure HumanNotice where
 def evidenceOf (fork : Fork) (verified : Bool) : SessionEvidence :=
   if verified then .retained fork.sessionFile else .unavailable
 
-structure PrivateResult where
-  terminal : Terminal
-  attempts : List AttemptLog
-  corrections : List String
-  reviewCalls : Nat
-  reconsiderations : Nat
-  mainConversation : List String
-  notices : List HumanNotice
-  child : SessionId
-  cleanupDrained : Bool
-  revokedFileAuthority : Bool
-  cancelledSessions : List SessionId
-  selectedSession : SessionId
-  handoffs : List Terminal
-  deriving DecidableEq, Repr
-
--- Terminal handoff retains main context and selection; cleanup/currentness observations gate candidate release.
-def finish (source : Source) (fork : Fork) (result : InquiryResult)
-    (reviews reconsiderations : Nat) (evidenceVerified : Bool)
-    (afterCleanup : Observation) : PrivateResult :=
-  let terminal := if qualified source afterCleanup then terminalOf result.outcome else .cancelled
-  let notices := match terminal with
-    | .decisionFailed | .executionError =>
-        [{ summary := "private decision failed", evidence := evidenceOf fork evidenceVerified }]
-    | _ => []
-  { terminal, attempts := result.attempts, corrections := result.corrections,
-    reviewCalls := reviews, reconsiderations, mainConversation := source.effectiveConversation,
-    notices, child := fork.child, cleanupDrained := true, revokedFileAuthority := true,
-    cancelledSessions := [fork.child], selectedSession := source.session, handoffs := [terminal] }
-
-def executePrivate (source : Source) (policy : Policy) (fork : Fork)
-    (initial replacement : Nat → AttemptInput) (review : Review)
-    (evidenceVerified : Bool) (afterReview afterCleanup : Observation) : PrivateResult :=
-  let first := runInquiry source policy fork initial 3 0
-  match first.outcome with
-  | .valid v =>
-      if v.action == .unlock && review != .disabled then
-        if !qualified source afterReview then
-          finish source fork { first with outcome := .cancelled } 1 0 evidenceVerified afterCleanup
-        else if review == .challenged then
-          let second := runInquiry source policy fork replacement 3 0
-          finish source fork
-            { second with
-              attempts := first.attempts ++ second.attempts,
-              corrections := first.corrections ++ second.corrections } 1 1 evidenceVerified afterCleanup
-        else finish source fork first 1 0 evidenceVerified afterCleanup
-      else finish source fork first 0 0 evidenceVerified afterCleanup
-  | _ => finish source fork first 0 0 evidenceVerified afterCleanup
-
--- Combined private traces bound six responses, one review and one reconsideration, with one terminal handoff.
-def PrivateSafe (source : Source) (fork : Fork) (r : PrivateResult) : Prop :=
-  (∀ log ∈ r.attempts, AttemptSafe fork log) ∧
-  responseRequests r.attempts ≤ 6 ∧ formatCharges r.attempts ≤ responseRequests r.attempts ∧
-  r.reviewCalls ≤ 1 ∧ r.reconsiderations ≤ r.reviewCalls ∧
-  r.mainConversation = source.effectiveConversation ∧ r.child = fork.child ∧
-  r.cleanupDrained = true ∧ r.handoffs = [r.terminal] ∧
-  r.revokedFileAuthority = true ∧ r.cancelledSessions = [fork.child] ∧
-  r.selectedSession = source.session ∧
-  r.notices.length ≤ 1 ∧
-  (∀ notice ∈ r.notices,
-    notice.evidence = .unavailable ∨ notice.evidence = .retained fork.sessionFile) ∧
-  ((r.terminal = .decisionFailed ∨ r.terminal = .executionError) ↔ r.notices.length = 1)
-
--- Failure notices stay bounded to one, name only the exact fork's file, and track the failure terminal exactly.
-theorem finish_notices_are_bounded_and_exact (source : Source) (fork : Fork)
-    (r : InquiryResult) (reviews reconsiderations : Nat) (evidenceVerified : Bool)
-    (o : Observation) :
-    let t := finish source fork r reviews reconsiderations evidenceVerified o
-    t.notices.length ≤ 1 ∧
-    (∀ notice ∈ t.notices,
-      notice.evidence = .unavailable ∨ notice.evidence = .retained fork.sessionFile) ∧
-    ((t.terminal = .decisionFailed ∨ t.terminal = .executionError) ↔ t.notices.length = 1) := by
-  simp only [finish]
-  cases qualified : qualified source o with
-  | false => simp
-  | true =>
-      simp
-      cases r.outcome with
-      | valid v => simp [terminalOf]
-      | invalid e =>
-          simp [terminalOf]
-          cases evidenceVerified <;> simp [evidenceOf]
-      | cancelled => simp [terminalOf]
-      | executionError =>
-          simp [terminalOf]
-          cases evidenceVerified <;> simp [evidenceOf]
-
-theorem finish_is_safe (source : Source) (fork : Fork) (r : InquiryResult)
-    (reviews reconsiderations : Nat) (evidenceVerified : Bool) (o : Observation)
-    (allSafe : ∀ log ∈ r.attempts, AttemptSafe fork log)
-    (bound : responseRequests r.attempts ≤ 6)
-    (charges : formatCharges r.attempts ≤ responseRequests r.attempts)
-    (reviewBound : reviews ≤ 1) (reconsiderationBound : reconsiderations ≤ reviews) :
-    PrivateSafe source fork (finish source fork r reviews reconsiderations evidenceVerified o) := by
-  exact ⟨allSafe, bound, charges, reviewBound, reconsiderationBound,
-    rfl, rfl, rfl, rfl, rfl, rfl, rfl,
-    (finish_notices_are_bounded_and_exact source fork r reviews reconsiderations
-      evidenceVerified o).1,
-    (finish_notices_are_bounded_and_exact source fork r reviews reconsiderations
-      evidenceVerified o).2.1,
-    (finish_notices_are_bounded_and_exact source fork r reviews reconsiderations
-      evidenceVerified o).2.2⟩
-
-theorem private_execution_is_safe (source : Source) (policy : Policy) (fork : Fork)
-    (initial replacement : Nat → AttemptInput) (review : Review)
-    (evidenceVerified : Bool) (afterReview afterCleanup : Observation) :
-    PrivateSafe source fork
-      (executePrivate source policy fork initial replacement review evidenceVerified afterReview afterCleanup) := by
-  obtain ⟨allFirst, _, firstBound, firstCharges, _⟩ :=
-    inquiry_is_safe source policy fork initial 3 0
-  obtain ⟨allSecond, _, secondBound, secondCharges, _⟩ :=
-    inquiry_is_safe source policy fork replacement 3 0
-  cases firstOutcome : (runInquiry source policy fork initial 3 0).outcome with
-  | valid v =>
-    simp only [executePrivate, firstOutcome]
-    split
-    · split
-      · exact finish_is_safe source fork _ 1 0 evidenceVerified afterCleanup allFirst (by dsimp; omega)
-          firstCharges (by omega) (by omega)
-      · split
-        · apply finish_is_safe source fork _ 1 1 evidenceVerified afterCleanup
-          · intro log member
-            rcases List.mem_append.mp member with first | second
-            · exact allFirst log first
-            · exact allSecond log second
-          · simpa [responseRequests, List.map_append, List.sum_append] using
-              Nat.add_le_add firstBound secondBound
-          · simpa [formatCharges, responseRequests, List.map_append, List.sum_append] using
-              Nat.add_le_add firstCharges secondCharges
-          · omega
-          · omega
-        · exact finish_is_safe source fork _ 1 0 evidenceVerified afterCleanup allFirst (by omega)
-            firstCharges (by omega) (by omega)
-    · exact finish_is_safe source fork _ 0 0 evidenceVerified afterCleanup allFirst (by omega)
-        firstCharges (by omega) (by omega)
-  | invalid _ | cancelled | executionError =>
-      simp only [executePrivate, firstOutcome]
-      exact finish_is_safe source fork _ 0 0 evidenceVerified afterCleanup allFirst (by omega)
-        firstCharges (by omega) (by omega)
-
-theorem finish_accepts_only_valid (source : Source) (policy : Policy) (fork : Fork)
-    (r : InquiryResult) (reviews reconsiderations : Nat) (evidenceVerified : Bool)
-    (o : Observation) (v : Verdict)
-    (valid : ∀ candidate, r.outcome = .valid candidate → validVerdict policy candidate = true)
-    (accepted : (finish source fork r reviews reconsiderations evidenceVerified o).terminal = .decision v) :
-    validVerdict policy v = true := by
-  simp only [finish] at accepted
-  split at accepted
-  · cases outcome : r.outcome <;> simp [terminalOf, outcome] at accepted
-    rename_i candidate
-    subst candidate
-    exact valid v outcome
-  · contradiction
-
-theorem private_accepts_only_valid (source : Source) (policy : Policy) (fork : Fork)
-    (initial replacement : Nat → AttemptInput) (review : Review)
-    (evidenceVerified : Bool) (afterReview afterCleanup : Observation) (v : Verdict)
-    (accepted : (executePrivate source policy fork initial replacement review
-      evidenceVerified afterReview afterCleanup).terminal = .decision v) : validVerdict policy v = true := by
-  have firstValid := inquiry_accepts_only_valid_candidate source policy fork initial 3 0
-  have secondValid := inquiry_accepts_only_valid_candidate source policy fork replacement 3 0
-  simp only [executePrivate] at accepted
-  split at accepted
-  · split at accepted
-    · split at accepted
-      · exact finish_accepts_only_valid source policy fork _ 1 0 evidenceVerified afterCleanup v
-          (by intro candidate impossible; cases impossible) accepted
-      · split at accepted
-        · exact finish_accepts_only_valid source policy fork _ 1 1 evidenceVerified afterCleanup v secondValid accepted
-        · exact finish_accepts_only_valid source policy fork _ 1 0 evidenceVerified afterCleanup v firstValid accepted
-    · exact finish_accepts_only_valid source policy fork _ 0 0 evidenceVerified afterCleanup v firstValid accepted
-  · exact finish_accepts_only_valid source policy fork _ 0 0 evidenceVerified afterCleanup v firstValid accepted
-
-theorem finish_rechecks_currentness (source : Source) (fork : Fork) (r : InquiryResult)
-    (reviews reconsiderations : Nat) (evidenceVerified : Bool) (o : Observation)
-    (stale : qualified source o = false) :
-    (finish source fork r reviews reconsiderations evidenceVerified o).terminal = .cancelled := by
-  simp [finish, stale]
-
--- A stale or cancelled operation emits no failure notice; retained evidence still grants no authority.
-theorem stale_terminal_emits_no_notice (source : Source) (fork : Fork) (r : InquiryResult)
-    (reviews reconsiderations : Nat) (evidenceVerified : Bool) (o : Observation)
-    (stale : qualified source o = false) :
-    (finish source fork r reviews reconsiderations evidenceVerified o).notices = [] := by
-  simp [finish, stale]
-
 -- Setup refuses absent full projection, non-distinct children or unavailable private resources without fallback.
 structure Setup where
   child : SessionId
@@ -801,29 +603,209 @@ def setupAdmitted (source : Source) (setup : Setup) : Bool :=
   setup.child != source.session && setup.fullProjectionAvailable &&
     setup.freshPrivateLocation && setup.filesystemReady
 
-def runOwnedDecision (source : Source) (policy : Policy) (setup : Setup)
-    (initial replacement : Nat → AttemptInput) (review : Review)
-    (evidenceVerified : Bool) (afterReview afterCleanup : Observation) : PrivateResult :=
-  let fork := fullFork source (effectiveThinkingCap setup) setup.child setup.resultPath setup.sessionFile
-  if setupAdmitted source setup then
-    executePrivate source policy fork initial replacement review evidenceVerified afterReview afterCleanup
-  else finish source fork ⟨.executionError, [], []⟩ 0 0 evidenceVerified afterCleanup
+-- The host supplies the cycle count, the same pre-decision source and separate role histories.
+-- Audit validation, lookup limits and cycle transitions are refined in unlock-review-boundary.
+structure DecisionInputs where
+  priorRejections : Nat
+  advocate : List String → Nat → AttemptInput
+  reviewEnabled : Bool
+  auditor : Setup
+  audit : Fork → List String → Verdict → Review × Observation
+  evidenceVerified : Bool
+  afterCleanup : Observation
 
-theorem owned_execution_is_safe (source : Source) (policy : Policy) (setup : Setup)
-    (initial replacement : Nat → AttemptInput) (review : Review)
-    (evidenceVerified : Bool) (afterReview afterCleanup : Observation) :
-    PrivateSafe source (fullFork source (effectiveThinkingCap setup) setup.child setup.resultPath setup.sessionFile)
-      (runOwnedDecision source policy setup initial replacement review evidenceVerified afterReview afterCleanup) := by
+def auditorFork (source : Source) (advocate : Fork) (setup : Setup) : Option Fork :=
+  if setupAdmitted source setup && setup.child != advocate.child &&
+      setup.resultPath != advocate.resultPath && setup.sessionFile != advocate.sessionFile then
+    some { advocate with child := setup.child, resultPath := setup.resultPath, sessionFile := setup.sessionFile }
+  else none
+
+theorem distinct_private_roles (source : Source) (advocate auditor : Fork) (setup : Setup)
+    (created : auditorFork source advocate setup = some auditor) :
+    auditor.child ≠ advocate.child ∧ auditor.child ≠ source.session ∧
+    auditor.resultPath ≠ advocate.resultPath ∧ auditor.conversation = advocate.conversation ∧
+    auditor.providerModel = advocate.providerModel ∧ auditor.thinking = advocate.thinking := by
+  unfold auditorFork at created
+  split at created <;> simp_all [setupAdmitted]
+  subst auditor; simp_all
+
+-- Count Advocate file responses and logical audit submissions separately, not transport retries or billing.
+structure Negotiation where
+  terminal : Terminal
+  attempts : List AttemptLog
+  corrections : List String
+  reviewCalls : Nat
+  reconsiderations : Nat
+  newRejections : Nat
+  deriving DecidableEq, Repr
+
+def conclude (r : InquiryResult) (t : Terminal) (reviews charges : Nat := 0) : Negotiation :=
+  ⟨t, r.attempts, r.corrections, reviews, 0, charges⟩
+
+def reconsider (r : InquiryResult) (next : Negotiation) : Negotiation :=
+  { next with
+    attempts := r.attempts ++ next.attempts, corrections := r.corrections ++ next.corrections,
+    reviewCalls := next.reviewCalls + 1, reconsiderations := next.reconsiderations + 1,
+    newRejections := next.newRejections + 1 }
+
+-- Only a reviewed stop can spend rejection fuel. Feedback stays private; a concession bypasses further audit.
+def negotiate (source : Source) (policy : Policy) (fork : Fork) (inputs : DecisionInputs) :
+    Nat → List String → Negotiation
+  | 0, _ => ⟨.cancelled, [], [], 0, 0, 0⟩
+  | fuel + 1, feedback =>
+    let r := runInquiry source policy fork (inputs.advocate feedback) 3 0
+    match r.outcome with
+    | .valid v =>
+      if v.action == .unlock && inputs.reviewEnabled then
+        match auditorFork source fork inputs.auditor with
+        | none => conclude r .reviewIncomplete
+        | some auditor =>
+          let (answer, observed) := inputs.audit auditor feedback v
+          if !qualified source observed then conclude r .cancelled 1
+          else match answer with
+            | .supported => conclude r (.decision v) 1
+            | .incomplete => conclude r .reviewIncomplete 1
+            | .askOnly => conclude r .askOnly 1
+            | .challenged objection =>
+              if fuel = 0 then conclude r .disagreement 1 1
+              else reconsider r (negotiate source policy fork inputs fuel (feedback ++ [objection]))
+      else conclude r (.decision v)
+    | .executionError => conclude r .executionError
+    | .cancelled => conclude r .cancelled
+    | .invalid _ => conclude r .decisionFailed
+
+-- Every rebuttal consumes one prior rejection; spending the last unit ends the decision without a reply.
+def NegotiationSafe (policy : Policy) (fork : Fork) (fuel : Nat) (n : Negotiation) : Prop :=
+  (∀ log ∈ n.attempts, AttemptSafe fork log) ∧
+  responseRequests n.attempts ≤ 3 * fuel ∧ formatCharges n.attempts ≤ responseRequests n.attempts ∧
+  n.reviewCalls ≤ fuel ∧ n.reconsiderations ≤ fuel - 1 ∧
+  n.reconsiderations ≤ n.newRejections ∧ n.newRejections ≤ n.reviewCalls ∧
+  (∀ v, n.terminal = .decision v → validVerdict policy v = true) ∧
+  (0 < fuel → n.newRejections = fuel → n.terminal = .disagreement)
+
+theorem negotiation_is_safe (source : Source) (policy : Policy) (fork : Fork) (inputs : DecisionInputs)
+    (fuel : Nat) (feedback : List String) :
+    NegotiationSafe policy fork fuel (negotiate source policy fork inputs fuel feedback) := by
+  induction fuel generalizing feedback with
+  | zero => simp [negotiate, NegotiationSafe, responseRequests, formatCharges]
+  | succ fuel ih =>
+    obtain ⟨safe, _, bound, costs, _⟩ := inquiry_is_safe source policy fork (inputs.advocate feedback) 3 0
+    have valid := inquiry_accepts_only_valid_candidate source policy fork (inputs.advocate feedback) 3 0
+    rw [negotiate]
+    simp only
+    split
+    · rename_i v accepted
+      have ok := valid v accepted
+      split
+      · split
+        · exact ⟨safe, by simp only [conclude]; omega, costs, by simp [conclude] <;> omega⟩
+        · split
+          · exact ⟨safe, by simp only [conclude]; omega, costs, by simp [conclude] <;> omega⟩
+          · split
+            · exact ⟨safe, by simp only [conclude]; omega, costs, by simp [conclude, ok] <;> omega⟩
+            · exact ⟨safe, by simp only [conclude]; omega, costs, by simp [conclude] <;> omega⟩
+            · exact ⟨safe, by simp only [conclude]; omega, costs, by simp [conclude] <;> omega⟩
+            · rename_i objection _
+              split
+              · exact ⟨safe, by simp only [conclude]; omega, costs, by simp [conclude] <;> omega⟩
+              · obtain ⟨later, limit, charges, reviews, retries, lower, upper, origin, third⟩ :=
+                  ih (feedback ++ [objection])
+                simp only [reconsider, NegotiationSafe, responseRequests, formatCharges,
+                  List.map_append, List.sum_append]
+                unfold responseRequests at bound costs limit charges
+                unfold formatCharges at costs charges
+                refine ⟨?_, by omega, by omega, by omega, by omega, by omega, by omega, origin, ?_⟩
+                · intro log member
+                  exact (List.mem_append.mp member).elim (safe log) (later log)
+                · intro _ full; exact third (by omega) (by omega)
+      · exact ⟨safe, by simp only [conclude]; omega, costs, by simp [conclude, ok] <;> omega⟩
+    all_goals refine ⟨safe, by simp only [conclude]; omega, costs, ?_⟩; simp [conclude]
+
+-- Release both owned roles on the single terminal handoff. Only technical failures have session-file evidence.
+structure PrivateResult extends Negotiation where
+  mainConversation : List String
+  notices : List HumanNotice
+  child : SessionId
+  cleanupDrained : Bool
+  revokedFileAuthority : Bool
+  cancelledSessions : List SessionId
+  selectedSession : SessionId
+  handoffs : List Terminal
+  deriving DecidableEq, Repr
+
+def ownedChildren (fork : Fork) (inputs : DecisionInputs) (reviews : Nat) : List SessionId :=
+  if reviews = 0 then [fork.child] else [fork.child, inputs.auditor.child]
+
+def finish (source : Source) (fork : Fork) (inputs : DecisionInputs) (n : Negotiation) : PrivateResult :=
+  let terminal := if qualified source inputs.afterCleanup then n.terminal else .cancelled
+  let notices := match terminal with
+    | .decisionFailed | .executionError =>
+        [{ summary := "private decision failed", evidence := evidenceOf fork inputs.evidenceVerified }]
+    | _ => []
+  { n with
+    terminal, mainConversation := source.effectiveConversation, notices, child := fork.child,
+    cleanupDrained := true, revokedFileAuthority := true,
+    cancelledSessions := ownedChildren fork inputs n.reviewCalls,
+    selectedSession := source.session, handoffs := [terminal] }
+
+def executePrivate (source : Source) (policy : Policy) (fork : Fork) (inputs : DecisionInputs) : PrivateResult :=
+  finish source fork inputs (negotiate source policy fork inputs (3 - inputs.priorRejections) [])
+
+-- Bounds compose across all joined attempts; stale cleanup suppresses publication, not earlier charges.
+def PrivateSafe (source : Source) (policy : Policy) (fork : Fork) (inputs : DecisionInputs)
+    (r : PrivateResult) : Prop :=
+  (∀ log ∈ r.attempts, AttemptSafe fork log) ∧
+  responseRequests r.attempts ≤ 9 ∧ formatCharges r.attempts ≤ responseRequests r.attempts ∧
+  r.reviewCalls ≤ 3 - inputs.priorRejections ∧ r.reconsiderations ≤ 2 ∧
+  r.reconsiderations ≤ r.newRejections ∧ r.newRejections ≤ r.reviewCalls ∧
+  (∀ v, r.terminal = .decision v → validVerdict policy v = true) ∧
+  r.mainConversation = source.effectiveConversation ∧ r.child = fork.child ∧
+  r.cleanupDrained = true ∧ r.handoffs = [r.terminal] ∧
+  r.revokedFileAuthority = true ∧ r.cancelledSessions = ownedChildren fork inputs r.reviewCalls ∧
+  r.selectedSession = source.session ∧ r.notices.length ≤ 1 ∧
+  (∀ notice ∈ r.notices,
+    notice.evidence = .unavailable ∨ notice.evidence = .retained fork.sessionFile) ∧
+  ((r.terminal = .decisionFailed ∨ r.terminal = .executionError) ↔ r.notices.length = 1)
+
+theorem finish_is_safe (source : Source) (policy : Policy) (fork : Fork) (inputs : DecisionInputs)
+    (n : Negotiation) (safe : NegotiationSafe policy fork (3 - inputs.priorRejections) n) :
+    PrivateSafe source policy fork inputs (finish source fork inputs n) := by
+  obtain ⟨logs, bound, charges, reviews, retries, lower, upper, origin, _⟩ := safe
+  refine ⟨logs, Nat.le_trans bound (by omega), charges, reviews, Nat.le_trans retries (by omega),
+    lower, upper, ?_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_⟩
+  · simp only [finish]; split
+    · exact origin
+    · simp
+  · simp only [finish]
+    cases qualified source inputs.afterCleanup <;> cases n.terminal <;>
+      cases inputs.evidenceVerified <;> simp [evidenceOf]
+
+theorem private_execution_is_safe (source : Source) (policy : Policy) (fork : Fork) (inputs : DecisionInputs) :
+    PrivateSafe source policy fork inputs (executePrivate source policy fork inputs) :=
+  finish_is_safe source policy fork inputs _ (negotiation_is_safe source policy fork inputs _ [])
+
+theorem finish_rechecks_currentness (source : Source) (fork : Fork) (inputs : DecisionInputs)
+    (n : Negotiation) (stale : qualified source inputs.afterCleanup = false) :
+    (finish source fork inputs n).terminal = .cancelled ∧ (finish source fork inputs n).notices = [] := by
+  simp [finish, stale]
+
+-- An unavailable Advocate setup fails closed, without a fresh-context fallback.
+def runOwnedDecision (source : Source) (policy : Policy) (setup : Setup) (inputs : DecisionInputs) : PrivateResult :=
+  let fork := fullFork source (effectiveThinkingCap setup) setup.child setup.resultPath setup.sessionFile
+  if setupAdmitted source setup then executePrivate source policy fork inputs
+  else finish source fork inputs ⟨.executionError, [], [], 0, 0, 0⟩
+
+theorem owned_execution_is_safe (source : Source) (policy : Policy) (setup : Setup) (inputs : DecisionInputs) :
+    PrivateSafe source policy (fullFork source (effectiveThinkingCap setup) setup.child setup.resultPath setup.sessionFile)
+      inputs (runOwnedDecision source policy setup inputs) := by
   unfold runOwnedDecision
   split
-  · exact private_execution_is_safe source policy _ initial replacement review evidenceVerified afterReview afterCleanup
-  · apply finish_is_safe <;> simp [responseRequests, formatCharges]
+  · exact private_execution_is_safe source policy _ inputs
+  · apply finish_is_safe; simp [NegotiationSafe, responseRequests, formatCharges]; omega
 
 theorem no_fresh_context_fallback (source : Source) (policy : Policy) (setup : Setup)
-    (initial replacement : Nat → AttemptInput) (review : Review)
-    (evidenceVerified : Bool) (afterReview afterCleanup : Observation)
-    (unavailable : setup.fullProjectionAvailable = false) :
-    (runOwnedDecision source policy setup initial replacement review evidenceVerified afterReview afterCleanup).attempts = [] := by
+    (inputs : DecisionInputs) (unavailable : setup.fullProjectionAvailable = false) :
+    (runOwnedDecision source policy setup inputs).attempts = [] := by
   simp [runOwnedDecision, setupAdmitted, unavailable, finish]
 
 theorem owned_child_is_distinct (source : Source) (setup : Setup)
@@ -1015,6 +997,7 @@ inductive MainEntry where
   | exhaustion
   | quietUnlock (reasonType reason : String)
   | quietCallback (reasonType reason : String)
+  | humanDisagreement
   | excludedAudit
   | legacyPrivateExchange
   deriving DecidableEq, Repr
@@ -1037,12 +1020,14 @@ structure CommitResult where
 -- Non-recovery commit path. The parent gate for a live tracked task is modeled
 -- in watchdog-failure-recovery.idea.lean; it can consume a safe failure as an
 -- ordinary continuation before this untracked/final stop path is reached.
+-- Ask-only and incomplete review are routed by separate host gates, never by accepting the original proposal here.
 def commitTerminal (o : Observation) (s : RuntimeState) (p : Publication) : CommitResult :=
   let unchanged : CommitResult := ⟨s, p, [], false⟩
   if !qualified p.source o || !s.locked || !s.decisionOpen || p.acknowledged then unchanged
   else
     match p.terminal with
-    | .cancelled => ⟨cancelDecision s, p, [], false⟩
+    | .cancelled | .reviewIncomplete | .askOnly => ⟨cancelDecision s, p, [], false⟩
+    | .disagreement => ⟨manualUnlock s, { p with acknowledged := true }, [.humanDisagreement], false⟩
     | .executionError => ⟨manualUnlock s, p, [], false⟩
     | .decisionFailed =>
         ⟨{ s with decisionOpen := false, decisionFailed := true },
@@ -1204,8 +1189,8 @@ theorem commit_budget_is_bounded (o : Observation) (s : RuntimeState) (p : Publi
   split
   · exact bound
   · cases terminal : p.terminal with
-    | cancelled => simpa only [terminal, cancelDecision] using bound
-    | executionError => simpa only [terminal, manualUnlock, cancelDecision] using bound
+    | cancelled | reviewIncomplete | askOnly => simpa only [terminal, cancelDecision] using bound
+    | executionError | disagreement => simpa only [terminal, manualUnlock, cancelDecision] using bound
     | decisionFailed => simpa only [terminal] using bound
     | decision v =>
         simp only
@@ -1317,7 +1302,7 @@ theorem unconfirmed_receipt_cannot_start_main_work (o : Observation) (s : Runtim
   split
   · rfl
   · cases p.terminal with
-    | cancelled | executionError | decisionFailed => rfl
+    | cancelled | executionError | decisionFailed | disagreement | reviewIncomplete | askOnly => rfl
     | decision v =>
         simp only
         split
@@ -1370,7 +1355,7 @@ theorem recovery_is_history_only (entries : List MainEntry) :
 theorem private_and_quiet_entries_are_not_model_input (kind reason : String) :
     modelProjection (.quietUnlock kind reason) = [] ∧
     modelProjection (.quietCallback kind reason) = [] ∧
-    modelProjection .excludedAudit = [] ∧ modelProjection .legacyPrivateExchange = [] := by
+    modelProjection .humanDisagreement = [] ∧ modelProjection .excludedAudit = [] ∧ modelProjection .legacyPrivateExchange = [] := by
   simp [modelProjection]
 
 -- Deterministic examples illustrate three invalid responses and two corrections without proving LLM judgment.
@@ -1452,9 +1437,9 @@ def ProcessSafety : Prop :=
   (∀ source policy fork input, AttemptSafe fork (runAttempt source policy fork input)) ∧
   (∀ source policy fork inputs fuel index,
     InquirySafe fork fuel (runInquiry source policy fork inputs fuel index)) ∧
-  (∀ source policy fork initial replacement review evidenceVerified afterReview afterCleanup,
-    PrivateSafe source fork
-      (executePrivate source policy fork initial replacement review evidenceVerified afterReview afterCleanup)) ∧
+  (∀ source policy fork inputs, PrivateSafe source policy fork inputs (executePrivate source policy fork inputs)) ∧
+  (∀ source policy fork inputs fuel feedback,
+    NegotiationSafe policy fork fuel (negotiate source policy fork inputs fuel feedback)) ∧
   (∀ o s p, qualified p.source o = false → commitTerminal o s p = ⟨s, p, [], false⟩) ∧
   (∀ o s p, p.acknowledged = true → commitTerminal o s p = ⟨s, p, [], false⟩) ∧
   (∀ o s p, s.primaryAttempt ≤ s.maxContinue →
@@ -1469,7 +1454,7 @@ def ProcessSafety : Prop :=
     (recoverHistory entries).resultAuthority = none ∧ (recoverHistory entries).locked = false)
 
 theorem process_is_correct : ProcessSafety := by
-  exact ⟨attempt_is_safe, inquiry_is_safe, private_execution_is_safe,
+  exact ⟨attempt_is_safe, inquiry_is_safe, private_execution_is_safe, negotiation_is_safe,
     stale_terminal_has_no_effect, duplicate_terminal_has_no_effect, commit_budget_is_bounded,
     confirmed_or_unknown_receipt_never_refunds, callback_suspension_blocks_inquiry_and_exhaustion,
     unconfirmed_receipt_cannot_start_main_work, exhaustion_publication_is_safe,
@@ -1478,7 +1463,7 @@ theorem process_is_correct : ProcessSafety := by
 
 end OfficialPiIdleInquiry
 
--- Report checked foundations and deterministic modeled outcome through stdout only.
+-- Report standard foundations (propext, Classical.choice, Quot.sound) and deterministic outcomes only.
 #print axioms OfficialPiIdleInquiry.process_is_correct
 
 def main : IO Unit := do
@@ -1492,4 +1477,4 @@ def main : IO Unit := do
   IO.println s!"Presentation-only row keeps both ownership handlers inert: {decide (blank = parent)}"
   IO.println "Activity: managed work blocks idle; a new idle interval rejects the former timer."
   IO.println s!"Reported prerequisite guidance: {repr (OfficialPiIdleInquiry.repeatedActionGuidance (.unresolved "fresh user apply invocation"))}"
-  IO.println "process_is_correct: modeled one-response/write join, three/six bounds, same-child correction and one reconsideration, terminal-only handoff, one bounded human-only failure notice naming the exact fork's session file, source guards, primary continuation accounting, receipt uncertainty, callback suspension, presentation-only ownership, history-only recovery. Host/provider boundary observations and eventual return are assumptions; no LLM-quality, hardware, or final-wire claim."
+  IO.println "process_is_correct: modeled one-response/write join, three responses per Advocate submission, at most nine per decision, up to two same-child rebuttals within the remaining cycle allowance, separate private Auditor, terminal-only handoff, one bounded human-only failure notice naming the exact fork's session file, source guards, primary continuation accounting, receipt uncertainty, callback suspension, presentation-only ownership, history-only recovery. Host/provider boundary observations and eventual return are assumptions; no overall task termination, LLM-quality, hardware, or final-wire claim."

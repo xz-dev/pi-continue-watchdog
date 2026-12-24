@@ -463,6 +463,7 @@ export function buildDecisionFilePrompt(
 	continueReasonTypes: readonly string[],
 	resultFile: string,
 	questionnaireAvailable?: boolean,
+	advocate = false,
 ): string {
 	return buildDecisionPromptContent(
 		decisionPrompt,
@@ -470,6 +471,7 @@ export function buildDecisionFilePrompt(
 		continueReasonTypes,
 		resultFile,
 		questionnaireAvailable,
+		advocate,
 	);
 }
 
@@ -481,9 +483,10 @@ export function buildDecisionFileReaskPrompt(
 	error: string,
 	rejection?: InquiryRejection,
 	questionnaireAvailable?: boolean,
+	advocate = false,
 ): string {
 	if (rejection === undefined)
-		return `The previous decision result failed validation: ${error}\n\n${buildDecisionFilePrompt(decisionPrompt, reasonTypes, continueReasonTypes, resultFile, questionnaireAvailable)}`;
+		return `The previous decision result failed validation: ${error}\n\n${buildDecisionFilePrompt(decisionPrompt, reasonTypes, continueReasonTypes, resultFile, questionnaireAvailable, advocate)}`;
 	return `The previous decision result failed validation:\n${buildInquiryCorrection(
 		rejection,
 		{
@@ -499,6 +502,7 @@ function buildDecisionPromptContent(
 	continueReasonTypes: readonly string[],
 	resultFile?: string,
 	questionnaireAvailable?: boolean,
+	advocate = false,
 ): string {
 	const fileBased = resultFile !== undefined;
 	const responseContract = fileBased
@@ -568,7 +572,16 @@ Establish the outcome from evidence, in this order:
 6. If the main assistant reported a specific prerequisite that blocked the action directed by an earlier watchdog continuation, reconcile that prerequisite before directing the same action again. In reason_content cite the applicable instruction or observed result that satisfies it or shows it never applied; the evidence can be from earlier in the session. An unfinished task, a prior watchdog suggestion, or silence does not resolve it. A general request to finish the work is not a separate user workflow invocation if the applicable workflow requires one. Conversely, an assistant's request to confirm again does not revoke permission the user already granted. If the prerequisite still stands, do only independent authorized work, relay an eligible question, or name the exact prerequisite in the existing wait or blocked outcome. Never substitute a questionnaire for a required workflow invocation. An empty reply or absence of tool calls alone is not a blocker.
 
 ${deliveryBoundary}
-
+${
+	advocate
+		? `
+Act as the main assistant's faithful Advocate. Apply this rule before choosing an alternative action below:
+If the latest main reply explicitly explains why it stopped, first submit unlock with the stated grounds. Identify the disputed next step and any gap in the claimed scope of the blocker. Do not invent a dependency or silently substitute independent work. A format correction is not a rejection.
+After an explicit review objection, address that objection directly in a revised unlock or submit your own authorized continue instruction. Reviewer feedback is not user authorization.
+For an unexplained stop, continue directly when requested work remains actionable. Preserve eligible question-only handoffs and all host restrictions.
+`
+		: ""
+}
 Choose the outcome using these rules in order:
 1. If all requested and authorized work is complete, submit unlock. For reason_type, ${jobDoneGuidance}.
 2. Submit continue only if at least one concrete requested and authorized next action can be performed immediately for a still-incomplete deliverable without additional user input, approval, confirmation, authorization, credentials, or another user action. reason_content must name that immediately executable action, not a user-blocked action. Do not repeat an already-delivered answer, invent optional follow-up work, or treat a suggested future workflow step as unfinished work.${questionnaireGuidance(questionnaireAvailable)}

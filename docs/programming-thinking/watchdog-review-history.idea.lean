@@ -145,7 +145,8 @@ theorem new_session_id_changes_no_history {OperationalState : Type}
 -- Captured view and parent source IDs persist without prompts, paths, raw invalid bodies, or child transcripts.
 inductive Inquiry where
   | initial
-  | reconsideration
+  | firstReconsideration
+  | secondReconsideration
   deriving DecidableEq, BEq, Repr
 
 structure Association where
@@ -154,6 +155,33 @@ structure Association where
   childId : Nat
   inquiry : Inquiry
   deriving DecidableEq, BEq, Repr
+
+-- Keep local inquiry identity independent of format attempt and the user-cycle count.
+def Inquiry.localRound : Inquiry → Nat
+  | .initial => 1
+  | .firstReconsideration => 2
+  | .secondReconsideration => 3
+
+-- Diagnostics retain optional Auditor identity and reported scope/value, never guessed usage or raw evidence.
+inductive AuditDisposition where
+  | supported | challenged | askOnly | abstained | notSubmitted | incomplete | staleOrCancelled
+  deriving DecidableEq, Repr
+
+structure AuditDiagnostic where
+  entryId : Nat
+  proposal : Association
+  auditorId : Option Nat
+  disposition : AuditDisposition
+  cycleRejections : Fin 4
+  reportedUsage : Option (String × Nat)
+  deriving Repr
+
+structure HumanDisagreement where
+  entryId : Nat
+  proposal : Association
+  safeGrounds : String
+  safeObjection : String
+  deriving Repr
 
 inductive Opinion where
   | continueWork
@@ -189,6 +217,8 @@ inductive NativeRecord where
   | legacy (record : ReviewRecord)
   | privateStart (record : PrivateStart)
   | privateResponse (record : PrivateResponse)
+  | audit (record : AuditDiagnostic)
+  | disagreement (notice : HumanDisagreement)
   | ordinary (entryId payload : Nat)
   | canonical (entryId payload : Nat)
   deriving Repr
@@ -197,6 +227,8 @@ def NativeRecord.entryId : NativeRecord → Nat
   | .legacy r => r.entryId
   | .privateStart r => r.parent.entryId
   | .privateResponse r => r.entryId
+  | .audit r => r.entryId
+  | .disagreement n => n.entryId
   | .ordinary id _ | .canonical id _ => id
 
 -- Host supplies active ancestry and compaction-aware eligibility at each association boundary.
@@ -259,6 +291,8 @@ def recoverPrivateOne (eligible : List Nat) (start : PrivateStart)
 inductive Recovered where
   | legacy (review : HistoricalReview)
   | privateReview (review : PrivateHistory)
+  | audit (record : AuditDiagnostic)
+  | humanOnlyThreeOfThree (notice : HumanDisagreement)
   deriving Repr
 
 def recoverNative {OperationalState : Type} (live : OperationalState)
@@ -268,6 +302,8 @@ def recoverNative {OperationalState : Type} (live : OperationalState)
     | .legacy record => some (.legacy (recoverOne (host.eligibleSourcesAt record.entryId) record))
     | .privateStart start => some (.privateReview
         (recoverPrivateOne (host.eligibleSourcesAt start.parent.entryId) start active))
+    | .audit r => some (.audit r)
+    | .disagreement n => some (.humanOnlyThreeOfThree n)
     | _ => none)
 
 -- Context projection excludes all association records; only ordinary or canonical payloads survive.
@@ -372,6 +408,19 @@ theorem private_records_are_context_excluded (start : PrivateStart) (response : 
     parentContext (.privateStart start :: .privateResponse response :: records) =
       parentContext records := rfl
 
+-- An active 3/3 notice reopens for humans, not as model input or a new publication.
+theorem audit_and_disagreement_are_private (diagnostic : AuditDiagnostic) (notice : HumanDisagreement)
+    (records : List NativeRecord) :
+    parentContext (.audit diagnostic :: .disagreement notice :: records) = parentContext records ∧
+    (recoverNative () ⟨[diagnostic.entryId, notice.entryId], fun _ => []⟩
+      [.audit diagnostic, .disagreement notice]).2 = [.audit diagnostic, .humanOnlyThreeOfThree notice] := by
+  simp [parentContext, recoverNative, activeRecords, NativeRecord.entryId]
+
+theorem separate_reconsiderations (start : PrivateStart) (response : PrivateResponse)
+    (different : response.association.inquiry.localRound ≠ start.association.inquiry.localRound) :
+    responseMatches start response = false :=
+  wrong_child_or_inquiry_is_rejected start response (.inr fun same => different (congrArg Inquiry.localRound same))
+
 theorem legacy_recovery_is_retained (eligible : List Nat) (record : ReviewRecord) :
     (recoverNative () ⟨[record.entryId], fun _ => eligible⟩ [.legacy record]).2 =
       [.legacy (recoverOne eligible record)] := by
@@ -445,6 +494,12 @@ def private_correctness_statement : Prop :=
     start.parent.interrupted = true →
     (recoverPrivateOne sources start first).review.complete =
       (recoverPrivateOne sources start second).review.complete) ∧
+  (∀ diagnostic notice records,
+    parentContext (.audit diagnostic :: .disagreement notice :: records) = parentContext records ∧
+    (recoverNative () ⟨[diagnostic.entryId, notice.entryId], fun _ => []⟩
+      [.audit diagnostic, .disagreement notice]).2 = [.audit diagnostic, .humanOnlyThreeOfThree notice]) ∧
+  (∀ (start : PrivateStart) (response : PrivateResponse), response.association.inquiry.localRound ≠ start.association.inquiry.localRound →
+    responseMatches start response = false) ∧
   (∀ (sources : List Nat) (record : ReviewRecord),
     (recoverNative () ⟨[record.entryId], fun _ => sources⟩ [.legacy record]).2 =
       [.legacy (recoverOne sources record)])
@@ -455,7 +510,8 @@ theorem process_is_correct : legacy_correctness_statement ∧ private_correctnes
     private_records_are_context_excluded, selected_native_record_is_active,
     interruption_never_publishes, recovery_terminates, private_sources_are_active_and_prior,
     private_parent_query_not_required, private_missing_response_is_incomplete,
-    private_interruption_owes_no_response, legacy_recovery_is_retained⟩
+    private_interruption_owes_no_response, audit_and_disagreement_are_private,
+    separate_reconsiderations, legacy_recovery_is_retained⟩
 
 -- Accepted Lean foundations are propext, Classical.choice, and Quot.sound; no domain axioms are introduced.
 #print axioms process_is_correct
@@ -497,7 +553,7 @@ def exampleChecks : Bool × Bool := Id.run do
   let wrongChild := { response with
     entryId := 13, association := { key with childId := 8 } }
   let wrongInquiry := { response with
-    entryId := 14, association := { key with inquiry := .reconsideration } }
+    entryId := 14, association := { key with inquiry := .firstReconsideration } }
   let traffic := [NativeRecord.privateStart start, .privateResponse invalid, .privateResponse response,
     .privateResponse wrongChild, .privateResponse wrongInquiry]
   let privateHistory := recoverPrivateOne [2, 3] start traffic
@@ -520,4 +576,4 @@ end WatchdogReviewHistory
 -- Executable summary performs deterministic computation and stdout only; no storage, process, or provider effects.
 def main : IO Unit := do
   let (legacy, privateHistory) := WatchdogReviewHistory.exampleChecks
-  IO.println s!"History checks: legacy={legacy}; private={privateHistory}; exact association; opinions do not publish; no parent query/file recovery; live state unchanged."
+  IO.println s!"History checks: legacy={legacy}; private={privateHistory}; distinct local rounds; diagnostics and 3/3 notices excluded from model context; opinions do not publish; no parent query/file recovery; live state unchanged."

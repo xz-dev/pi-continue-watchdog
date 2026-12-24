@@ -468,6 +468,180 @@ test("validation feedback starts the next single response in the same private ch
 	assert.equal(fixture.manager.getLeafId(), parentLeaf);
 });
 
+test("private negotiation holds both roles through three rejections and separate format corrections", {
+	timeout: 15_000,
+}, async (t) => {
+	const forks: WatchdogForkInput[] = [];
+	const fixture = await createFixture(t, (request) => {
+		const audit = ![1, 5, 7].includes(request);
+		const payload = !audit
+			? {
+					action: "unlock",
+					reason_type: "WAIT_USER",
+					reason_content: `Signing blocked ${request}`,
+				}
+			: request === 2
+				? { verdict: "reject" }
+				: request === 3
+					? { verdict: "reject", reason: "x".repeat(1001) }
+					: { verdict: "reject", reason: `Independent task ${request}` };
+		return [
+			{
+				type: "toolCall",
+				id: `result-${request}`,
+				name: "write",
+				arguments: {
+					path: forks[audit ? 1 : 0].resultFile,
+					content: JSON.stringify(payload),
+				},
+			},
+		];
+	});
+	const anchorId = fixture.manager.getLeafId();
+	assert.ok(anchorId);
+	const rounds: number[] = [];
+	const usageTotals: (number | undefined)[] = [];
+	const result = await runPrivateDecision({
+		runtime: {
+			fork(input) {
+				forks.push(input);
+				return fixture.runtime.fork(input);
+			},
+			dispose() {
+				fixture.runtime.dispose();
+			},
+		},
+		fork: {
+			parent: fixture.manager,
+			parentProviderRegistry: fixture.modelRuntime,
+			cwd: fixture.root,
+			model: "watchdog-test/local",
+			retryPolicy: "disabled",
+			anchorId,
+		},
+		reasonTypes: ["WAIT_USER"],
+		continueReasonTypes: ["WORK_REMAINS"],
+		isCurrent: () => true,
+		prompt: (_, feedback) => feedback ?? "Advocate initial",
+		correction: (error) => error,
+		audit: {
+			evidence: new Map(),
+			canAsk: false,
+			onVerdict: (_, __, round, _session, usage) => {
+				rounds.push(round);
+				usageTotals.push(usage?.totalTokens);
+			},
+		},
+	});
+	assert.equal(result.kind, "decision-failed");
+	if (result.kind === "decision-failed")
+		assert.equal(result.reviewFailure, "rejected");
+	assert.deepEqual(rounds, [1, 2, 3]);
+	assert.deepEqual(usageTotals, [8001, 8001, 8001]);
+	assert.deepEqual(
+		forks.map((input) => input.anchorId),
+		[anchorId, anchorId],
+	);
+	assert.notEqual(forks[0].resultFile, forks[1].resultFile);
+	assert.ok(forks.every((input) => !existsSync(input.resultFile)));
+	assert.equal(fixture.requests.length, 8);
+	const advocate = JSON.stringify(fixture.requests[6]);
+	const auditor = JSON.stringify(fixture.requests[7]);
+	assert.match(advocate, /Independent task 4.*Independent task 6/);
+	assert.match(
+		auditor,
+		/Signing blocked 1.*Signing blocked 5.*Signing blocked 7/,
+	);
+	assert.doesNotMatch(advocate, /independent stop Auditor/);
+	assert.doesNotMatch(auditor, /Advocate initial/);
+	assert.equal(fixture.manager.getLeafId(), anchorId);
+	assert.deepEqual(fixture.parentApi.getAllTools(), fixture.parentTools);
+});
+
+test("two private roles retain separate histories and files across two feedback rounds", {
+	timeout: 15_000,
+}, async (t) => {
+	let auditFile: string;
+	const fixture = await createFixture(t, (request, resultFile) =>
+		request === 7
+			? GATEWAY_FAILURE
+			: [
+					{
+						type: "toolCall",
+						id: `submission-${request}`,
+						name: "write",
+						arguments: {
+							path: request % 2 ? resultFile : auditFile,
+							content: JSON.stringify({ request }),
+						},
+					},
+				],
+	);
+	const agentDir = join(fixture.root, "audit-agent");
+	await mkdir(agentDir);
+	auditFile = join(agentDir, "decision.json");
+	await writeFile(auditFile, "{}", { mode: 0o600 });
+	const anchorId = fixture.manager.getLeafId();
+	assert.ok(anchorId);
+	const advocate = await fixture.fork({ anchorId });
+	await writeFile(
+		join(agentDir, "settings.json"),
+		JSON.stringify({ retry: { maxRetries: 1, baseDelayMs: 10_000 } }),
+	);
+	const auditor = await fixture.fork({
+		anchorId,
+		retryPolicy: "native",
+		agentDir,
+		resultFile: auditFile,
+		profile: { kind: "read-only-evidence", maxHelperCalls: 10 },
+	});
+	const ids = [advocate.sessionId, auditor.sessionId];
+	assert.notEqual(ids[0], ids[1]);
+	for (let round = 0; round < 3; round++) {
+		await advocate.prompt(`ADVOCATE_ONLY_${round}`);
+		await auditor.prompt(`AUDITOR_ONLY_${round}`);
+		assert.deepEqual([advocate.sessionId, auditor.sessionId], ids);
+		assert.equal(
+			JSON.parse(await readFile(fixture.resultFile, "utf8")).request,
+			2 * round + 1,
+		);
+		assert.equal(
+			JSON.parse(await readFile(auditFile, "utf8")).request,
+			2 * round + 2,
+		);
+	}
+	assert.equal(fixture.requests.length, 6);
+	for (const [index, role, other] of [
+		[4, "ADVOCATE", "AUDITOR"],
+		[5, "AUDITOR", "ADVOCATE"],
+	] as const) {
+		const context = JSON.stringify(fixture.requests[index]);
+		assert.match(context, /Existing delivery/);
+		for (const round of [0, 1, 2])
+			assert.ok(context.includes(`${role}_ONLY_${round}`));
+		assert.ok(!context.includes(`${other}_ONLY`));
+	}
+	let cancelled = false;
+	const unsubscribe = auditor.subscribe((event) => {
+		if (event.type === "auto_retry_start")
+			setImmediate(() => void auditor.abort());
+		if (
+			event.type === "auto_retry_end" &&
+			event.finalError === "Retry cancelled"
+		)
+			cancelled = true;
+	});
+	await auditor.prompt("Cancellation probe");
+	unsubscribe();
+	assert.equal(cancelled, true);
+	assert.equal(fixture.requests.length, 7);
+	await advocate.abort();
+	await Promise.all([advocate.dispose(), auditor.dispose()]);
+	await fixture.runtime.dispose();
+	assert.equal(fixture.manager.getLeafId(), anchorId);
+	assert.deepEqual(fixture.parentApi.getAllTools(), fixture.parentTools);
+});
+
 test("a missing result ends after one response without automatic compaction", {
 	timeout: 15_000,
 }, async (t) => {

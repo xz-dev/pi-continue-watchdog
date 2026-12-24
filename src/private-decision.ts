@@ -10,12 +10,16 @@ import {
 	runPrivateInquiry,
 } from "pi-extension-utils/private-inquiry";
 import type { InquiryRejection } from "pi-extension-utils/private-inquiry-feedback";
-
 import {
 	DECISION_INVALID_ATTEMPT_LIMIT,
 	type ValidDecision,
 	validateDecisionArguments,
 } from "./decision-protocol.js";
+import {
+	type AuditOptions,
+	createPrivateAudit,
+	privateReviewRole,
+} from "./private-audit.js";
 
 /**
  * Continue's policy adapter over the shared private inquiry core
@@ -24,8 +28,7 @@ import {
  *
  * The shared core owns the mechanism: one private /var/tmp directory with a
  * result file initialized to `{}`, one child created through the private
- * runtime's full fork, up to two inquiries in that same child (initial plus
- * at most one review-challenged reconsideration), each bounded to
+ * runtime's full fork, and bounded same-session inquiries, each limited to
  * DECISION_INVALID_ATTEMPT_LIMIT settled responses, with setup, file,
  * provider, cancelled and stale outcomes as typed failures.
  *
@@ -61,7 +64,13 @@ export interface PrivateDecisionStream {
 
 /** Content-free display observation; result attempts are not transport retries. */
 export interface PrivateDecisionProgress {
-	readonly stage: "waiting for model" | "validating" | "correcting";
+	readonly stage:
+		| "waiting for model"
+		| "validating"
+		| "correcting"
+		| "investigating · read";
+	readonly role?: "Auditor" | "Advocate";
+	readonly round?: number;
 	readonly inquiry: "initial" | "reconsideration";
 	readonly attempt: number;
 	readonly limit: number;
@@ -82,6 +91,7 @@ export type PrivateDecisionResult =
 export type { PrivateSessionEvidence };
 
 export interface PrivateDecisionOptions {
+	readonly audit?: AuditOptions;
 	readonly runtime: PrivateRuntime;
 	/** The caller supplies the retry policy; the core owns agentDir and resultFile. */
 	readonly fork: Omit<PrivateForkInput, "agentDir" | "resultFile">;
@@ -155,13 +165,27 @@ export function runPrivateDecision(
 	const {
 		reasonTypes,
 		continueReasonTypes,
+		audit,
 		review,
 		onProgress,
 		onResponse,
 		...rest
 	} = options;
+	let round = 0;
+	const negotiation = audit && createPrivateAudit(options, audit);
 	return runPrivateInquiry<PrivateDecisionCandidate>({
 		...rest,
+		...(negotiation && {
+			fork: {
+				...options.fork,
+				privateRole: `${privateReviewRole} Represent the main assistant's stated grounds faithfully.`,
+			},
+			reviewRounds: negotiation.reviewRounds,
+			onStarted: (event) => {
+				round++;
+				options.onStarted?.(event);
+			},
+		}),
 		...(onResponse === undefined ? {} : { onResponse }),
 		...(onProgress === undefined
 			? {}
@@ -176,6 +200,7 @@ export function runPrivateDecision(
 						)
 							return;
 						onProgress({
+							...(negotiation && { role: "Advocate" as const, round }),
 							stage: phase,
 							inquiry,
 							attempt: answer,
@@ -210,5 +235,5 @@ export function runPrivateDecision(
 							? review(decision)
 							: Promise.resolve(undefined),
 				}),
-	});
+	}).finally(negotiation?.close);
 }

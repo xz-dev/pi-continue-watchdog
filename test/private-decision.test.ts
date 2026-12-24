@@ -202,6 +202,97 @@ const VALID_UNLOCK =
 const VALID_CONTINUE =
 	'{"action":"continue","reason_type":" verifying ","reason_content":"Run tests."}';
 
+for (const mode of ["direct", "concede", "defend", "malformed"] as const) {
+	test(`private audit: ${mode}`, { timeout: 5000 }, async (t) => {
+		const { runtime, children } = createFakeRuntime(
+			t,
+			({ resultFile, responseIndex }) => {
+				if (resultFile.endsWith("decision.json")) {
+					return {
+						write:
+							mode === "direct" || (mode === "concede" && responseIndex > 1)
+								? VALID_CONTINUE
+								: VALID_UNLOCK,
+					};
+				}
+				return {
+					write:
+						mode === "malformed"
+							? "{}"
+							: JSON.stringify({
+									verdict: responseIndex === 1 ? "reject" : "accept",
+									reason: "Verify the missing check.",
+								}),
+				};
+			},
+		);
+		const verdicts: string[] = [];
+		const result = await runPrivateDecision(
+			baseOptions(runtime, {
+				audit: {
+					evidence: new Map(),
+					canAsk: false,
+					onVerdict: ({ verdict }) => verdicts.push(verdict),
+				},
+			}),
+		);
+		assert.equal(children.length, mode === "direct" ? 1 : 2);
+		if (mode === "malformed") {
+			assert.equal(result.kind, "decision-failed");
+			if (result.kind === "decision-failed")
+				assert.equal(result.reviewFailure, "incomplete");
+			assert.equal(children[1].prompts.length, 3);
+			assert.deepEqual(verdicts, []);
+		} else {
+			assert.equal(result.kind, "decision");
+			if (result.kind === "decision")
+				assert.equal(
+					result.decision.kind,
+					mode === "defend" ? "unlock" : "continue",
+				);
+			assert.deepEqual(
+				verdicts,
+				mode === "direct"
+					? []
+					: mode === "defend"
+						? ["reject", "accept"]
+						: ["reject"],
+			);
+		}
+	});
+}
+
+test("private snapshot lines never enter objection feedback or the disagreement summaries", async (t) => {
+	const line = "- [ ] 3.1 Unique private dependency detail";
+	const { runtime, children } = createFakeRuntime(t, ({ resultFile }) => ({
+		write: resultFile.endsWith("decision.json")
+			? VALID_UNLOCK.replace("Done.", `Blocked: ${line}`)
+			: JSON.stringify({
+					verdict: "reject",
+					reason: `Independent verification remains: ${line}`,
+				}),
+	}));
+	const summaries: string[] = [];
+	const result = await runPrivateDecision(
+		baseOptions(runtime, {
+			prompt: (_, feedback) => feedback ?? "Check",
+			audit: {
+				evidence: new Map([["tasks.md", line]]),
+				canAsk: false,
+				onVerdict: (verdict, proposal) =>
+					summaries.push(verdict.reason, proposal.reason),
+			},
+		}),
+	);
+	assert.equal(result.kind, "decision-failed");
+	assert.equal(summaries.length, 6);
+	assert.doesNotMatch(
+		JSON.stringify([summaries, children[0].prompts]),
+		/Unique private dependency detail/,
+	);
+	assert.match(children[0].prompts[1], /Independent verification remains/);
+});
+
 test("private progress observes validation and authorized correction without raw content", async (t) => {
 	const { runtime, children } = createFakeRuntime(t, ({ responseIndex }) =>
 		responseIndex === 1

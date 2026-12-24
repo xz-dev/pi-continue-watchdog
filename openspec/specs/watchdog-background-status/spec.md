@@ -64,7 +64,15 @@ An explicit stage label SHALL accompany the color so the indication remains unde
 An active row SHALL identify its current observed stage and total elapsed time since operation admission.
 Observable preparation, model waiting/generation, result validation, format correction, outcome publication and cancellation drain SHALL be represented when they occur.
 Admitted private evidence-tool execution SHALL identify only safe tool names.
-Continue SHALL additionally identify optional unlock review and the single review-triggered reconsideration when present.
+Continue SHALL distinguish the cumulative rejection count out of three from the local audit round and format attempt. It SHALL identify Advocate reconsideration, Auditor investigation and result correction without exposing proposal text or private evidence.
+
+#### Scenario: Second rejection leads to another reconsideration
+- **WHEN** the Advocate submits a corrected result for the third audit round
+- **THEN** the row distinguishes round three from the current format attempt without counting evidence lookups as rejections
+
+#### Scenario: Fresh negotiation after two concessions
+- **WHEN** a new Auditor starts its first review after two rejections in the same user-message cycle
+- **THEN** the row distinguishes two rejections out of three from local round one and its submission attempt
 
 #### Scenario: Long model wait
 - **WHEN** a private decision has waited 18 seconds without another observable phase change

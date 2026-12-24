@@ -77,6 +77,12 @@ test("persisted stop notices render their saved reason and lock state without mo
 			reason: "Send a fresh request to resume.",
 		},
 		{
+			kind: "unresolved",
+			locked: false,
+			reason:
+				"3/3. Advocate: wait. Auditor: verify. User intervention required.",
+		},
+		{
 			kind: "disabled",
 			locked: false,
 			reason: "The process domain could not confirm ownership.",
@@ -100,7 +106,11 @@ test("persisted stop notices render their saved reason and lock state without mo
 		assert.ok(component);
 		const rendered = component.render(100).join("\n");
 		const expected =
-			data.kind === "exhausted" ? "Continuation limit reached" : "Disabled";
+			data.kind === "exhausted"
+				? "Continuation limit reached"
+				: data.kind === "unresolved"
+					? "Unresolved disagreement"
+					: "Disabled";
 		const state = data.locked ? "paused · locked" : "unlocked";
 		assert.equal(rendered.split(expected).length, 2);
 		assert.ok(rendered.includes(`${state} · ${data.reason}`));

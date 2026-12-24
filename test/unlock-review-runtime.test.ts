@@ -18,11 +18,7 @@ import {
 	createHubAttachmentInstance,
 	createObservableAgentHub,
 } from "../src/hub.js";
-import type {
-	JudgeRequest,
-	JudgeResult,
-	JudgmentService,
-} from "../src/judgment-client.js";
+import type { AuditVerdict } from "../src/private-audit.js";
 import type { ProcessDomainCoordinator } from "../src/process-domain.js";
 import {
 	createDecisionRuntime,
@@ -30,7 +26,6 @@ import {
 	type RuntimeTimerHandle,
 	UNLOCK_REVIEW_ENTRY_TYPE,
 } from "../src/runtime.js";
-import { UNLOCK_REVIEW_QUESTION_ID } from "../src/unlock-review.js";
 import {
 	createPrivateDriver,
 	type DriverReply,
@@ -89,28 +84,6 @@ const FIXTURE_USAGE = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.001 },
 };
 
-function reviewResult(
-	choice: string,
-	overrides: Partial<JudgeResult> = {},
-): JudgeResult {
-	return {
-		answers: {
-			[UNLOCK_REVIEW_QUESTION_ID]: {
-				type: "choice",
-				choice,
-				probabilities: {},
-				confidence: 1,
-			},
-		},
-		dropped: [],
-		backend: "classifier",
-		model: "typesafe/jev-1.13",
-		stopReason: "stop",
-		usage: FIXTURE_USAGE,
-		...overrides,
-	};
-}
-
 interface HarnessHooks {
 	readonly onAppend?: (type: string, data: unknown, harness: Harness) => void;
 	readonly onContext?: (harness: Harness) => void;
@@ -141,15 +114,12 @@ interface Harness {
 	readonly clock: FakeClock;
 	readonly controller: ReturnType<typeof createLockDecisionController>;
 	readonly notifications: Array<{ message: string; level?: string }>;
-	readonly reviewCalls: JudgeRequest[];
-	readonly signals: (AbortSignal | undefined)[];
 	readonly hooks: string[];
 	streaming: boolean;
 	pendingMessages: boolean;
 	triggeredTurns: number;
 	parentAborts: number;
 	readonly driver: PrivateDriver;
-	reviewPending: boolean;
 	readonly userMessages: unknown[];
 	readonly runtime: ReturnType<typeof createDecisionRuntime>;
 	loseOwnership(): void;
@@ -163,28 +133,20 @@ interface Harness {
 	): DriverReply;
 	answerInvalid(): DriverReply;
 	unlock(): Promise<void>;
-	flushReviews(): void;
 }
 
 const harnesses: Harness[] = [];
 afterEach(async () => {
 	for (const harness of harnesses.splice(0)) {
 		await harness.runtime.shutdown();
-		harness.flushReviews();
 	}
 });
 
 function createHarness(options?: {
 	readonly config?: Partial<ContinueWatchdogConfig>;
-	readonly reviewResult?: () => Promise<JudgeResult>;
-	readonly reviewDelay?: boolean;
 	readonly questionnaireAvailable?: boolean;
 	readonly processDomain?: ProcessDomainCoordinator;
 	readonly hooks?: HarnessHooks;
-	/** Capture emitted semantic-hook envelope names. */
-	readonly onHook?: (name: string) => void;
-	/** Omit the injected service so real call-time discovery runs. */
-	readonly noInjectedService?: boolean;
 }): Harness {
 	const config: ContinueWatchdogConfig = {
 		idleDelaySeconds: 3,
@@ -235,37 +197,6 @@ function createHarness(options?: {
 	];
 	const driver = createPrivateDriver();
 	const notifications: Harness["notifications"] = [];
-	const reviewCalls: JudgeRequest[] = [];
-	const signals: (AbortSignal | undefined)[] = [];
-	const pendingResolvers: Array<() => void> = [];
-
-	const reviewService: JudgmentService = {
-		version: 2,
-		judge: async (req, opts) => {
-			reviewCalls.push(req);
-			harness.reviewPending = true;
-			signals.push(opts?.signal);
-			if (options?.reviewDelay) {
-				await new Promise<void>((resolve) =>
-					pendingResolvers.push(() => {
-						harness.reviewPending = false;
-						resolve();
-					}),
-				);
-			}
-			try {
-				return await (
-					options?.reviewResult ?? (async () => reviewResult("supported"))
-				)();
-			} finally {
-				harness.reviewPending = false;
-			}
-		},
-		availability: async () => {
-			throw new Error("availability probe must not be called");
-		},
-	};
-
 	const pi = {
 		getActiveTools: () =>
 			options?.questionnaireAvailable ? ["ask_user_question"] : [],
@@ -273,7 +204,6 @@ function createHarness(options?: {
 			emit(topic: string, envelope: { readonly name: string }): void {
 				if (topic !== "pi:semantic-hook:v1") return;
 				harness.hooks.push(envelope.name);
-				options?.onHook?.(envelope.name);
 			},
 		},
 		on(name: string, handler: Handler): void {
@@ -406,7 +336,6 @@ function createHarness(options?: {
 			let n = 0;
 			return () => `exchange-${++n}`;
 		})(),
-		...(options?.noInjectedService === true ? {} : { reviewService }),
 		processDomain: options?.processDomain,
 	});
 	runtime.registerLifecycle();
@@ -418,15 +347,12 @@ function createHarness(options?: {
 		clock,
 		controller,
 		notifications,
-		reviewCalls,
-		signals,
 		hooks: [],
 		streaming: false,
 		pendingMessages: false,
 		triggeredTurns: 0,
 		parentAborts: 0,
 		driver,
-		reviewPending: false,
 		userMessages: [],
 		runtime,
 		loseOwnership: () => {
@@ -491,9 +417,6 @@ function createHarness(options?: {
 			}),
 		}),
 		answerInvalid: () => ({ write: "{}" }),
-		flushReviews: () => {
-			for (const resolve of pendingResolvers.splice(0)) resolve();
-		},
 		unlock: async () => {
 			const commandRuntime: MainCommandRuntime = {
 				get controller() {
@@ -519,11 +442,7 @@ function createHarness(options?: {
 // Filesystem-backed child work needs event-loop turns, not synthetic parent lifecycle.
 async function drain(harness: Harness): Promise<void> {
 	for (let turn = 0; turn < 2000; turn += 1) {
-		if (
-			harness.driver.current?.settled ||
-			harness.driver.awaitingResponse ||
-			harness.reviewPending
-		) {
+		if (harness.driver.current?.settled || harness.driver.awaitingResponse) {
 			if (harness.driver.current?.settled)
 				await settlePrivateDecision(harness.driver);
 			assert.equal(
@@ -546,30 +465,28 @@ async function drain(harness: Harness): Promise<void> {
 	);
 }
 
-async function flush(harness: Harness): Promise<void> {
-	harness.flushReviews();
-	await drain(harness);
-}
-
 function latestPrivatePrompt(harness: Harness) {
-	const child = harness.driver.children.at(-1);
-	assert.ok(child);
-	return { content: child.prompts.at(-1) ?? "" };
+	const pending = harness.driver.waiting.at(-1);
+	assert.ok(pending);
+	return pending.context.promptText;
 }
 
-async function expectPrivateResponsePending(harness: Harness): Promise<void> {
+function expectAdvocatePending(harness: Harness): void {
 	assert.equal(harness.streaming, false);
-	assert.equal(harness.driver.awaitingResponse, true);
+	assert.equal(
+		harness.driver.waiting.at(-1)?.child,
+		harness.driver.children[0],
+	);
 }
 
 async function openReconsideration(harness: Harness, reasonType = "JOB_DONE") {
 	await harness.openDecision();
 	await harness.settle(harness.answer("Original unlock claim.", reasonType));
-	await flush(harness);
+	await harness.settle(auditorReply("reject"));
+	expectAdvocatePending(harness);
 	const inquiry = latestPrivatePrompt(harness);
-	assert.match(inquiry.content, /challenged/);
-	assert.equal(harness.reviewCalls.length, 1);
-	assert.equal(harness.driver.children.length, 1);
+	assert.match(inquiry, /proposed task is independent of signing/);
+	assert.equal(harness.driver.children.length, 2);
 	assert.equal(harness.driver.children[0]?.fileStates.at(-1), "{}");
 	return inquiry;
 }
@@ -577,25 +494,205 @@ async function openReconsideration(harness: Harness, reasonType = "JOB_DONE") {
 const ENABLED = { unlockReviewEnabled: true };
 const DISABLED = { unlockReviewEnabled: false };
 
-// ---------- 1.1 eligibility ----------
+test("three disputed stops leave one human notice and no main continuation", async () => {
+	const h = createHarness();
+	await h.openDecision();
+	for (const round of [1, 2, 3]) {
+		await h.settle(h.answer(`GPG blocks signing ${round}`, "WAIT_USER"));
+		assert.equal(h.driver.awaitingResponse, true);
+		await h.settle(
+			auditorReply("reject", `Shell 3.1 remains independent ${round}`),
+		);
+	}
+	assert.equal(h.driver.forkInputs.length, 2);
+	assert.equal(h.driver.awaitingResponse, false);
+	assert.equal(h.controller.snapshot.locked, false);
+	assert.equal(h.controller.snapshot.attempt, 0);
 
-test("disabled config performs zero service discovery or requests", async () => {
-	const harness = createHarness({ config: DISABLED });
-	await harness.openDecision();
-	await harness.settle(harness.answer());
-	assert.equal(harness.reviewCalls.length, 0);
-	assert.equal(harness.controller.snapshot.locked, false);
+	assert.equal(h.sent.length, 0);
+	const notices = h.entries.filter(
+		(e) => e.type === "pi-continue-watchdog:stop-notice",
+	);
+	assert.equal(notices.length, 1);
+	assert.match(JSON.stringify(notices), /unresolved/);
+	assert.ok(
+		!h.entries.some((e) => e.type === "pi-continue-watchdog:ai-unlock"),
+	);
+	assert.match(
+		JSON.stringify(notices),
+		/3\/3.*GPG blocks signing 3.*independent 3/,
+	);
 });
 
-test("continue candidates never reach the service", async () => {
+const auditorReply = (
+	verdict: AuditVerdict["verdict"],
+	reason = {
+		accept: "The stated prerequisite covers all remaining steps.",
+		reject: "The proposed task is independent of signing.",
+		ask_only: "The reply requests a shipping decision in prose.",
+		insufficient_evidence: "The latest verification result is not visible.",
+	}[verdict],
+) => ({
+	write: JSON.stringify({ verdict, reason }),
+});
+
+for (const mode of [
+	"concede",
+	"defend",
+	"callback",
+	"disabled",
+	"incomplete",
+] as const) {
+	test(`private audit handoff: ${mode}`, async () => {
+		const lookups = await withDiscoverySpy(async () => {
+			const h = createHarness({
+				config:
+					mode === "callback"
+						? CALLBACK_ENABLED
+						: mode === "disabled"
+							? DISABLED
+							: ENABLED,
+			});
+			await h.openDecision();
+			await h.settle(h.answer("Waiting for GPG.", "WAIT_USER"));
+			if (mode === "disabled") {
+				assert.equal(h.driver.children.length, 1);
+				assert.equal(h.controller.snapshot.locked, false);
+				return;
+			}
+			if (mode === "incomplete") {
+				await h.settle(auditorReply("insufficient_evidence"));
+				assert.doesNotMatch(JSON.stringify(h.entries), /"kind":"unresolved"/);
+				const result = await h.driver.current?.result;
+				assert.equal(
+					result?.kind === "decision-failed" && result.reviewFailure,
+					"incomplete",
+				);
+				return;
+			}
+			await h.settle(auditorReply("reject"));
+			if (mode === "concede") {
+				await h.settle(
+					h.answer("Update Shell lockfile only.", "WORK_REMAINS", "continue"),
+				);
+				assert.equal(h.sent.length, 1);
+				assert.match(JSON.stringify(h.sent), /Update Shell lockfile only/);
+				assert.doesNotMatch(
+					JSON.stringify(h.sent),
+					/proposed task is independent/,
+				);
+			} else {
+				await h.settle(
+					h.answer(
+						"Rechecked the prerequisite.",
+						mode === "callback" ? "WAIT_CALLBACK" : "WAIT_USER",
+					),
+				);
+				await h.settle(auditorReply("accept"));
+				assert.equal(h.triggeredTurns, 0, JSON.stringify(h.sent));
+				assert.equal(
+					h.controller.snapshot.callbackSuspended,
+					mode === "callback",
+				);
+			}
+			assert.equal(h.controller.snapshot.attempt, mode === "defend" ? 0 : 1);
+			assert.equal(h.driver.children.length, 2);
+			assert.ok(h.driver.children.every((child) => child.disposed));
+		});
+		assert.equal(lookups, 0);
+	});
+}
+
+for (const phase of ["review", "reply"] as const) {
+	test(`late private ${phase} submission cannot affect a replacement branch`, async () => {
+		const h = createHarness();
+		await h.openDecision();
+		await h.settle(h.answer());
+		if (phase === "reply") await h.settle(auditorReply("reject"));
+		h.branch.push({
+			id: "replacement",
+			type: "message",
+			message: {
+				role: "user",
+				content: [{ type: "text", text: "Changed scope." }],
+				timestamp: 1,
+			},
+		});
+		h.driver.respond(
+			phase === "review"
+				? auditorReply("accept")
+				: h.answer("Stale action", "WORK_REMAINS", "continue"),
+		);
+		const result = await settlePrivateDecision(h.driver);
+		assert.equal(result?.kind, "cancelled");
+		assert.ok(h.driver.children.every((child) => child.disposed));
+		assert.equal(h.sent.length, 0);
+		assert.equal(h.controller.snapshot.attempt, 0);
+		assert.equal(h.parentAborts, 0);
+	});
+	for (const cancel of ["manual", "takeover", "branch", "shutdown"] as const) {
+		test(`cancel both private roles: ${phase} ${cancel}`, async () => {
+			const h = createHarness();
+			await h.openDecision();
+			await h.settle(h.answer());
+			if (phase === "reply") await h.settle(auditorReply("reject"));
+			assert.equal(h.driver.children.length, 2);
+			if (cancel === "manual") await h.unlock();
+			else if (cancel === "takeover")
+				await h.fire("input", {
+					type: "input",
+					source: "interactive",
+					text: "Replacement",
+				});
+			else if (cancel === "shutdown") await h.runtime.shutdown();
+			else {
+				h.runtime.clearOperationalPendingWork();
+				h.branch.splice(0);
+			}
+			await settlePrivateDecision(h.driver);
+			assert.ok(
+				h.driver.children.every((child) => child.disposed && child.aborted),
+			);
+			assert.equal(h.parentAborts, 0);
+			assert.equal(h.sent.length, 0);
+			assert.doesNotMatch(JSON.stringify(h.entries), /"kind":"unresolved"/);
+		});
+	}
+}
+
+test("an explicit user hold bypasses audit and overrides a proposed stop", async () => {
+	const h = createHarness();
+	h.branch.push({
+		id: "hold",
+		type: "message",
+		message: {
+			role: "user",
+			content: [{ type: "text", text: "Pause this work." }],
+			timestamp: 1,
+		},
+	});
+	await h.openDecision();
+	await h.settle(h.answer());
+	assert.equal(h.driver.children.length, 1);
+	assert.equal(h.controller.snapshot.locked, false);
+	assert.equal(h.triggeredTurns, 0);
+	assert.match(
+		JSON.stringify(
+			h.entries.filter((e) => e.type === "pi-continue-watchdog:ai-unlock"),
+		),
+		/WAIT_USER/,
+	);
+});
+
+test("continue candidates never start an Auditor", async () => {
 	const harness = createHarness({ config: ENABLED });
 	await harness.openDecision();
 	await harness.settle(harness.answer("work", "WORK_REMAINS", "continue"));
-	assert.equal(harness.reviewCalls.length, 0);
+	assert.equal(harness.driver.children.length, 1);
 	assert.equal(harness.controller.snapshot.attempt, 1);
 });
 
-test("manual unlock cancels exact private child, never parent or review service", async () => {
+test("manual unlock cancels only the Advocate before audit", async () => {
 	const harness = createHarness({ config: ENABLED });
 	await harness.openDecision();
 	const child = harness.driver.children[0];
@@ -606,12 +703,11 @@ test("manual unlock cancels exact private child, never parent or review service"
 	assert.equal(child.disposed, true);
 	assert.equal(harness.parentAborts, 0);
 	assert.equal(harness.controller.snapshot.locked, false);
-	assert.equal(harness.reviewCalls.length, 0);
 	assert.equal(harness.driver.children.length, 1);
 	assert.equal(harness.triggeredTurns, 0);
 });
 
-// Spy on the real call-time discovery registry used by the sealed client.
+// A private review must not even look up the retired registry.
 function withDiscoverySpy(run: () => Promise<void>): Promise<number> {
 	const key = Symbol.for("pi-llm-as-jev:service");
 	const registry = globalThis as Record<symbol, unknown>;
@@ -632,7 +728,7 @@ function withDiscoverySpy(run: () => Promise<void>): Promise<number> {
 		});
 }
 
-test("invalid, aborted and terminal-error decision responses perform no service lookup", async () => {
+test("invalid, aborted and terminal-error Advocate responses never start an Auditor", async () => {
 	const cases: Array<[string, DriverReply | undefined]> = [
 		["invalid", undefined],
 		[
@@ -649,73 +745,30 @@ test("invalid, aborted and terminal-error decision responses perform no service 
 		],
 	];
 	for (const [label, message] of cases) {
-		const harness = createHarness({ config: ENABLED, noInjectedService: true });
-		const lookups = await withDiscoverySpy(async () => {
-			await harness.openDecision();
-			await harness.settle(message ?? harness.answerInvalid());
-			await flush(harness);
-		});
-		assert.equal(lookups, 0, label);
+		const harness = createHarness();
+		await harness.openDecision();
+		await harness.settle(message ?? harness.answerInvalid());
+		assert.equal(harness.driver.children.length, 1, label);
 		assert.equal(
 			harness.entries.filter((e) => e.type === UNLOCK_REVIEW_ENTRY_TYPE).length,
 			0,
 			label,
 		);
-		assert.equal(
-			harness.notifications.some((n) =>
-				n.message.includes("Unlock review skipped"),
-			),
-			false,
-			label,
-		);
 	}
 });
 
-test("a valid AI unlock is the only path that performs real discovery", async () => {
-	const harness = createHarness({ config: ENABLED, noInjectedService: true });
-	const lookups = await withDiscoverySpy(async () => {
+test("detached audit settlement publishes user-ready only for accepted completion without new input", async () => {
+	for (const verdict of ["accept", "insufficient_evidence"] as const) {
+		const harness = createHarness();
 		await harness.openDecision();
 		await harness.settle(harness.answer());
-		await flush(harness);
-	});
-	assert.equal(lookups, 1);
-});
-
-// ---------- 2.x service contract ----------
-
-test("a detached review publishes either a supported user-ready signal or an incomplete halt without new input", async () => {
-	// Regression: the async review settlement runs detached from any
-	// agent_settled handler. Before the fix, the terminal user-ready hook
-	// stayed pending until the next external input/hub event fired
-	// syncHubState (observed as minutes-late notifications).
-	for (const setup of [
-		{
-			label: "supported",
-			result: () => Promise.resolve(reviewResult("supported")),
-		},
-		{
-			label: "incomplete (service error)",
-			result: () => Promise.reject(new Error("service down")),
-		},
-	] satisfies Array<{ label: string; result: () => Promise<JudgeResult> }>) {
-		const hooks: string[] = [];
-		const harness = createHarness({
-			config: ENABLED,
-			reviewResult: setup.result,
-			onHook: (name) => hooks.push(name),
-		});
-		await harness.openDecision();
-		await harness.settle(harness.answer());
-		// Flush resolves the delayed review and lets the detached settlement
-		// chain (deliverPending -> publish) run. No extra agent_settled and no
-		// user input may be required.
-		await flush(harness);
-		await flush(harness);
-		assert.equal(harness.controller.snapshot.locked, false, setup.label);
+		assert.equal(harness.hooks.includes("user-ready"), false);
+		await harness.settle(auditorReply(verdict));
+		assert.equal(harness.controller.snapshot.locked, false, verdict);
 		assert.equal(
-			hooks.filter((name) => name === "user-ready").length,
-			setup.label === "supported" ? 1 : 0,
-			setup.label,
+			harness.hooks.filter((name) => name === "user-ready").length,
+			verdict === "accept" ? 1 : 0,
+			verdict,
 		);
 	}
 });
@@ -724,17 +777,20 @@ test("a supported review releases the original unlock through the existing path"
 	const harness = createHarness({ config: ENABLED });
 	await harness.openDecision();
 	await harness.settle(harness.answer("All done.", "JOB_DONE"));
-	await flush(harness);
+	await harness.settle(auditorReply("accept"));
 	// Extra idle notifications cannot duplicate committed candidate.
 	harness.streaming = false;
 	await harness.fire("agent_settled", { type: "agent_settled" });
-	await flush(harness);
-	assert.equal(harness.reviewCalls.length, 1);
+	assert.equal(harness.driver.children[1]?.prompts.length, 1);
+	assert.equal(
+		harness.entries.filter((e) => e.type === "pi-continue-watchdog:ai-unlock")
+			.length,
+		1,
+	);
 	assert.equal(harness.controller.snapshot.locked, false);
 	const reviewRecord = harness.entries.find(
 		(e) => e.type === UNLOCK_REVIEW_ENTRY_TYPE,
 	);
-	assert.ok(reviewRecord);
 	assert.ok(reviewRecord);
 	assert.equal(
 		(reviewRecord.data as { outcome?: string }).outcome,
@@ -742,237 +798,50 @@ test("a supported review releases the original unlock through the existing path"
 	);
 });
 
-test("an unavailable service yields an incomplete review and still releases the current unlock", async () => {
-	// Service exception is incomplete, never a semantic approval.
-	const unavailable = createHarness({
-		config: ENABLED,
-		reviewResult: async () => {
-			throw new Error("service down");
-		},
-	});
-	await unavailable.openDecision();
-	await unavailable.settle(unavailable.answer());
-	await flush(unavailable);
-	unavailable.streaming = false;
-	await unavailable.fire("agent_settled", { type: "agent_settled" });
-	await flush(unavailable);
-	assert.equal(unavailable.reviewCalls.length, 1);
-	assert.equal(unavailable.controller.snapshot.locked, false);
-	const record = unavailable.entries.find(
-		(e) => e.type === UNLOCK_REVIEW_ENTRY_TYPE,
-	);
-	assert.ok(record);
-	assert.equal((record.data as { outcome?: string }).outcome, "incomplete");
-	assert.equal(
-		(record.data as { incompleteReason?: string }).incompleteReason,
-		"error",
-	);
-});
-
-test("enabled with no jev service: warns, skips review, and unlocks normally", async () => {
-	const harness = createHarness({ config: ENABLED, noInjectedService: true });
-	await harness.openDecision();
-	await harness.settle(harness.answer());
-	await flush(harness);
-	assert.equal(harness.controller.snapshot.locked, false);
-	assert.equal(harness.reviewCalls.length, 0);
-	const warnings = harness.notifications.filter(
-		(n) => n.level === "warning" && n.message.includes("Unlock review skipped"),
-	);
-	assert.equal(warnings.length, 1);
-	assert.match(warnings[0]?.message ?? "", /unavailable/);
-	const records = harness.entries.filter(
-		(e) => e.type === UNLOCK_REVIEW_ENTRY_TYPE,
-	);
-	assert.equal(records.length, 1);
-	const [record] = records;
-	assert.ok(record);
-	assert.equal(
-		(record.data as { incompleteReason?: string }).incompleteReason,
-		"unavailable",
-	);
-});
-
-test("v1 discovery remains incomplete and releases only the current original unlock", async () => {
-	const key = Symbol.for("pi-llm-as-jev:service");
-	const registry = globalThis as Record<symbol, unknown>;
-	const previous = Object.getOwnPropertyDescriptor(registry, key);
-	let calls = 0;
-	Object.defineProperty(registry, key, {
-		configurable: true,
-		value: {
-			version: 1,
-			judge: async () => {
-				calls++;
-				throw new Error("Incompatible service must not run");
-			},
-		},
-	});
-	try {
-		const harness = createHarness({ config: ENABLED, noInjectedService: true });
-		await harness.openDecision();
-		await harness.settle(harness.answer());
-		await flush(harness);
-		assert.equal(calls, 0);
-		assert.equal(harness.controller.snapshot.locked, false);
-		assert.equal(harness.driver.children.length, 1);
-		const record = harness.entries.find(
-			(e) => e.type === UNLOCK_REVIEW_ENTRY_TYPE,
-		);
-		assert.ok(record);
-		assert.equal((record.data as { outcome?: string }).outcome, "incomplete");
-		assert.equal(
-			(record.data as { incompleteReason?: string }).incompleteReason,
-			"incompatible",
-		);
-	} finally {
-		if (previous === undefined) delete registry[key];
-		else Object.defineProperty(registry, key, previous);
-	}
-});
-
-test("service error and abort map to incomplete, never approval", async () => {
+test("an Auditor provider error or abort never approves a stop or reopens the Advocate", async () => {
 	for (const stopReason of ["error", "aborted"] as const) {
-		const harness = createHarness({
-			config: ENABLED,
-			reviewResult: async () =>
-				reviewResult("supported", {
-					stopReason,
-					answers: {},
-					errorMessage: "x",
-				}),
-		});
-		await harness.openDecision();
-		await harness.settle(harness.answer());
-		await flush(harness);
-		harness.streaming = false;
-		await harness.fire("agent_settled", { type: "agent_settled" });
-		await flush(harness);
-		const record = harness.entries.find(
-			(e) => e.type === UNLOCK_REVIEW_ENTRY_TYPE,
-		);
-		assert.ok(record);
+		const h = createHarness();
+		await h.openDecision();
+		await h.settle(h.answer());
+		await h.settle({ ...auditorReply("accept"), stopReason });
+		await h.fire("agent_settled", { type: "agent_settled" });
+		const result = await h.driver.current?.result;
 		assert.equal(
-			(record.data as { outcome?: string }).outcome,
+			result?.kind === "decision-failed" && result.reviewFailure,
 			"incomplete",
-			stopReason,
 		);
-		assert.equal(
-			(record.data as { incompleteReason?: string }).incompleteReason,
-			stopReason,
+		assert.equal(h.driver.children[0]?.prompts.length, 1);
+		assert.equal(h.controller.snapshot.attempt, 0);
+		const pauses = h.entries.filter(
+			(e) => e.type === "pi-continue-watchdog:ai-unlock",
 		);
-	}
-});
-
-test("explicit abstention and a missing answer have different dispositions", async () => {
-	for (const choice of ["insufficient_evidence"] as const) {
-		const harness = createHarness({
-			config: ENABLED,
-			reviewResult: async () => reviewResult(choice),
-		});
-		await harness.openDecision();
-		await harness.settle(harness.answer());
-		await flush(harness);
-		harness.streaming = false;
-		await harness.fire("agent_settled", { type: "agent_settled" });
-		await flush(harness);
-		const record = harness.entries.find(
+		assert.equal(pauses.length, 1);
+		assert.match(JSON.stringify(pauses), /WATCHDOG_RECOVERY.*review-no-answer/);
+		const record = h.entries.find(
 			(e) => e.type === UNLOCK_REVIEW_ENTRY_TYPE,
-		);
-		assert.ok(record);
-		assert.equal((record.data as { outcome?: string }).outcome, "abstained");
-		assert.equal(harness.reviewCalls.length, 1);
-		assert.ok(
-			harness.notifications.some(({ message }) =>
-				message.includes("reviewer answered: insufficient evidence"),
-			),
-		);
-		assert.equal(
-			(record.data as { incompleteReason?: string }).incompleteReason,
-			undefined,
-		);
+		)?.data;
+		assert.partialDeepStrictEqual(record, {
+			outcome: "incomplete",
+			incompleteStage: "submitted",
+			cycleRejections: 0,
+			round: 1,
+		});
+		assert.equal(h.hooks.includes("user-ready"), false);
 	}
-	const missing = createHarness({
-		config: ENABLED,
-		reviewResult: async () => reviewResult("supported", { answers: {} }),
-	});
-	await missing.openDecision();
-	await missing.settle(missing.answer());
-	await flush(missing);
-	missing.streaming = false;
-	await missing.fire("agent_settled", { type: "agent_settled" });
-	await flush(missing);
-	const record = missing.entries.find(
-		(e) => e.type === UNLOCK_REVIEW_ENTRY_TYPE,
-	);
-	assert.ok(record);
-	assert.equal(
-		(record.data as { incompleteReason?: string }).incompleteReason,
-		"malformed",
-	);
-	assert.equal(missing.reviewCalls.length, 1);
-	assert.ok(
-		missing.notifications.some(({ message }) =>
-			message.includes("returned no usable answer"),
-		),
-	);
 });
 
-test("local packet overflow reports its measured size without calling Jev", async () => {
-	const harness = createHarness({
-		reviewResult: async () => reviewResult("supported"),
-	});
-	harness.branch.push({
-		id: "large-relevant-report",
-		type: "message",
-		message: {
-			role: "assistant",
-			content: [{ type: "text", text: "x".repeat(100_000) }],
-			timestamp: 1,
-		},
-	});
-	await harness.openDecision();
-	await harness.settle(harness.answer());
-	await flush(harness);
-	const audit = harness.entries.find(
-		({ type }) => type === UNLOCK_REVIEW_ENTRY_TYPE,
-	)?.data as {
-		outcome: string;
-		incompleteReason: string;
-		incompleteStage: string;
-		packetBytes: number;
-		packetLimitBytes: number;
-	};
-	assert.equal(harness.reviewCalls.length, 0);
-	assert.equal(audit.outcome, "incomplete");
-	assert.equal(audit.incompleteStage, "not-submitted");
-	assert.equal(audit.incompleteReason, "oversize");
-	assert.equal(audit.packetLimitBytes, 96 * 1024);
-	assert.ok(audit.packetBytes > audit.packetLimitBytes);
-	assert.ok(
-		harness.notifications.some(
-			({ message }) =>
-				message.includes(`${audit.packetBytes} bytes`) &&
-				message.includes("no packet submitted"),
-		),
-	);
-});
-
-// ---------- 3.x lifecycle ----------
-
-test("a challenged unlock opens exactly one reconsideration and never republishes the old candidate", async () => {
+test("a challenged unlock keeps the same Advocate and never republishes the old candidate", async () => {
 	const harness = createHarness({
 		config: ENABLED,
 		questionnaireAvailable: true,
-		reviewResult: async () => reviewResult("challenged"),
 	});
 	await harness.openDecision();
 	assert.match(
-		latestPrivatePrompt(harness).content,
+		latestPrivatePrompt(harness),
 		/statement without a question mark/,
 	);
 	await harness.settle(harness.answer("Done.", "JOB_DONE"));
-	await flush(harness);
+	await harness.settle(auditorReply("reject"));
 	// Outer operation remains pending across same-child reconsideration.
 	assert.equal(harness.controller.snapshot.locked, true);
 	assert.equal(harness.controller.snapshot.decisionOpen, true);
@@ -990,33 +859,31 @@ test("a challenged unlock opens exactly one reconsideration and never republishe
 		(reviewRecord.data as { outcome?: string }).outcome,
 		"challenged",
 	);
-	const reconsiderPrompt = latestPrivatePrompt(harness).content;
-	assert.match(reconsiderPrompt, /challenged/i);
+	const reconsiderPrompt = latestPrivatePrompt(harness);
+	assert.match(reconsiderPrompt, /rejected/i);
 	assert.match(reconsiderPrompt, /"ask_only": true/);
 	assert.doesNotMatch(reconsiderPrompt, /submit exactly one cw call/i);
 	assert.match(reconsiderPrompt, /JOB_DONE/);
-	assert.equal(harness.driver.children.length, 1);
+	assert.equal(harness.driver.children.length, 2);
 	assert.equal(harness.driver.children[0]?.prompts.length, 2);
 	assert.equal(harness.driver.children[0]?.fileStates.at(-1), "{}");
 });
 
 test("whole-retirement gate: non-task challenge rescues a read-only verification", async (t) => {
 	for (const enabled of [true, false]) {
-		let calls = 0;
 		const harness = createHarness({
 			config: { unlockReviewEnabled: enabled },
-			reviewResult: async () => {
-				++calls;
-				return reviewResult("challenged");
-			},
 		});
 		await harness.openDecision();
 		await harness.settle(
 			harness.answer("The hosted release check is blocked.", "JOB_BLOCKED"),
 		);
-		await flush(harness);
+
 		if (enabled) {
-			await expectPrivateResponsePending(harness);
+			await harness.settle(
+				auditorReply("reject", "The known run status is still readable."),
+			);
+			expectAdvocatePending(harness);
 			await harness.settle(
 				harness.answer(
 					"Read the already known GitHub run status.",
@@ -1025,7 +892,7 @@ test("whole-retirement gate: non-task challenge rescues a read-only verification
 				),
 			);
 		}
-		await flush(harness);
+		const calls = harness.driver.children[1]?.prompts.length ?? 0;
 		assert.equal(calls, enabled ? 1 : 0);
 		assert.equal(harness.triggeredTurns, enabled ? 1 : 0);
 		assert.equal(harness.controller.snapshot.attempt, enabled ? 1 : 0);
@@ -1047,26 +914,28 @@ test("whole-retirement gate: non-task challenge rescues a read-only verification
 	}
 });
 
-test("reconsidered unlock commits without a second review", async () => {
-	let calls = 0;
-	const harness = createHarness({
-		config: ENABLED,
-		reviewResult: async () => {
-			calls += 1;
-			return reviewResult("challenged");
-		},
-	});
-	await harness.openDecision();
-	await harness.settle(harness.answer("Done.", "JOB_DONE"));
-	await flush(harness);
-	// Replacement file is written by same child; parent remains idle.
-	await expectPrivateResponsePending(harness);
-	await harness.settle(harness.answer("Still done.", "JOB_DONE"));
-	harness.streaming = false;
-	await harness.fire("agent_settled", { type: "agent_settled" });
-	await flush(harness);
-	assert.equal(calls, 1, "reconsidered answer must not be reviewed again");
-	assert.equal(harness.controller.snapshot.locked, false);
+test("a revised stop waits for the same Auditor and commits only after acceptance", async () => {
+	const h = createHarness();
+	await openReconsideration(h);
+	await h.settle(h.answer("Rechecked all deliverables.", "JOB_DONE"));
+	assert.equal(h.controller.snapshot.locked, true);
+	assert.equal(h.driver.children.length, 2);
+	assert.equal(h.driver.waiting.at(-1)?.child, h.driver.children[1]);
+	assert.deepEqual(h.driver.children[1]?.fileStates, ["{}", "{}"]);
+	assert.match(latestPrivatePrompt(h), /Rechecked all deliverables/);
+	assert.equal(
+		h.entries.some((e) => e.type === "pi-continue-watchdog:ai-unlock"),
+		false,
+	);
+	await h.settle(auditorReply("accept"));
+	await h.fire("agent_settled", { type: "agent_settled" });
+	assert.equal(h.controller.snapshot.locked, false);
+	const unlocks = h.entries.filter(
+		(e) => e.type === "pi-continue-watchdog:ai-unlock",
+	);
+	assert.equal(unlocks.length, 1);
+	assert.match(JSON.stringify(unlocks), /Rechecked all deliverables/);
+	assert.doesNotMatch(JSON.stringify(unlocks), /Original unlock claim/);
 });
 
 const CALLBACK_ENABLED = {
@@ -1074,62 +943,142 @@ const CALLBACK_ENABLED = {
 	reasonTypes: ["JOB_DONE", "WAIT_USER", "JOB_BLOCKED", "WAIT_CALLBACK"],
 } as const;
 
-const enterReconsideration = expectPrivateResponsePending;
+for (const cause of ["abstain", "invalid"] as const) {
+	test(`incomplete audit preserves host boundaries: ${cause}`, async () => {
+		for (const reason of [
+			"WAIT_USER",
+			"JOB_BLOCKED",
+			"WAIT_CALLBACK",
+			"JOB_DONE",
+		]) {
+			const h = createHarness({ config: CALLBACK_ENABLED });
+			await h.openDecision();
+			await h.settle(
+				h.answer(
+					reason === "WAIT_USER" ? "Waiting for GPG unlock." : "Check CI.",
+					reason,
+				),
+			);
+			if (cause === "abstain")
+				await h.settle(auditorReply("insufficient_evidence"));
+			else for (let i = 0; i < 3; i++) await h.settle(h.answerInvalid());
+			assert.equal(
+				h.controller.snapshot.callbackSuspended,
+				reason === "WAIT_CALLBACK",
+				reason,
+			);
+			assert.equal(h.triggeredTurns, reason === "JOB_DONE" ? 1 : 0, reason);
+			assert.equal(
+				h.controller.snapshot.totalAttempt,
+				reason === "JOB_DONE" || reason === "WAIT_CALLBACK" ? 1 : 0,
+				reason,
+			);
+			assert.equal(
+				h.controller.snapshot.primaryAttempt,
+				reason === "WAIT_CALLBACK" ? 1 : 0,
+				reason,
+			);
+			assert.doesNotMatch(
+				JSON.stringify(h.sent),
+				/retry signing|private-format/i,
+			);
+		}
+	});
+}
+
+test("an Auditor cannot order a continuation or approve with a missing reason", async () => {
+	const h = createHarness();
+	await openReconsideration(h);
+	await h.settle(h.answer("Still waiting for signing.", "WAIT_USER"));
+	await h.settle({
+		write: JSON.stringify({
+			verdict: "continue",
+			reason: "Publish immediately.",
+		}),
+	});
+	await h.settle(auditorReply("accept", " "));
+	assert.equal(h.driver.waiting.at(-1)?.child, h.driver.children[1]);
+	assert.equal(h.controller.snapshot.invalidDecisionAttempts, 0);
+	assert.equal(h.controller.snapshot.locked, true);
+	await h.settle(
+		auditorReply("insufficient_evidence", "Signing status is not visible."),
+	);
+	assert.deepEqual(
+		h.driver.children.map((child) => child.prompts.length),
+		[2, 4],
+	);
+	assert.equal(h.triggeredTurns, 0);
+	const unlocks = h.entries.filter(
+		(e) => e.type === "pi-continue-watchdog:ai-unlock",
+	);
+	assert.equal(unlocks.length, 1);
+	assert.match(JSON.stringify(unlocks), /WAIT_USER.*Still waiting for signing/);
+	assert.doesNotMatch(
+		JSON.stringify([h.sent, h.entries]),
+		/Publish immediately/,
+	);
+	const reviews = h.entries.filter((e) => e.type === UNLOCK_REVIEW_ENTRY_TYPE);
+	assert.equal(reviews.length, 2);
+	assert.match(JSON.stringify(reviews[1].data), /"outcome":"abstained"/);
+});
+
+test("private audit preserves configured stop reasons", async () => {
+	const h = createHarness({
+		config: { reasonTypes: ["CUSTOM_STOP"] },
+	});
+	await h.openDecision();
+	await h.settle(h.answer("Approved scope delivered.", "CUSTOM_STOP"));
+	await h.settle(auditorReply("accept"));
+	assert.equal(h.controller.snapshot.locked, false);
+	assert.match(JSON.stringify(h.entries), /CUSTOM_STOP/);
+	assert.equal(h.triggeredTurns, 0);
+});
 
 test("reviewed callback candidates commit one suspension, never an unlock", async () => {
 	for (const result of [
-		async () => reviewResult("supported"),
-		async () => {
-			throw new Error("service down");
-		},
+		auditorReply("accept"),
+		{ throw: new Error("Auditor unavailable") },
 	]) {
-		const harness = createHarness({
-			config: CALLBACK_ENABLED,
-			reviewResult: result,
-		});
+		const harness = createHarness({ config: CALLBACK_ENABLED });
 		await harness.openDecision();
 		await harness.settle(
 			harness.answer("Waiting for the child.", "WAIT_CALLBACK"),
 		);
-		await flush(harness);
-		harness.streaming = false;
+		await harness.settle(result);
 		await harness.fire("agent_settled", { type: "agent_settled" });
-		await flush(harness);
-		assert.equal(harness.reviewCalls.length, 1);
+
+		assert.equal(harness.driver.children[1]?.prompts.length, 1);
 		assert.equal(harness.controller.snapshot.locked, true);
 		assert.equal(harness.controller.snapshot.callbackSuspended, true);
 		assert.equal(harness.controller.snapshot.attempt, 1);
 	}
 });
 
-test("challenged callback reconsiders once; replacement decides the charge", async () => {
+test("rejected callback: only the final replacement decides the charge", async () => {
 	for (const [replacement, locked, attempt, action] of [
 		["JOB_DONE", false, 0, "unlock"],
 		["WAIT_CALLBACK", true, 1, "unlock"],
 		["WORK_REMAINS", true, 1, "continue"],
 	] as const) {
-		let calls = 0;
-		const harness = createHarness({
-			config: CALLBACK_ENABLED,
-			reviewResult: async () => {
-				calls += 1;
-				return reviewResult("challenged");
-			},
-		});
+		const harness = createHarness({ config: CALLBACK_ENABLED });
 		await harness.openDecision();
 		await harness.settle(
 			harness.answer("Waiting for the child.", "WAIT_CALLBACK"),
 		);
-		await flush(harness);
+		await harness.settle(auditorReply("reject"));
 		// Proposing/reviewing spent nothing and did not suspend.
 		assert.equal(harness.controller.snapshot.attempt, 0);
 		assert.equal(harness.controller.snapshot.callbackSuspended, false);
-		await enterReconsideration(harness);
+		expectAdvocatePending(harness);
 		await harness.settle(harness.answer("Reconsidered.", replacement, action));
-		harness.streaming = false;
+		if (action === "unlock") await harness.settle(auditorReply("accept"));
 		await harness.fire("agent_settled", { type: "agent_settled" });
-		await flush(harness);
-		assert.equal(calls, 1, replacement);
+
+		assert.equal(
+			harness.driver.children[1]?.prompts.length,
+			action === "unlock" ? 2 : 1,
+			replacement,
+		);
 		assert.equal(harness.controller.snapshot.locked, locked, replacement);
 		assert.equal(harness.controller.snapshot.attempt, attempt, replacement);
 		assert.equal(
@@ -1146,27 +1095,25 @@ test("disabled review and corrected responses commit callback without extra char
 	});
 	await disabled.openDecision();
 	await disabled.settle(disabled.answer("Waiting.", "WAIT_CALLBACK"));
-	await flush(disabled);
-	assert.equal(disabled.reviewCalls.length, 0);
+
+	assert.equal(disabled.driver.children.length, 1);
 	assert.equal(disabled.controller.snapshot.callbackSuspended, true);
 	assert.equal(disabled.controller.snapshot.attempt, 1);
 
 	// An invalid first response is corrected; only the final callback charges.
 	const corrected = createHarness({
 		config: CALLBACK_ENABLED,
-		reviewResult: async () => reviewResult("supported"),
 	});
 	await corrected.openDecision();
 	await corrected.settle(corrected.answerInvalid());
-	await flush(corrected);
+
 	assert.equal(corrected.controller.snapshot.attempt, 0);
 	assert.equal(corrected.controller.snapshot.callbackSuspended, false);
-	await enterReconsideration(corrected);
+	expectAdvocatePending(corrected);
 	await corrected.settle(corrected.answer("Waiting.", "WAIT_CALLBACK"));
-	await flush(corrected);
-	corrected.streaming = false;
+	await corrected.settle(auditorReply("accept"));
 	await corrected.fire("agent_settled", { type: "agent_settled" });
-	await flush(corrected);
+
 	assert.equal(corrected.controller.snapshot.callbackSuspended, true);
 	assert.equal(corrected.controller.snapshot.attempt, 1);
 	assert.equal(corrected.controller.snapshot.invalidDecisionAttempts, 0);
@@ -1175,11 +1122,10 @@ test("disabled review and corrected responses commit callback without extra char
 test("callback work during an in-flight callback review retires the candidate", async () => {
 	const harness = createHarness({
 		config: CALLBACK_ENABLED,
-		reviewDelay: true,
 	});
 	await harness.openDecision();
 	await harness.settle(harness.answer("Waiting.", "WAIT_CALLBACK"));
-	assert.equal(harness.reviewCalls.length, 1);
+	assert.equal(harness.driver.children[1]?.prompts.length, 1);
 	// Actual callback work starts while the review is still pending.
 	harness.streaming = true;
 	await harness.fire("agent_start", { type: "agent_start" });
@@ -1191,11 +1137,10 @@ test("callback work during an in-flight callback review retires the candidate", 
 			timestamp: Date.now(),
 		},
 	});
-	harness.flushReviews();
-	await flush(harness);
+	await settlePrivateDecision(harness.driver);
 	harness.streaming = false;
 	await harness.fire("agent_settled", { type: "agent_settled" });
-	await flush(harness);
+
 	assert.equal(harness.controller.snapshot.locked, true);
 	assert.equal(harness.controller.snapshot.callbackSuspended, false);
 	assert.equal(harness.controller.snapshot.attempt, 0);
@@ -1206,88 +1151,58 @@ test("callback work during an in-flight callback review retires the candidate", 
 	);
 });
 
-test("user takeover during an in-flight review aborts it and blocks the fallback", async () => {
-	const harness = createHarness({ config: ENABLED, reviewDelay: true });
-	await harness.openDecision();
-	await harness.settle(harness.answer());
-	// Review in flight; user takes over before it resolves.
-	await harness.unlock();
-	// Resolve the delayed review: stale callback cannot publish or relock.
-	harness.flushReviews();
-	await flush(harness);
-	harness.streaming = false;
-	await harness.fire("agent_settled", { type: "agent_settled" });
-	await flush(harness);
-	assert.equal(harness.controller.snapshot.locked, false);
-	assert.equal(
-		harness.entries.filter((e) => e.type === "pi-continue-watchdog:ai-unlock")
-			.length,
-		0,
-	);
-});
-
-test("manual unlock aborts an unbounded in-flight review; late settle is inert", async () => {
-	// The consumer adds no outer timer: the service may legitimately wait
-	// without a fixed total bound. Manual unlock must abort the request
-	// immediately via the lifecycle-linked AbortController, and a late
-	// settlement callback must never publish, relock, or charge.
-	const abortStates: boolean[] = [];
-	let resolveReview: ((result: JudgeResult) => void) | undefined;
-	const harness = createHarness({
-		config: ENABLED,
-		reviewResult: () =>
-			new Promise<JudgeResult>((resolve) => {
-				resolveReview = resolve;
-			}),
+for (const cancel of ["manual", "restart"] as const) {
+	test(`late Auditor result after ${cancel} cannot publish or relock`, async () => {
+		const h = createHarness();
+		await h.openDecision();
+		await h.settle(h.answer());
+		const signal = h.driver.current?.options.signal;
+		assert.ok(signal);
+		assert.equal(signal.aborted, false);
+		let release!: () => void;
+		const hold = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		h.driver.respond({ ...auditorReply("accept"), hold });
+		await Promise.resolve();
+		try {
+			if (cancel === "manual") await h.unlock();
+			else h.runtime.restartLockCycle();
+			assert.equal(signal.aborted, true);
+		} finally {
+			release();
+		}
+		await settlePrivateDecision(h.driver);
+		await h.fire("agent_settled", { type: "agent_settled" });
+		assert.equal(h.controller.snapshot.locked, cancel === "restart");
+		assert.ok(
+			h.driver.children.every((child) => child.aborted && child.disposed),
+		);
+		assert.equal(
+			h.entries.some(
+				(e) =>
+					e.type === UNLOCK_REVIEW_ENTRY_TYPE ||
+					e.type === "pi-continue-watchdog:ai-unlock",
+			),
+			false,
+		);
+		assert.equal(h.controller.snapshot.attempt, 0);
+		assert.equal(h.parentAborts, 0);
 	});
-	await harness.openDecision();
-	await harness.settle(harness.answer());
-	await Promise.resolve();
-	assert.equal(harness.reviewCalls.length, 1);
-	const signal = harness.signals.at(-1);
-	assert.ok(signal);
-	abortStates.push(signal.aborted);
-	// Manual unlock is immediate even though the review never resolves.
-	await harness.unlock();
-	abortStates.push(signal.aborted);
-	assert.deepEqual(abortStates, [false, true]);
-	assert.equal(harness.controller.snapshot.locked, false);
-	// No review record is appended for the aborted request.
-	assert.equal(
-		harness.entries.filter((e) => e.type === UNLOCK_REVIEW_ENTRY_TYPE).length,
-		0,
-	);
-	const child = harness.driver.children[0];
-	assert.ok(child);
-	assert.equal(child.aborted, true);
-	assert.ok(resolveReview);
-	resolveReview(reviewResult("supported"));
-	await settlePrivateDecision(harness.driver);
-	assert.equal(child.disposed, true);
-	assert.equal(
-		harness.entries.some(
-			(entry) => entry.type === "pi-continue-watchdog:ai-unlock",
-		),
-		false,
-	);
-	assert.equal(harness.controller.snapshot.attempt, 0);
-	assert.equal(harness.parentAborts, 0);
-});
-
-// ---------- repair batch 1 regressions ----------
+}
 
 test("interactive input during idle pending-review retires the decision and proceeds normally (F1)", async () => {
-	const harness = createHarness({ config: ENABLED, reviewDelay: true });
+	const harness = createHarness({ config: ENABLED });
 	await harness.openDecision();
 	await harness.settle(harness.answer());
 	await Promise.resolve();
-	assert.equal(harness.reviewCalls.length, 1);
+	assert.equal(harness.driver.children[1]?.prompts.length, 1);
 	// Private work never made parent busy.
 	assert.equal(harness.streaming, false);
 	// A genuine interactive input must not be captured-and-stranded: the
 	// pending review is aborted, the stale unlock candidate retires, and
 	// the input proceeds as a normal fresh user turn (no `handled`).
-	const signal = harness.signals.at(-1);
+	const signal = harness.driver.current?.options.signal;
 	assert.ok(signal);
 	await harness.fire("input", {
 		type: "input",
@@ -1297,7 +1212,6 @@ test("interactive input during idle pending-review retires the decision and proc
 	await Promise.resolve();
 	await Promise.resolve();
 	assert.equal(signal.aborted, true, "review must be aborted by takeover");
-	// The decision candidate is invalidated so a late service result is inert.
 	assert.equal(harness.controller.snapshot.decisionOpen, false);
 	// The input itself was allowed to proceed: no capture-and-hold means the
 	// runtime did not claim ownership of the user turn. We assert the same
@@ -1309,10 +1223,9 @@ test("interactive input during idle pending-review retires the decision and proc
 		"input should not be captured for reissue",
 	);
 	// Late review resolution is inert: no unlock, no relock, no second inquiry.
-	harness.flushReviews();
-	await flush(harness);
+	await settlePrivateDecision(harness.driver);
 	await harness.fire("agent_settled", { type: "agent_settled" });
-	await flush(harness);
+
 	assert.equal(
 		harness.entries.filter((e) => e.type === "pi-continue-watchdog:ai-unlock")
 			.length,
@@ -1326,7 +1239,7 @@ test("reentrant buildContextEntries cancellation prevents stale review start (F2
 	let canceled = false;
 	const harness = createHarness({
 		config: ENABLED,
-		reviewDelay: true,
+		questionnaireAvailable: true,
 		hooks: {
 			onContext: (h) => {
 				if (armed && !canceled) {
@@ -1340,7 +1253,7 @@ test("reentrant buildContextEntries cancellation prevents stale review start (F2
 	await harness.openDecision();
 	assert.equal(canceled, true);
 	assert.equal(
-		harness.reviewCalls.length,
+		harness.driver.children.length,
 		0,
 		"no review request may start after the snapshot-boundary cancellation",
 	);
@@ -1352,47 +1265,44 @@ test("reentrant buildContextEntries cancellation prevents stale review start (F2
 	);
 });
 
-test("stale challenge cannot open work on a reentrantly replaced lock cycle (F2)", async () => {
-	let fired = false;
-	const harness = createHarness({
-		reviewResult: async () => reviewResult("challenged"),
-		hooks: {
-			onAppend(type, data, h) {
-				if (
-					!fired &&
-					type === UNLOCK_REVIEW_ENTRY_TYPE &&
-					(data as { outcome?: string }).outcome === "challenged"
-				) {
-					fired = true;
-					h.runtime.restartLockCycle();
-				}
+for (const verdict of ["reject", "insufficient_evidence", "accept"] as const) {
+	test(`stale ${verdict} cannot open work on a reentrantly replaced lock cycle (F2)`, async () => {
+		let fired = false;
+		const harness = createHarness({
+			hooks: {
+				onAppend(type, _data, h) {
+					if (!fired && type === UNLOCK_REVIEW_ENTRY_TYPE) {
+						fired = true;
+						h.runtime.restartLockCycle();
+					}
+				},
 			},
-		},
+		});
+		await harness.openDecision();
+		await harness.settle(harness.answer());
+		await harness.settle(auditorReply(verdict));
+		assert.equal(fired, true);
+		assert.equal(harness.controller.snapshot.decisionOpen, false);
+		assert.equal(harness.controller.snapshot.locked, true);
+		assert.equal(harness.controller.snapshot.attempt, 0);
+		assert.equal(harness.driver.children.length, 2);
+		assert.equal(harness.driver.children[0]?.prompts.length, 1);
+		assert.equal(harness.driver.children[0]?.aborted, true);
+		assert.equal(harness.triggeredTurns, 0);
+		assert.equal(
+			harness.entries.some(
+				(entry) => entry.type === "pi-continue-watchdog:ai-unlock",
+			),
+			false,
+		);
 	});
-	await harness.openDecision();
-	await harness.settle(harness.answer());
-	await flush(harness);
-	assert.equal(fired, true);
-	assert.equal(harness.controller.snapshot.decisionOpen, false);
-	assert.equal(harness.controller.snapshot.locked, true);
-	assert.equal(harness.controller.snapshot.attempt, 0);
-	assert.equal(harness.driver.children.length, 1);
-	assert.equal(harness.driver.children[0]?.prompts.length, 1);
-	assert.equal(harness.driver.children[0]?.aborted, true);
-	assert.equal(
-		harness.entries.some(
-			(entry) => entry.type === "pi-continue-watchdog:ai-unlock",
-		),
-		false,
-	);
-});
+}
 
 test("reconsideration keeps fixed file contract and configured reason lists (F9)", async () => {
 	const reasonTypes = ["CUSTOM_JOB_DONE_X7"];
 	const continueReasonTypes = ["CUSTOM_WORK_REMAINS_X7"];
 	const harness = createHarness({
 		config: { unlockReviewEnabled: true, reasonTypes, continueReasonTypes },
-		reviewResult: async () => reviewResult("challenged"),
 	});
 	const reconsideration = await openReconsideration(
 		harness,
@@ -1404,48 +1314,46 @@ test("reconsideration keeps fixed file contract and configured reason lists (F9)
 	assert.ok(input);
 	assert.equal(child.prompts.length, 2);
 	assert.ok(
-		reconsideration.content.startsWith(
+		reconsideration.startsWith(
 			buildDecisionFilePrompt(
 				"Decide now.",
 				reasonTypes,
 				continueReasonTypes,
 				input.resultFile,
 				false,
+				true,
 			),
 		),
 	);
 	for (const pattern of [
-		/challenged/i,
+		/rejected/i,
 		/CUSTOM_JOB_DONE_X7/,
 		/CUSTOM_WORK_REMAINS_X7/,
 		/assessment/i,
 		/reason_content/i,
-		/opinion, not new evidence/,
+		/opinion, not authorization/,
 		/write/i,
 	])
-		assert.match(reconsideration.content, pattern);
-	assert.doesNotMatch(reconsideration.content, /cw function|structured_output/);
+		assert.match(reconsideration, pattern);
+	assert.doesNotMatch(reconsideration, /cw function|structured_output/);
 	await harness.settle(harness.answerInvalid());
-	const correction = latestPrivatePrompt(harness).content;
+	const correction = latestPrivatePrompt(harness);
 	assert.match(correction, /failed validation/i);
 	assert.match(correction, /CUSTOM_JOB_DONE_X7/);
 	assert.match(correction, /CUSTOM_WORK_REMAINS_X7/);
 	assert.ok(correction.includes(JSON.stringify(input.resultFile)));
-	assert.match(child.prompts[1] ?? "", /challenged/i);
-	assert.equal(harness.driver.children.length, 1);
+	assert.match(child.prompts[1] ?? "", /rejected/i);
+	assert.equal(harness.driver.children.length, 2);
 	await harness.settle(harness.answer("Still complete.", "CUSTOM_JOB_DONE_X7"));
-	assert.equal(harness.reviewCalls.length, 1);
+	await harness.settle(auditorReply("accept"));
+	assert.equal(harness.driver.children[1]?.prompts.length, 2);
 	assert.equal(harness.controller.snapshot.locked, false);
 });
 
-// Removed: main-query dispatch/unconsumed replay. Private prompts never cross
-// that boundary. Retain cancellation, consumed format budget and no-fourth fences.
 for (const consumed of [0, 1, 2]) {
 	for (const external of ["pending-messages", "parent-work"] as const) {
 		test(`F3-B1: ${external} after ${consumed} invalid replacements cancels exact child`, async () => {
-			const harness = createHarness({
-				reviewResult: async () => reviewResult("challenged"),
-			});
+			const harness = createHarness();
 			await openReconsideration(harness);
 			for (let count = 0; count < consumed; count += 1)
 				await harness.settle(harness.answerInvalid());
@@ -1462,14 +1370,14 @@ for (const consumed of [0, 1, 2]) {
 			}
 			// A late valid file must lose authority when real work appears.
 			await harness.settle(harness.answer("Late result."));
-			await flush(harness);
+
 			assert.equal(child.aborted, true);
 			assert.equal(child.disposed, true);
 			assert.equal((await harness.driver.current?.result)?.kind, "cancelled");
 			assert.equal(harness.controller.snapshot.attempt, 0);
 			assert.equal(harness.controller.snapshot.locked, true);
-			assert.equal(harness.reviewCalls.length, 1);
-			assert.equal(harness.driver.children.length, 1);
+			assert.equal(harness.driver.children[1]?.prompts.length, 1);
+			assert.equal(harness.driver.children.length, 2);
 			assert.equal(
 				harness.entries.some(
 					(e) => e.type === "pi-continue-watchdog:ai-unlock",
@@ -1481,9 +1389,7 @@ for (const consumed of [0, 1, 2]) {
 }
 
 test("F3-B1: reconsideration consumes three invalid files, never a fourth or superseded unlock", async () => {
-	const harness = createHarness({
-		reviewResult: async () => reviewResult("challenged"),
-	});
+	const harness = createHarness();
 	await openReconsideration(harness);
 	for (let count = 1; count <= 3; count += 1) {
 		await harness.settle(harness.answerInvalid());
@@ -1500,8 +1406,8 @@ test("F3-B1: reconsideration consumes three invalid files, never a fourth or sup
 	assert.deepEqual(child.fileStates, ["{}", "{}", "{}", "{}"]);
 	assert.match(child.prompts[2] ?? "", /failed validation/i);
 	assert.doesNotMatch(child.prompts[2] ?? "", /cw function/);
-	assert.equal(harness.driver.children.length, 1);
-	assert.equal(harness.reviewCalls.length, 1);
+	assert.equal(harness.driver.children.length, 2);
+	assert.equal(harness.driver.children[1]?.prompts.length, 1);
 	assert.equal(harness.controller.snapshot.attempt, 0);
 	assert.equal(harness.controller.snapshot.locked, true);
 	assert.equal(harness.controller.snapshot.decisionOpen, false);
@@ -1522,7 +1428,7 @@ for (const action of ["unlock", "continue"] as const) {
 			let armed = false;
 			const harness = createHarness({
 				config: ENABLED,
-				reviewResult: async () => reviewResult("challenged"),
+
 				hooks: {
 					onBranch: (h) => {
 						if (
@@ -1538,10 +1444,10 @@ for (const action of ["unlock", "continue"] as const) {
 			});
 			await openReconsideration(harness);
 			for (let count = 0; count < consumed; count += 1) {
-				await expectPrivateResponsePending(harness);
+				expectAdvocatePending(harness);
 				await harness.settle(harness.answerInvalid());
 			}
-			await expectPrivateResponsePending(harness);
+			expectAdvocatePending(harness);
 			await harness.settle(
 				harness.answer(
 					"Already validated replacement.",
@@ -1549,7 +1455,8 @@ for (const action of ["unlock", "continue"] as const) {
 					action,
 				),
 			);
-			await flush(harness);
+
+			if (action === "unlock") await harness.settle(auditorReply("accept"));
 			assert.equal(armed, true);
 			const terminal = await harness.driver.current?.result;
 			assert.equal(
@@ -1557,12 +1464,15 @@ for (const action of ["unlock", "continue"] as const) {
 				"decision",
 				"BUSY occurred after private result settled",
 			);
-			assert.equal(harness.driver.children.length, 1);
+			assert.equal(harness.driver.children.length, 2);
 			const inquiriesBefore = harness.driver.children.flatMap(
 				(child) => child.prompts,
 			).length;
 			const triggeredBefore = harness.triggeredTurns;
-			assert.equal(inquiriesBefore, 2 + consumed);
+			assert.equal(
+				inquiriesBefore,
+				3 + consumed + (action === "unlock" ? 1 : 0),
+			);
 			assert.equal(
 				harness.controller.snapshot.invalidDecisionAttempts,
 				consumed,
@@ -1583,11 +1493,11 @@ for (const action of ["unlock", "continue"] as const) {
 			await harness.fire("agent_settled", { type: "agent_settled" });
 			harness.pendingMessages = false;
 			harness.runtime.reconcileIdle();
-			await flush(harness);
+
 			assert.equal(harness.controller.snapshot.attempt, 0);
 			assert.equal(harness.controller.snapshot.locked, true);
 			await harness.fire("agent_settled", { type: "agent_settled" });
-			await flush(harness);
+
 			assert.equal(harness.controller.snapshot.locked, action === "continue");
 			assert.equal(
 				harness.controller.snapshot.attempt,
@@ -1616,7 +1526,10 @@ for (const action of ["unlock", "continue"] as const) {
 				).length,
 				1,
 			);
-			assert.equal(harness.reviewCalls.length, 1);
+			assert.equal(
+				harness.driver.children[1]?.prompts.length,
+				action === "unlock" ? 2 : 1,
+			);
 			const sentAfterPublication = harness.sent.length;
 			await harness.fire("agent_settled", { type: "agent_settled" });
 			await harness.fire("agent_settled", { type: "agent_settled" });
@@ -1646,7 +1559,6 @@ for (const cancel of [
 		let armed = false;
 		let busy = false;
 		const harness = createHarness({
-			reviewResult: async () => reviewResult("challenged"),
 			hooks: {
 				onBranch: (h) => {
 					if (
@@ -1661,7 +1573,7 @@ for (const cancel of [
 			},
 		});
 		await openReconsideration(harness);
-		await expectPrivateResponsePending(harness);
+		expectAdvocatePending(harness);
 		armed = true;
 		await harness.settle(
 			harness.answer("Original pending work.", "WORK_REMAINS", "continue"),
@@ -1688,7 +1600,7 @@ for (const cancel of [
 			});
 		harness.pendingMessages = false;
 		await harness.fire("agent_settled", { type: "agent_settled" });
-		await flush(harness);
+
 		assert.equal(harness.controller.snapshot.attempt, 0);
 		assert.equal(
 			harness.sent.some(
@@ -1703,14 +1615,13 @@ for (const cancel of [
 			harness.entries.some((e) => e.type === "pi-continue-watchdog:ai-unlock"),
 			false,
 		);
-		assert.equal(harness.reviewCalls.length, 1);
+		assert.equal(harness.driver.children[1]?.prompts.length, 1);
 	});
 }
 
 test("F3-B2 postcommit: UI BUSY retains accepted continuation until real idle", async () => {
 	let fired = false;
 	const harness = createHarness({
-		reviewResult: async () => reviewResult("challenged"),
 		hooks: {
 			onRender: (h) => {
 				if (!fired && h.controller.snapshot.attempt === 1) {
@@ -1721,7 +1632,7 @@ test("F3-B2 postcommit: UI BUSY retains accepted continuation until real idle", 
 		},
 	});
 	await openReconsideration(harness);
-	await expectPrivateResponsePending(harness);
+	expectAdvocatePending(harness);
 	const original = harness.entries.find(
 		(entry) => entry.type === "pi-continue-watchdog:private-decision",
 	);
@@ -1740,9 +1651,9 @@ test("F3-B2 postcommit: UI BUSY retains accepted continuation until real idle", 
 	);
 	assert.equal(harness.controller.snapshot.attempt, 0);
 	assert.equal(harness.controller.snapshot.locked, true);
-	assert.equal(
-		harness.driver.children.flatMap((child) => child.prompts).length,
-		2,
+	assert.deepEqual(
+		harness.driver.children.map((child) => child.prompts.length),
+		[2, 1],
 	);
 	assert.equal(
 		harness.sent.some(
@@ -1756,7 +1667,7 @@ test("F3-B2 postcommit: UI BUSY retains accepted continuation until real idle", 
 	assert.equal(harness.controller.snapshot.attempt, 0);
 	harness.pendingMessages = false;
 	await harness.fire("agent_settled", { type: "agent_settled" });
-	await flush(harness);
+
 	const continuations = harness.sent.filter(
 		(e) =>
 			(e.message.details as { watchdogOutcome?: string }).watchdogOutcome ===
@@ -1774,10 +1685,9 @@ test("F3-B2 postcommit: UI BUSY retains accepted continuation until real idle", 
 	await harness.fire("agent_settled", { type: "agent_settled" });
 	assert.equal(harness.sent.length, sent);
 	assert.equal(harness.controller.snapshot.attempt, 1);
-	assert.equal(harness.reviewCalls.length, 1);
-	assert.equal(
-		harness.driver.children.flatMap((child) => child.prompts).length,
-		2,
+	assert.deepEqual(
+		harness.driver.children.map((child) => child.prompts.length),
+		[2, 1],
 	);
 });
 
@@ -1786,7 +1696,6 @@ test("F3-B2 postcommit: a second readiness race refunds reapply without replacin
 	let branchBusy = false;
 	let armed = false;
 	const harness = createHarness({
-		reviewResult: async () => reviewResult("challenged"),
 		hooks: {
 			onRender: (h) => {
 				if (!uiBusy && h.controller.snapshot.attempt === 1) {
@@ -1803,7 +1712,7 @@ test("F3-B2 postcommit: a second readiness race refunds reapply without replacin
 		},
 	});
 	await openReconsideration(harness);
-	await expectPrivateResponsePending(harness);
+	expectAdvocatePending(harness);
 	await harness.settle(
 		harness.answer("Same intent.", "WORK_REMAINS", "continue"),
 	);
@@ -1824,11 +1733,10 @@ test("F3-B2 postcommit: a second readiness race refunds reapply without replacin
 		).length,
 		1,
 	);
-	assert.equal(
-		harness.driver.children.flatMap((child) => child.prompts).length,
-		2,
+	assert.deepEqual(
+		harness.driver.children.map((child) => child.prompts.length),
+		[2, 1],
 	);
-	assert.equal(harness.reviewCalls.length, 1);
 });
 
 test("F3-B2 postcommit: unchanged process fence false-confirm retains accepted continuation", async () => {
@@ -1860,10 +1768,9 @@ test("F3-B2 postcommit: unchanged process fence false-confirm retains accepted c
 	};
 	harness = createHarness({
 		processDomain: domain,
-		reviewResult: async () => reviewResult("challenged"),
 	});
 	await openReconsideration(harness);
-	await expectPrivateResponsePending(harness);
+	expectAdvocatePending(harness);
 	await harness.settle(
 		harness.answer("Await confirmation.", "WORK_REMAINS", "continue"),
 	);
@@ -1888,11 +1795,10 @@ test("F3-B2 postcommit: unchanged process fence false-confirm retains accepted c
 		).length,
 		1,
 	);
-	assert.equal(
-		harness.driver.children.flatMap((child) => child.prompts).length,
-		2,
+	assert.deepEqual(
+		harness.driver.children.map((child) => child.prompts.length),
+		[2, 1],
 	);
-	assert.equal(harness.reviewCalls.length, 1);
 });
 
 for (const cancel of [
@@ -1906,7 +1812,6 @@ for (const cancel of [
 	test(`F3-B2 postcommit: ${cancel} discards unsent accepted intent`, async () => {
 		let fired = false;
 		const harness = createHarness({
-			reviewResult: async () => reviewResult("challenged"),
 			hooks: {
 				onRender: (h) => {
 					if (!fired && h.controller.snapshot.attempt === 1) {
@@ -1917,7 +1822,7 @@ for (const cancel of [
 			},
 		});
 		await openReconsideration(harness);
-		await expectPrivateResponsePending(harness);
+		expectAdvocatePending(harness);
 		await harness.settle(
 			harness.answer(
 				"Must not survive replacement.",
@@ -1948,7 +1853,7 @@ for (const cancel of [
 		else harness.loseOwnership();
 		harness.pendingMessages = false;
 		await harness.fire("agent_settled", { type: "agent_settled" });
-		await flush(harness);
+
 		assert.equal(harness.controller.snapshot.attempt, 0);
 		assert.equal(harness.controller.snapshot.primaryAttempt, 0);
 		assert.equal(harness.controller.snapshot.totalAttempt, 0);
@@ -1960,416 +1865,148 @@ for (const cancel of [
 			),
 			false,
 		);
-		assert.equal(harness.reviewCalls.length, 1);
+		assert.equal(harness.driver.children[1]?.prompts.length, 1);
 	});
 }
 
-test("F5 runtime: captured fixed request excludes native private bodies and source identities", async () => {
-	const harness = createHarness();
-	const publicMessage = {
-		role: "user",
-		content: [{ type: "text", text: "PUBLIC_COMPLETE_SCOPE" }],
-		timestamp: 0,
-	};
-	const excluded = {
-		role: "bashExecution",
-		command: "EXCLUDED_COMMAND_BODY",
-		output: "EXCLUDED_OUTPUT_BODY",
-		excludeFromContext: true,
-		exitCode: 0,
-		cancelled: false,
-		truncated: false,
-		timestamp: 1,
-	};
-	harness.branch.push(
-		{ id: "public-scope", type: "message", message: publicMessage },
-		{ id: "EXCLUDED_NATIVE_ID", type: "message", message: excluded },
-	);
-	await harness.openDecision();
-	await harness.settle(harness.answer());
-	await flush(harness);
-	assert.equal(harness.reviewCalls.length, 1);
-	const json = JSON.stringify(harness.reviewCalls[0]);
-	for (const secret of [
-		"EXCLUDED_NATIVE_ID",
-		"EXCLUDED_COMMAND_BODY",
-		"EXCLUDED_OUTPUT_BODY",
-	])
-		assert.equal(json.includes(secret), false, secret);
-	assert.ok(json.includes("PUBLIC_COMPLETE_SCOPE"));
-	assert.equal(harness.controller.snapshot.locked, false);
-});
-
-test("F5 runtime: unsupported content skips review and never approves the original stop", async () => {
-	const harness = createHarness({
-		reviewResult: async () => reviewResult("challenged"),
-	});
-	const message = {
-		role: "user",
-		content: [
-			{ type: "text", text: "Verify the requested attachment synopsis." },
-			{ type: "image", data: "PRIVATE_IMAGE_BYTES", mimeType: "image/png" },
-		],
-		timestamp: 0,
-	};
-	harness.branch.push({ id: "unavailable-media", type: "message", message });
-	await harness.openDecision();
-	await harness.settle(harness.answer("Original current candidate."));
-	await flush(harness);
-	await harness.fire("agent_settled", { type: "agent_settled" });
-	assert.equal(harness.reviewCalls.length, 0);
-	assert.equal(harness.controller.snapshot.locked, true);
-	assert.equal(harness.controller.snapshot.attempt, 1);
-	assert.equal(harness.triggeredTurns, 1);
-	assert.equal(
-		harness.driver.children.flatMap((child) => child.prompts).length,
-		1,
-	);
-	assert.equal(
-		harness.entries.filter(
-			(row) => row.type === "pi-continue-watchdog:ai-unlock",
-		).length,
-		0,
-	);
-	const record = harness.entries.find(
-		(row) => row.type === UNLOCK_REVIEW_ENTRY_TYPE,
-	);
-	assert.ok(record);
-	const data = record.data as {
-		outcome?: string;
-		incompleteReason?: string;
-		incompleteStage?: string;
-		attemptCount?: number;
-		usage?: unknown;
-		observationCoverage?: string;
-	};
-	assert.equal(data.outcome, "incomplete");
-	assert.equal(data.incompleteReason, "unsupported-content");
-	assert.equal(data.incompleteStage, "not-submitted");
-	assert.equal(data.attemptCount, undefined);
-	assert.equal(data.usage, undefined);
-	assert.equal(data.observationCoverage, undefined);
-});
-
-test("F5/F6 runtime: reentrant replacement during zero-call incomplete admission is inert", async () => {
-	let invalidated = false;
-	const harness = createHarness({
-		reviewResult: async () => reviewResult("challenged"),
-		hooks: {
-			onAppend(type, data, h) {
-				if (
-					!invalidated &&
-					type === UNLOCK_REVIEW_ENTRY_TYPE &&
-					(data as { outcome?: string }).outcome === "incomplete"
-				) {
-					invalidated = true;
-					h.runtime.restartLockCycle();
-				}
-			},
-		},
-	});
-	const message = {
-		role: "user",
-		content: [
-			{ type: "image", data: "PRIVATE_IMAGE_BYTES", mimeType: "image/png" },
-		],
-		timestamp: 0,
-	};
-	harness.branch.push({
-		id: "unavailable-public-media",
-		type: "message",
-		message,
-	});
-	await harness.openDecision();
-	await harness.settle(harness.answer());
-	await flush(harness);
-	assert.equal(invalidated, true);
-	assert.equal(harness.reviewCalls.length, 0);
-	assert.equal(harness.controller.snapshot.locked, true);
-	assert.equal(harness.controller.snapshot.attempt, 0);
-	assert.equal(
-		harness.entries.some(
-			(row) => row.type === "pi-continue-watchdog:ai-unlock",
-		),
-		false,
-	);
-	assert.equal(
-		harness.driver.children.flatMap((child) => child.prompts).length,
-		1,
-	);
-});
-
-function evidenceText(request: JudgeRequest) {
-	const goal = request.state.goal as readonly { text: string }[];
-	const loops = request.state.loops as readonly { text: string }[];
-	return {
-		goal: goal.map(({ text }) => text),
-		replies: loops.map(({ text }) => text),
-	};
-}
-
-test("F4 runtime: ordered packet evidence survives backend overflow", async () => {
-	const harness = createHarness({
-		reviewResult: async () =>
-			reviewResult("supported", {
-				stopReason: "error",
-				answers: {},
-				contextOverflow: true,
-			}),
-	});
-	const texts = [
-		"Verify the package checks (EARLY_AUTHORITY).",
-		`MIDDLE_FULL_DELIVERY${"z".repeat(10_000)}`,
-		"Verify only the package checks; do not publish (LATE_PERMISSION_LIMIT).",
-	];
-	for (const [index, text] of texts.entries()) {
-		const message = {
-			role: index === 1 ? "assistant" : "user",
-			content: [{ type: "text", text }],
-			timestamp: 0,
-			stopReason: "stop",
-		};
-		harness.branch.push({ id: `public-${index}`, type: "message", message });
-	}
-	await harness.openDecision();
-	await harness.settle(harness.answer("Original unlock under current scope."));
-	await flush(harness);
-	assert.equal(harness.reviewCalls.length, 1);
-	const actual = harness.reviewCalls[0];
-	assert.ok(actual);
-	assert.equal(actual.evidence, undefined);
-	assert.deepEqual(evidenceText(actual), {
-		goal: [texts[0], texts[2]],
-		replies: [texts[1]],
-	});
-	assert.equal(harness.controller.snapshot.locked, true);
-	assert.equal(harness.triggeredTurns, 1);
-	assert.equal(
-		harness.entries.filter(
-			(entry) => entry.type === "pi-continue-watchdog:ai-unlock",
-		).length,
-		0,
-	);
-	assert.equal(
-		harness.driver.children.flatMap((child) => child.prompts).length,
-		1,
-	);
-});
-
-for (const kind of [
-	"null",
-	"missing-answer",
-	"dropped-answer",
-	"wrong-type",
-	"overflow",
-] as const) {
-	test(`F7 runtime: ${kind} falls back to current original unlock once`, async () => {
-		const payload =
-			kind === "null"
-				? null
-				: kind === "missing-answer"
-					? { ...reviewResult("challenged"), answers: {} }
-					: kind === "dropped-answer"
-						? {
-								...reviewResult("challenged"),
-								answers: {},
-								dropped: [UNLOCK_REVIEW_QUESTION_ID],
-							}
-						: kind === "wrong-type"
-							? {
-									...reviewResult("challenged"),
-									answers: {
-										[UNLOCK_REVIEW_QUESTION_ID]: {
-											type: "bool",
-											probability: 1,
-										},
+test("ask-only verdict requires visible trusted scope without missing user media", async () => {
+	for (const hasImage of [false, true]) {
+		const h = createHarness({ questionnaireAvailable: true });
+		h.branch.push(
+			{
+				id: "scope",
+				type: "message",
+				message: {
+					role: "user",
+					content: [
+						{ type: "text", text: "Ask me before shipping." },
+						...(hasImage
+							? [
+									{
+										type: "image",
+										mimeType: "image/png",
+										data: "IMAGE_SENTINEL",
 									},
-								}
-							: reviewResult("supported", {
-									stopReason: "error",
-									answers: {},
-									contextOverflow: true,
-								});
-		const harness = createHarness({
-			reviewResult: async () => payload as JudgeResult,
-		});
-		await harness.openDecision();
-		await harness.settle(harness.answer("Original still-current unlock."));
-		await flush(harness);
-		await harness.fire("agent_settled", { type: "agent_settled" });
-		assert.equal(harness.controller.snapshot.locked, false);
-		assert.equal(harness.controller.snapshot.attempt, 0);
-		assert.equal(harness.reviewCalls.length, 1);
-		assert.equal(
-			harness.driver.children.flatMap((child) => child.prompts).length,
-			1,
-		);
-		assert.equal(
-			harness.entries.filter((e) => e.type === "pi-continue-watchdog:ai-unlock")
-				.length,
-			1,
-		);
-		const record = harness.entries.find(
-			(e) => e.type === UNLOCK_REVIEW_ENTRY_TYPE,
-		);
-		assert.ok(record);
-		assert.equal((record.data as { outcome?: string }).outcome, "incomplete");
-	});
-}
-
-for (const cancel of ["manual", "restart"] as const) {
-	test(`F7 runtime: late malformed result after ${cancel} cannot affect replacement`, async () => {
-		const harness = createHarness({
-			reviewDelay: true,
-			reviewResult: async () => null as unknown as JudgeResult,
-		});
-		await harness.openDecision();
-		await harness.settle(harness.answer());
-		assert.equal(harness.reviewCalls.length, 1);
-		if (cancel === "manual") await harness.unlock();
-		else harness.runtime.restartLockCycle();
-		await flush(harness);
-		await harness.fire("agent_settled", { type: "agent_settled" });
-		assert.equal(harness.controller.snapshot.locked, cancel === "restart");
-		assert.equal(harness.controller.snapshot.attempt, 0);
-		assert.equal(harness.reviewCalls.length, 1);
-		assert.equal(
-			harness.entries.some((e) => e.type === "pi-continue-watchdog:ai-unlock"),
-			false,
-		);
-		assert.equal(
-			harness.driver.children.flatMap((child) => child.prompts).length,
-			1,
-		);
-	});
-}
-
-test("review association record carries service identity and scoped usage", async () => {
-	const harness = createHarness({
-		config: ENABLED,
-		reviewResult: async () =>
-			reviewResult("supported", {
-				usage: {
-					input: 100,
-					output: 50,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 150,
-					cost: {
-						input: 0.01,
-						output: 0,
-						cacheRead: 0,
-						cacheWrite: 0,
-						total: 0.01,
-					},
+								]
+							: []),
+					],
+					timestamp: 1,
 				},
-			}),
+			},
+			{
+				id: "reply",
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: "I need approval before shipping." }],
+					timestamp: 2,
+				},
+			},
+		);
+		await h.openDecision();
+		await h.settle(h.answer("Waiting for shipping approval.", "WAIT_USER"));
+		await h.settle(auditorReply("ask_only"));
+		assert.equal(h.triggeredTurns, hasImage ? 0 : 1);
+		assert.equal(h.controller.snapshot.attempt, hasImage ? 0 : 1);
+		if (!hasImage) assert.match(JSON.stringify(h.sent), /ask_user_question/);
+	}
+});
+
+test("review history associates both roles and scopes usage to the terminal Auditor response", async () => {
+	const h = createHarness();
+	await h.openDecision();
+	await h.settle(h.answer());
+	const [advocate, auditor] = h.driver.children;
+	assert.ok(advocate && auditor);
+	auditor.emit({
+		type: "message_end",
+		message: { role: "assistant", usage: FIXTURE_USAGE },
 	});
-	await harness.openDecision();
-	await harness.settle(harness.answer());
-	await flush(harness);
-	harness.streaming = false;
-	await harness.fire("agent_settled", { type: "agent_settled" });
-	await flush(harness);
-	const record = harness.entries.find(
-		(e) => e.type === UNLOCK_REVIEW_ENTRY_TYPE,
-	);
-	assert.ok(record);
-	const data = record?.data as Record<string, unknown>;
-	assert.equal(data?.backend, "classifier");
-	assert.equal(data?.childSessionId, harness.driver.children[0]?.sessionId);
-	const association = harness.entries.find(
-		(entry) => entry.type === "pi-continue-watchdog:private-decision",
+	await h.settle(auditorReply("reject"));
+	await h.settle(h.answer("Rechecked the independent step."));
+	await h.settle(auditorReply("accept"));
+	const records = h.entries
+		.filter((e) => e.type === UNLOCK_REVIEW_ENTRY_TYPE)
+		.map((e) => e.data as Record<string, unknown>);
+	const association = h.entries.find(
+		(e) => e.type === "pi-continue-watchdog:private-decision",
 	);
 	assert.ok(association);
-	assert.equal(
-		data?.exchangeId,
-		(association.data as { exchangeId: string }).exchangeId,
+	assert.equal(records.length, 2);
+	for (const record of records) {
+		assert.equal(
+			record.exchangeId,
+			(association.data as { exchangeId: string }).exchangeId,
+		);
+		assert.equal(record.childSessionId, advocate.sessionId);
+		assert.equal(record.auditorId, auditor.sessionId);
+		assert.equal(record.cycleRejections, 1);
+	}
+	assert.deepEqual(
+		records.map((r) => [r.round, r.outcome]),
+		[
+			[1, "challenged"],
+			[2, "supported"],
+		],
 	);
-	assert.equal(data?.model, "typesafe/jev-1.13");
-	assert.deepEqual(data?.usage, {
-		input: 100,
-		output: 50,
-		totalTokens: 150,
-		costTotal: 0.01,
+	assert.deepEqual(records[0].usage, {
+		input: 10,
+		output: 5,
+		totalTokens: 15,
+		costTotal: 0.001,
 	});
-	assert.equal(Object.hasOwn(data, "attemptCount"), false);
-	assert.equal(Object.hasOwn(data, "observationCoverage"), false);
+	assert.equal(records[0].usageScope, "terminal-response");
+	assert.equal(records[1].usage, undefined);
+	assert.equal(records[1].usageScope, undefined);
 });
 
-test("review freezes parent macro evidence before private correction/reconsideration traffic", async () => {
-	const harness = createHarness({
-		reviewResult: async () => reviewResult("challenged"),
+test("the Auditor forks from the original main anchor without private correction traffic", async () => {
+	const h = createHarness();
+	h.branch.push({
+		id: "scope-limit",
+		type: "message",
+		message: {
+			role: "user",
+			content: [{ type: "text", text: "Verify only the package checks." }],
+			timestamp: 1,
+		},
 	});
-	const texts = [
-		"ORIGINAL_SCOPE",
-		"PUBLIC_DELIVERY_REPORT",
-		"LATER_PERMISSION_LIMIT",
-	];
-	const messages = texts.map((text, index) => ({
-		role: index === 1 ? "assistant" : "user",
-		content: [{ type: "text", text }],
-		timestamp: index,
-	}));
-	for (const [index, message] of messages.entries()) {
-		harness.branch.push({ id: `macro-${index}`, type: "message", message });
-	}
-	await harness.openDecision();
-	// Projection must not alias mutable host entry objects after capture.
-	messages[0].content[0].text = "MUTATED_AFTER_CAPTURE";
-	await harness.settle({
-		write: JSON.stringify({
-			action: "unlock",
-			reason_type: "UNKNOWN",
-			reason_content: "PRIVATE_INVALID_BODY",
-		}),
-	});
-	assert.equal(harness.reviewCalls.length, 0);
-	assert.equal(harness.controller.snapshot.invalidDecisionAttempts, 1);
-	await harness.settle(harness.answer("CANDIDATE_CLAIM_ONLY"));
-	const request = harness.reviewCalls[0];
-	assert.ok(request);
-	const { goal, replies } = evidenceText(request);
-	assert.deepEqual(goal, [texts[0], texts[2]]);
-	assert.deepEqual(replies, [texts[1]]);
-	const json = JSON.stringify(request);
-	for (const privateValue of [
-		"MUTATED_AFTER_CAPTURE",
-		"PRIVATE_INVALID_BODY",
-		"watchdog_result_file",
-		harness.driver.forkInputs[0]?.resultFile ?? "missing-result-file",
-	])
-		assert.equal(json.includes(privateValue), false, privateValue);
-	assert.equal(
-		[...goal, ...replies].some((text) => text.includes("CANDIDATE_CLAIM_ONLY")),
-		false,
+	await h.openDecision();
+	await h.settle(h.answer("PRIVATE_INVALID_BODY", "UNKNOWN"));
+	assert.equal(h.driver.children.length, 1);
+	assert.equal(h.controller.snapshot.invalidDecisionAttempts, 1);
+	await h.settle(h.answer("CANDIDATE_CLAIM_ONLY"));
+	const [advocate, auditor] = h.driver.forkInputs;
+	const anchor = h.branch.findIndex((entry) => entry.id === advocate.anchorId);
+	assert.ok(
+		anchor >= h.branch.findIndex((entry) => entry.id === "scope-limit"),
 	);
-	assert.ok(json.includes("CANDIDATE_CLAIM_ONLY"));
-	assert.match(
-		latestPrivatePrompt(harness).content,
-		/opinion, not new evidence/,
+	assert.ok(
+		anchor <
+			h.branch.findIndex(
+				(entry) => entry.customType === "pi-continue-watchdog:private-decision",
+			),
 	);
-	await harness.settle(
-		harness.answer("Actual work remains.", "WORK_REMAINS", "continue"),
+	assert.equal(auditor.anchorId, advocate.anchorId);
+	assert.notEqual(auditor.resultFile, advocate.resultFile);
+	const prompt = latestPrivatePrompt(h);
+	assert.match(prompt, /CANDIDATE_CLAIM_ONLY/);
+	assert.doesNotMatch(prompt, /PRIVATE_INVALID_BODY/);
+	assert.ok(!prompt.includes(advocate.resultFile));
+	await h.settle(auditorReply("reject"));
+	await h.settle(h.answer("Actual work remains.", "WORK_REMAINS", "continue"));
+	assert.deepEqual(
+		h.driver.children.map((child) => child.prompts.length),
+		[3, 1],
 	);
-	assert.equal(harness.reviewCalls.length, 1);
-	assert.equal(harness.driver.children.length, 1);
-	assert.equal(harness.driver.children[0]?.prompts.length, 3);
-	assert.equal(harness.controller.snapshot.attempt, 1);
-	assert.equal(harness.triggeredTurns, 1);
-	assert.equal(
-		harness.sent.some(
-			(row) => row.message.customType === DECISION_MESSAGE_TYPE,
-		),
-		false,
-	);
+	assert.equal(h.controller.snapshot.attempt, 1);
+	assert.equal(h.triggeredTurns, 1);
 });
 
 for (const action of ["continue", "callback"] as const) {
 	test(`reviewed replacement ${action} spends last primary and hard-total units exactly once`, async () => {
 		const harness = createHarness({
 			config: { ...CALLBACK_ENABLED, maxContinue: 1 },
-			reviewResult: async () => reviewResult("challenged"),
 		});
 		await openReconsideration(harness);
 		assert.equal(harness.controller.snapshot.attempt, 0);
@@ -2381,6 +2018,7 @@ for (const action of ["continue", "callback"] as const) {
 				action === "callback" ? "unlock" : "continue",
 			),
 		);
+		if (action === "callback") await harness.settle(auditorReply("accept"));
 		assert.equal(harness.controller.snapshot.attempt, 1);
 		assert.equal(harness.controller.snapshot.primaryAttempt, 1);
 		assert.equal(harness.controller.snapshot.totalAttempt, 1);
@@ -2391,8 +2029,11 @@ for (const action of ["continue", "callback"] as const) {
 			action === "callback",
 		);
 		assert.equal(harness.triggeredTurns, action === "continue" ? 1 : 0);
-		assert.equal(harness.reviewCalls.length, 1);
-		assert.equal(harness.driver.children.length, 1);
+		assert.equal(
+			harness.driver.children[1]?.prompts.length,
+			action === "callback" ? 2 : 1,
+		);
+		assert.equal(harness.driver.children.length, 2);
 		const publications = harness.sent.length;
 		await harness.fire("agent_settled", { type: "agent_settled" });
 		await harness.fire("agent_settled", { type: "agent_settled" });
@@ -2402,9 +2043,7 @@ for (const action of ["continue", "callback"] as const) {
 }
 
 test("manual unlock preserves the main continuation after private review completes", async () => {
-	const harness = createHarness({
-		reviewResult: async () => reviewResult("challenged"),
-	});
+	const harness = createHarness();
 	await openReconsideration(harness);
 	await harness.settle(
 		harness.answer("Continue ordinary work.", "WORK_REMAINS", "continue"),
@@ -2435,37 +2074,7 @@ test("manual unlock preserves the main continuation after private review complet
 	await harness.unlock();
 	assert.equal(harness.parentAborts, 0);
 	assert.equal(harness.controller.snapshot.locked, false);
-	assert.equal(harness.reviewCalls.length, 1);
-});
-
-test("non-owned source append during review cancels private file authority", async () => {
-	const harness = createHarness({ reviewDelay: true });
-	await harness.openDecision();
-	await harness.settle(harness.answer("Stale original unlock."));
-	assert.equal(harness.reviewCalls.length, 1);
-	harness.branch.push({
-		id: "new-public-source",
-		type: "message",
-		message: {
-			role: "user",
-			content: [{ type: "text", text: "Changed scope." }],
-			timestamp: 1,
-		},
-	});
-	harness.flushReviews();
-	const result = await settlePrivateDecision(harness.driver);
-	assert.equal(result?.kind, "cancelled");
-	assert.equal(harness.driver.children[0]?.aborted, true);
-	assert.equal(harness.driver.children[0]?.disposed, true);
-	assert.equal(harness.controller.snapshot.locked, true);
-	assert.equal(harness.controller.snapshot.attempt, 0);
-	assert.equal(
-		harness.entries.some(
-			(entry) => entry.type === "pi-continue-watchdog:ai-unlock",
-		),
-		false,
-	);
-	assert.equal(harness.parentAborts, 0);
+	assert.equal(harness.driver.children[1]?.prompts.length, 1);
 });
 
 test("optional private/review history failures never add responses, gate unlock or charge budget", async () => {
@@ -2484,8 +2093,9 @@ test("optional private/review history failures never add responses, gate unlock 
 		});
 		await harness.openDecision();
 		await harness.settle(harness.answer());
-		assert.equal(harness.reviewCalls.length, 1, failedType);
-		assert.equal(harness.driver.children.length, 1, failedType);
+		await harness.settle(auditorReply("accept"));
+		assert.equal(harness.driver.children[1]?.prompts.length, 1, failedType);
+		assert.equal(harness.driver.children.length, 2, failedType);
 		assert.equal(harness.driver.children[0]?.prompts.length, 1, failedType);
 		assert.equal(harness.controller.snapshot.locked, false, failedType);
 		assert.equal(harness.controller.snapshot.attempt, 0, failedType);

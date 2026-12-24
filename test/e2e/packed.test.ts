@@ -231,8 +231,7 @@ async function makePackedFixture(
 		await writeFile(probePath, NEUTRAL_SEMANTIC_PROBE_SOURCE);
 		extensions.push(probePath);
 	}
-	// Most packed probes exercise transport, not Jev. Opt in where review is
-	// under test; otherwise a missing service is a genuine incomplete review.
+	// Transport-only probes deliberately omit the extra private Auditor turn.
 	await writeFile(
 		join(agentDir, "pi-continue-watchdog.json"),
 		JSON.stringify({ unlockReviewEnabled: false, ...options?.watchdogConfig }),
@@ -524,22 +523,12 @@ async function startMockServer(
 						contentText(message).includes("<watchdog_result_file>"),
 					);
 				if (privateFileResponse) {
-					const text = payload.messages
-						.map((message) => {
-							if (typeof message.content === "string") return message.content;
-							if (!Array.isArray(message.content)) return "";
-							return message.content
-								.flatMap((block) =>
-									typeof block?.text === "string" ? [block.text] : [],
-								)
-								.join("\n");
-						})
-						.join("\n");
+					const text = payload.messages.map(contentText).join("\n");
 					const marker = [
 						...text.matchAll(
-							/<watchdog_result_file>(.*?)<\/watchdog_result_file>/gs,
+							/<(watchdog_result_file|private_inquiry_result_file)>(.*?)<\/\1>/gs,
 						),
-					].at(-1)?.[1];
+					].at(-1)?.[2];
 					if (marker === undefined) {
 						response.writeHead(400).end(
 							JSON.stringify({
@@ -1740,6 +1729,134 @@ export default function (pi) {
 	}
 });
 
+function spyOnJevRegistry(t: TestContext, present: boolean): void {
+	const key = Symbol.for("pi-llm-as-jev:service");
+	const original = Object.getOwnPropertyDescriptor(globalThis, key);
+	let lookups = 0;
+	let calls = 0;
+	const service = {
+		version: 2,
+		async judge() {
+			calls++;
+			throw new Error("Unexpected JEV fallback");
+		},
+	};
+	Object.defineProperty(globalThis, key, {
+		configurable: true,
+		get() {
+			lookups++;
+			return present ? service : undefined;
+		},
+	});
+	t.after(() => {
+		if (original === undefined) Reflect.deleteProperty(globalThis, key);
+		else Object.defineProperty(globalThis, key, original);
+		assert.deepEqual({ lookups, calls }, { lookups: 0, calls: 0 });
+	});
+}
+
+for (const present of [false, true]) {
+	test(`packed private audit reconsiders and reviews the revised stop ${present ? "with" : "without"} JEV`, {
+		timeout: 180_000,
+	}, async (t) => {
+		const fixture = await makePackedFixture(t, {
+			withSemanticProbe: true,
+			// Omit the fixture's opt-out to exercise the shipped default.
+			watchdogConfig: { unlockReviewEnabled: undefined },
+		});
+		spyOnJevRegistry(t, present);
+		const initial = "Signing is blocked by device authentication.";
+		const objection =
+			"Device authentication blocks signing but not local preparation.";
+		const revised =
+			"The user requires device authentication before preparation as well as signing.";
+		const { baseUrl, requests } = await startMockServer(t, [
+			{ kind: "text", text: "I need device authentication before I proceed." },
+			{ kind: "write", reasonType: "WAIT_USER", reason: initial },
+			{ kind: "write", args: { verdict: "reject", reason: objection } },
+			{ kind: "write", reasonType: "WAIT_USER", reason: revised },
+			{
+				kind: "write",
+				args: {
+					verdict: "accept",
+					reason: "The user's hold includes local preparation.",
+				},
+			},
+		]);
+		const { session } = await createSession(fixture, baseUrl);
+		try {
+			const tools = session.getAllTools();
+			await session.prompt(
+				"Prepare and sign the release only after I authenticate the device.",
+			);
+			await waitForReady(fixture);
+			assert.equal(requests.length, 5);
+			const [main, proposal, audit, reply, secondAudit] = requests;
+			assertNoDecisionInternals(main);
+			const mainTools = main.tools?.map((tool) => tool.function?.name).sort();
+			assert.deepEqual(mainTools, ["bash", "edit", "read", "write"]);
+			assert.deepEqual(session.getAllTools(), tools);
+			assert.deepEqual(session.getActiveToolNames().sort(), mainTools);
+			assert.ok(isDecisionRequest(proposal) && isDecisionRequest(reply));
+			assert.ok(requestPromptText(audit).includes(initial));
+			assert.ok(requestPromptText(reply).includes(objection));
+			assert.ok(requestPromptText(secondAudit).includes(revised));
+			// Each second round retains only that child's first result write.
+			for (const [request, id] of [
+				[reply, "call-2"],
+				[secondAudit, "call-3"],
+			] as const) {
+				assert.deepEqual(
+					request.messages.flatMap(
+						(message) => message.tool_calls?.map((call) => call.id) ?? [],
+					),
+					[id],
+				);
+			}
+			for (const request of [audit, secondAudit]) {
+				assert.match(
+					requestPromptText(request),
+					/<private_inquiry_result_file>/,
+				);
+				assert.equal(isDecisionRequest(request), false);
+			}
+			const reviews = session.sessionManager
+				.getBranch()
+				.flatMap((entry) =>
+					entry.type === "custom" &&
+					entry.customType === "pi-continue-watchdog:unlock-review"
+						? [entry.data]
+						: [],
+				) as {
+				childSessionId: string;
+				auditorId: string;
+				round: number;
+				outcome: string;
+			}[];
+			assert.deepEqual(
+				reviews.map(({ round, outcome }) => [round, outcome]),
+				[
+					[1, "challenged"],
+					[2, "supported"],
+				],
+			);
+			const [first, second] = reviews;
+			assert.ok(first.childSessionId && first.auditorId);
+			assert.notEqual(first.childSessionId, first.auditorId);
+			assert.equal(second.childSessionId, first.childSessionId);
+			assert.equal(second.auditorId, first.auditorId);
+			const hooks = await readProbeEnvelopes(fixture.probeOut ?? "");
+			assert.deepEqual(
+				hooks.map((hook) => hook.name),
+				["user-ready"],
+			);
+			assert.equal((hooks[0].values as { REASON: string }).REASON, revised);
+		} finally {
+			await shutdownSession(session);
+		}
+	});
+}
+
 test("packed review ask-only runs the pi-continuity follow-up in the original main run", {
 	timeout: 180_000,
 }, async (t) => {
@@ -1830,6 +1947,13 @@ export default function (pi) {
 			reason: "The slice choice is still needed.",
 		},
 		{
+			kind: "write",
+			args: {
+				verdict: "ask_only",
+				reason: "The user must choose the requested slices before work starts.",
+			},
+		},
+		{
 			kind: "cw",
 			toolName: "ask_user_question",
 			args: {
@@ -1849,36 +1973,6 @@ export default function (pi) {
 		{ kind: "batch", text: "Starting both slices.", calls: followUp },
 		{ kind: "text", text: "Both slices started." },
 	]);
-	const symbol = Symbol.for("pi-llm-as-jev:service");
-	const original = Object.getOwnPropertyDescriptor(globalThis, symbol);
-	let judgeCalls = 0;
-	Object.defineProperty(globalThis, symbol, {
-		configurable: true,
-		value: {
-			version: 2,
-			judge: async () => {
-				judgeCalls += 1;
-				return {
-					stopReason: "stop",
-					backend: "llm",
-					model: "slice-review",
-					dropped: [],
-					answers: {
-						unlock_supported: {
-							type: "choice",
-							choice: "ask_only",
-							probabilities: { ask_only: 1 },
-							confidence: 1,
-						},
-					},
-				};
-			},
-		},
-	});
-	t.after(() => {
-		if (original === undefined) Reflect.deleteProperty(globalThis, symbol);
-		else Object.defineProperty(globalThis, symbol, original);
-	});
 	const { session } = await createSession(fixture, baseUrl, {
 		uiContext: createRpcUiContext(),
 		additionalExtensionPaths: [extension],
@@ -1894,7 +1988,7 @@ export default function (pi) {
 			"Prepare the two requested slices. Ask me which slices to do first.",
 		);
 		await waitFor(
-			() => requests.length >= 5,
+			() => requests.length >= 6 && session.isIdle,
 			60_000,
 			"pi-continuity follow-up delivered",
 		);
@@ -1922,26 +2016,29 @@ export default function (pi) {
 			false,
 			"follow-up stays in the questionnaire's run",
 		);
-		assert.equal(requests.length, 5);
+		assert.equal(requests.length, 6);
 		assert.equal(decisionCount(requests), 1);
-		assert.equal(isDecisionRequest(requests[3]), false);
-		assert.equal(isDecisionRequest(requests[4]), false);
-		assert.ok(requests[3].receivedAt - requests[2].receivedAt < 8_000);
-		assert.ok(requests[4].receivedAt - requests[3].receivedAt < 8_000);
 		assert.match(
 			requestPromptText(requests[2]),
+			/<private_inquiry_result_file>/,
+		);
+		assert.equal(isDecisionRequest(requests[4]), false);
+		assert.equal(isDecisionRequest(requests[5]), false);
+		assert.ok(requests[4].receivedAt - requests[3].receivedAt < 8_000);
+		assert.ok(requests[5].receivedAt - requests[4].receivedAt < 8_000);
+		assert.match(
+			requestPromptText(requests[3]),
 			/evaluate it in this same run/,
 		);
-		assert.match(requestPromptText(requests[2]), /not blanket authorization/);
+		assert.match(requestPromptText(requests[3]), /not blanket authorization/);
 		// Later turns keep the one handoff in history. A second continuation
 		// would add another user message, not merely repeat the first.
-		const continuations = (requests[4]?.messages ?? []).filter(
+		const continuations = (requests[5]?.messages ?? []).filter(
 			(message) =>
 				message.role === "user" &&
 				contentText(message).includes("Continue watchdog · continue ·"),
 		);
 		assert.equal(continuations.length, 1);
-		assert.equal(judgeCalls, 1);
 		const batch = assistantToolBatches(session).find((item) =>
 			item.calls.some((call) => call.id === "skill-read-1"),
 		);
@@ -1964,10 +2061,10 @@ export default function (pi) {
 			["todo-update-1"],
 		);
 		assert.match(
-			JSON.stringify(requests[4].messages),
+			JSON.stringify(requests[5].messages),
 			/todo result todo-update-1/,
 		);
-		assert.match(JSON.stringify(requests[4].messages), /Harmless skill text/);
+		assert.match(JSON.stringify(requests[5].messages), /Harmless skill text/);
 		const hooks = await readProbeEnvelopes(fixture.probeOut ?? "");
 		assert.deepEqual(
 			hooks.map((hook) => hook.name),
@@ -3292,7 +3389,7 @@ function assertNoDecisionInternals(request: RequestRecord): void {
 	assert.doesNotMatch(body, /"name":"cw"/);
 	assert.doesNotMatch(
 		body,
-		/<watchdog_result_file>|<subagent_instructions>|\/decision\.json/,
+		/<watchdog_result_file>|<private_inquiry_result_file>|<subagent_instructions>|\/decision\.json/,
 	);
 	assert.doesNotMatch(body, /Source evidence \(bounded excerpts/);
 }
@@ -3489,23 +3586,7 @@ for (const tracked of [false, true])
 				? [{ kind: "text", text: "Checked the outstanding report." } as const]
 				: []),
 		]);
-		const symbol = Symbol.for("pi-llm-as-jev:service");
-		const original = Object.getOwnPropertyDescriptor(globalThis, symbol);
-		let judgeCalls = 0;
-		Object.defineProperty(globalThis, symbol, {
-			configurable: true,
-			value: {
-				version: 2,
-				judge: async () => {
-					judgeCalls++;
-					throw new Error("No candidate to review");
-				},
-			},
-		});
-		t.after(() => {
-			if (original === undefined) Reflect.deleteProperty(globalThis, symbol);
-			else Object.defineProperty(globalThis, symbol, original);
-		});
+		spyOnJevRegistry(t, true);
 		const sm = SessionManager.create(
 			fixture.cwd,
 			join(fixture.root, "retry-sessions"),
@@ -3581,7 +3662,7 @@ for (const tracked of [false, true])
 			assert.equal(entriesOf("private-decision").length, 1);
 			assert.equal(entriesOf("private-response").length, 0);
 			assert.equal(failures().length, 1);
-			assert.equal(judgeCalls, 0);
+			assert.equal(entriesOf("unlock-review").length, 0);
 		} finally {
 			await shutdownSession(session);
 		}
@@ -3615,6 +3696,14 @@ test("packed disk-backed session persists private review association through reo
 			action: "unlock",
 			reasonType: "WAIT_USER",
 			reason: "Migration report delivered. Migration approval is pending.",
+		},
+		{
+			kind: "write",
+			args: {
+				verdict: "accept",
+				reason:
+					"The report is complete and the migration needs separate approval.",
+			},
 		},
 		{ kind: "text", text: "Resumed ordinary work." },
 		{ kind: "text", text: "Native summary of authorized migration work." },
@@ -3701,9 +3790,15 @@ assert.equal(history.records[0].publishedOutcome, "unlock");
 assert.equal(history.records[0].status, "published");
 const reviewEntries = ofType("pi-continue-watchdog:unlock-review");
 assert.equal(reviewEntries.length, 1);
-assert.equal(reviewEntries[0].data.incompleteReason, "unavailable");
+const review = reviewEntries[0].data;
+assert.equal(review.outcome, "supported");
+assert.equal(review.round, 1);
+assert.equal(review.childSessionId, decision.childSessionId);
+assert.ok(review.auditorId);
+assert.notEqual(review.auditorId, decision.childSessionId);
+assert.notEqual(review.auditorId, sm.getSessionId());
 for (const entry of [marker, decision, response]) assert.equal(entry.version, 1);
-for (const entry of [marker, decision, response, unlock]) {
+for (const entry of [marker, decision, response, review, unlock]) {
   assert.equal(entry.exchangeId, marker.exchangeId);
   assert.equal(entry.cycleId, marker.cycleId);
 }
@@ -3724,8 +3819,8 @@ assert.ok(decision.review.selectedSources.every(source => source.id !== ${JSON.s
 assert.match(decision.sourceView, /Source evidence \(bounded excerpts/);
 assert.match(decision.sourceView, /Delivered the migration report/);
 const context = JSON.stringify(convertToLlm(branch.flatMap(sessionEntryToContextMessages)));
-assert.doesNotMatch(context, /Source evidence|watchdog_result_file|subagent_instructions|Migration report delivered\./);
-assert.doesNotMatch(JSON.stringify(branch), /watchdog_result_file|subagent_instructions|\/decision\.json/);
+assert.doesNotMatch(context, /Source evidence|watchdog_result_file|private_inquiry_result_file|subagent_instructions|Migration report delivered\./);
+assert.doesNotMatch(JSON.stringify(branch), /watchdog_result_file|private_inquiry_result_file|subagent_instructions|\/decision\.json/);
 assert.equal(branch.some(e => e.type === "custom_message" && e.customType === "pi-continue-watchdog:inquiry"), false);
 console.log("fresh-process private association assertions passed");
 `,
@@ -3748,28 +3843,28 @@ console.log("fresh-process private association assertions passed");
 			sessionManager: resumed,
 		}));
 		await session.prompt("Resume authorized migration work.");
-		assert.equal(requests.length, 3);
+		assert.equal(requests.length, 4);
 		assert.match(
-			requestPromptText(requests[2]),
+			requestPromptText(requests[3]),
 			/Report the migration status\./,
 		);
 		assert.match(
-			requestPromptText(requests[2]),
+			requestPromptText(requests[3]),
 			/Delivered the migration report\./,
 		);
-		assertNoDecisionInternals(requests[2]);
+		assertNoDecisionInternals(requests[3]);
 		assert.doesNotMatch(
-			requestPromptText(requests[2]),
+			requestPromptText(requests[3]),
 			/Source evidence|Migration report delivered\./,
 		);
 		const result = await session.compact();
 		assert.match(result.summary, /Native summary of authorized migration work/);
 		assert.equal(
 			requests.length,
-			5,
+			6,
 			"only explicit resume and the two native summary regions add requests",
 		);
-		const summaries = requests.slice(3);
+		const summaries = requests.slice(4);
 		const summaryBody = summaries.map(requestPromptText).join("\n");
 		assert.match(summaryBody, /Report the migration status\./);
 		assert.match(summaryBody, /Delivered the migration report\./);

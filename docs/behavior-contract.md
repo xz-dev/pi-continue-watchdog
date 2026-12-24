@@ -10,10 +10,10 @@ Keep the agent working until requested work is complete or a genuine boundary re
 
 Preserve observable behavior, not obsolete mechanisms. The current transport must:
 
-- create one private full-fork child per logical decision, using the parent's selected provider/model and the parent's thinking level capped by `decisionThinkingCap`;
+- create a private Advocate and, for enabled stop review, an independent Auditor using the parent's selected provider/model and the parent's thinking level capped by `decisionThinkingCap`;
 - accept a decision only from the host-designated JSON file, initialized to `{}` before each response;
 - allow one completed model response and its admitted write per attempt, with no automatic post-tool response;
-- keep format corrections and at most one review-triggered reconsideration in that same child;
+- keep corrections and objections in each role's own session;
 - keep the main session selected and responsive while awaiting a terminal outcome;
 - expose no watchdog result function or public subagent/orchestration surface;
 - preserve ownership, source currentness, cancellation, durable receipts/rollback, shared callback budget, context isolation and history-only recovery.
@@ -83,15 +83,15 @@ For exact watchdog-owned main continuation aborts, keep aborted state while supp
 
 The default primary allowance is 10 units. The hard total ceiling is derived as exactly `3 * maxContinue` (30 by default) and has no separate setting. New inquiries and continuations stop when either ledger is exhausted. After the final continuation's ordinary work settles successfully, publish one exhaustion event and idle-gated `EXHAUSTED`; open no further inquiry. Fresh user work/manual lock resets both ledgers; manual unlock still works. A final-unit callback suspension keeps waiting and signals `WAIT_CALLBACK`, not `EXHAUSTED`, until callback work resumes and settles successfully. Error, abort, manual unlock and new-cycle precedence remain intact.
 
-Keep five counts distinct: consumed format responses (three per inquiry), reconsiderations (at most one), provider/review transport attempts (observations, not format charges), primary non-recovery continue/callback units, and hard-total continuation units.
+Keep format attempts (three per submission), local review rounds, cumulative rejections (three per user cycle), evidence calls, provider retries, primary units and total continuation units separate.
 
 ## Private full-fork contract
 
-Create one distinct child from the qualified main source leaf. Capture owner, main session/source ancestry, lock/publication cycle, external-activity generation, selected provider/model and thinking. The child uses that provider/model and the captured main level lowered to `decisionThinkingCap` when it is higher (`off` < `minimal` < `low` < `medium` < `high` < `xhigh` < `max`; `inherit` disables the cap; unknown levels pass through). The cap is skipped when the lowercase `provider/id` contains a `decisionThinkingCapExclude` entry, or when the API is `anthropic-messages`/`openai-responses` without `compat.supportsMidConvoEffort === true`, or `azure-openai-responses`/`openai-codex-responses`, because a request-level effort change there invalidates the inherited prompt-cache prefix. Currency checks keep comparing the uncapped main level. Inherit the **full effective active-branch conversation**, system state and tool declarations, subject to native compaction, exclusions, legacy watchdog folding and provider compatibility. Append decision instructions and source supplement after inherited context.
+Create each role's child from the same qualified main source leaf. Capture owner, main session/source ancestry, lock/publication cycle, external-activity generation, selected provider/model and thinking. The child uses that provider/model and the captured main level lowered to `decisionThinkingCap` when it is higher (`off` < `minimal` < `low` < `medium` < `high` < `xhigh` < `max`; `inherit` disables the cap; unknown levels pass through). The cap is skipped when the lowercase `provider/id` contains a `decisionThinkingCapExclude` entry, or when the API is `anthropic-messages`/`openai-responses` without `compat.supportsMidConvoEffort === true`, or `azure-openai-responses`/`openai-codex-responses`, because a request-level effort change there invalidates the inherited prompt-cache prefix. Currency checks keep comparing the uncapped main level. Inherit the **full effective active-branch conversation**, system state and tool declarations, subject to native compaction, exclusions, legacy watchdog folding and provider compatibility. Append decision instructions and source supplement after inherited context.
 
 Do not substitute raw JSONL, a recent-message suffix, pruned history, another model or silent fresh-context fallback. Unavailable full-fork input is an execution/setup failure: no fabricated decision, format response or continuation charge. Inherit required provider registrations without rerunning ambient parent extension factories. Disable ambient child extensions, user agent discovery/defaults, public subagent configuration, skills/context-file discovery and nested watchdogs.
 
-Inherited tool declarations must remain distinct from executable child tools. The child executes only its guarded stock file writer; parent shell/edit/delegation declarations grant no authority. Reuse a compatible inherited writer declaration where possible. If the provider needs a new declaration/checkpoint, represent that honestly without discarding inherited conversation or pretending an exact cache prefix. Do not promise byte-identical final provider requests or cache hits across serializers/third-party transformations.
+Inherited tool declarations must remain distinct from executable child tools. The Advocate executes only its guarded stock file writer; the Auditor also has a restricted snapshot reader; parent shell/edit/delegation declarations grant no authority. Reuse a compatible inherited writer declaration where possible. If the provider needs a new declaration/checkpoint, represent that honestly without discarding inherited conversation or pretending an exact cache prefix. Do not promise byte-identical final provider requests or cache hits across serializers/third-party transformations.
 
 The source leaf anchors ancestry rather than forbidding all later appends. Context-excluded owned audit/usage descendants are allowed; non-owned model-source changes, branch moves, session/lifecycle replacement, model/thinking changes and external-work invalidation revoke authority. Every actionable terminal result must still match the captured operation and current policy.
 
@@ -136,22 +136,20 @@ The outer private operation remains pending through corrections and optional rev
 
 ## Optional AI-unlock review
 
-`unlockReviewEnabled` defaults to `true`. Discover an already-loaded `pi-llm-as-jev` v2 service at call time and use its callable `judge` method. Never install it, invoke direct HTTP, choose a fallback provider or resolve credentials. `false` disables lookup. Review only a valid **initial** AI unlock, including `WAIT_CALLBACK`; do not review continue, invalid results, manual unlock, idle-interrupt cancel, main abort/error unlock or a replacement candidate.
+`unlockReviewEnabled` defaults to `true`. The Advocate must represent an explicit stopping reason before substituting independent work. A valid `continue` bypasses audit. Review initial and revised stops privately, never manual cancellation or aborted work. Do not contact JEV.
 
-Freeze the eligible main context at the candidate boundary. Submit the current user-sourced goal, proposed disposition and reason, and at most ten chronological main-agent loops as fixed `state`. One reply with parallel tools is one loop; a reply without calls is also a loop. Match structured results to their calls. Keep permitted arguments and typed result fields such as an exit code, status enum or error flag. Never forward or parse tool-return text to infer facts; suppress logs, arbitrary nested payloads, exception text and file contents. Private exchanges, sibling branches, hidden thinking, host exclusions and secret-bearing arguments are not review evidence. Unsupported material evidence and packet state above 96 KiB are rejected before the service call. Service-owned transport limits remain; there is no consumer timer.
+Both forks inherit the same effective branch and retain their own history. The Auditor may use at most ten read-only lookups per negotiation. Only host-approved text snapshots are readable. Keep credentials, raw lookup content and private paths out of feedback and notices. The Auditor submits a verdict and a nonempty reason of at most 1000 Unicode code points. Missing evidence is not proof.
 
 | Review result | Required effect |
 | --- | --- |
-| Supported | Release the still-current original candidate to normal local checks and publication |
-| Direct continue | Deliver an ordinary authorized next step, without reconsideration, a stop notice or a new grant of permission |
-| Not submitted: local admission or missing service | Record the local reason without implying that a reviewer saw the packet |
-| Submitted, no usable answer: failure, overflow, dropped or malformed answer | Record the service/answer failure, not a reviewer verdict |
-| Explicit `insufficient_evidence` | Record answered-but-insufficient separately from submission or service failure |
-| Definite observed challenge | Keep the outer operation pending; append opinion-not-evidence feedback to the same child and open one reconsideration inquiry |
+| `accept` | Apply normal authorization, ownership and wake checks. |
+| `reject` | Count one current proposal once. Return the specific objection to the Advocate on counts one and two. On count three unlock, show one human-only disagreement notice and stop without another response or recovery. |
+| `ask_only` | Apply the existing host question guard. Do not grant permission. |
+| `insufficient_evidence` or technical failure | Report incomplete review separately from rejection. Preserve real credential boundaries and verified waits; allow bounded recovery only when eligible. |
 
-Missing/incompatible service warns once per runtime; other incomplete reviews warn each time. A reconsideration has its own three-response allowance, uses the same file contract/child and may return either action. Apply its terminal result without another review or reconsideration. Thus at most two inquiries/six consumed decision responses belong to one logical decision, excluding independent service transport attempts. The superseded candidate never commits. Review/reconsideration spends no continuation units.
+Only a new genuine user message replenishes the rejection allowance. Different disputes, concessions, progress, retries, publication rollback and callback wakes do not replenish it. Rejections do not consume continuation units. This bounds rejected stops, not all possible work.
 
-Manual unlock, takeover, abort, branch/session replacement, shutdown and currentness loss cancel review immediately; late answers cannot publish, relock or charge. Append versioned review outcome/backend/model/attempt/known-usage diagnostics to native JSONL best-effort; optional append failure is bounded diagnostic-only and never changes accepted effects. Reopen reads history and resumes no review. Review is a second opinion, not proof of completion or a fix for false continuations. For a proposed callback wait, the reviewer judges whether the available context supports completion waking this Pi session; external completion alone is not a wake, and the host's wake checks still apply.
+Manual unlock, takeover, abort, branch/session replacement, shutdown and currentness loss cancel review immediately; late answers cannot publish, relock or charge. Append versioned review outcome, role IDs, local round, cumulative rejections and known terminal-response usage to native JSONL best-effort; optional append failure is bounded diagnostic-only and never changes accepted effects. Reopen reads history and resumes no review. Review is a second opinion, not proof of completion or a fix for false continuations. For a proposed callback wait, the reviewer judges whether the available context supports completion waking this Pi session; external completion alone is not a wake, and the host's wake checks still apply.
 
 An initial private continue can carry the optional `ask_only: true` intent when the main reply already expressed a still-needed clarification or approval in prose. Unlock review can select the same intent instead of accepting a proposed stop. A statement requesting permission counts even without a question mark. Neither result grants permission or invokes a tool directly. The host checks live main-session questionnaire availability, current authority and source evidence before spending one ordinary continuation unit on an attributed handoff. It does not re-ask an existing or resolved question under unchanged user inputs. Real external actions and user stops keep their existing paths.
 
@@ -270,7 +268,7 @@ Merge built-ins < global `$PI_CODING_AGENT_DIR/pi-continue-watchdog.json` (norma
 | `reasonTypes` | `JOB_DONE`, `WAIT_USER`, `JOB_BLOCKED`, `WAIT_CALLBACK` | Valid configured list replaces defaults |
 | `continueReasonTypes` | `WORK_REMAINS`, `VERIFYING` | Valid configured list replaces defaults |
 | `unlockShortcut` | `alt+u` | Valid shortcut or `false` |
-| `unlockReviewEnabled` | `true` | Optional loaded-service review, warning/unreviewed fallback |
+| `unlockReviewEnabled` | `true` | Optional private Auditor; incomplete review does not approve completion |
 | `decisionThinkingCap` | `medium` | Exactly `inherit` or a Pi thinking level; caps only the private decision child |
 | `decisionThinkingCapExclude` | `claude-3`, `claude-opus-4`, `claude-sonnet-4`, `claude-haiku-4`, `gpt-5`, `/o1`, `/o3`, `/o4-` | Trimmed nonblank strings, stored lowercase; substring of `provider/id` skips the cap; valid list (including `[]`) replaces defaults |
 | `idleDelaySeconds` | `10` | Accepted compatibility key; runtime fence always ten seconds |
@@ -283,7 +281,7 @@ This is an automated continuation check from the pi-continue-watchdog extension,
 
 Reason-list entries are trimmed and nonblank without identifier regexes or artificial entry length/count caps. `JOB_DONE` means all work complete; `WAIT_USER` needs user input/approval/action; `JOB_BLOCKED` means another concrete blocker; built-in `WAIT_CALLBACK` means expected external callback with lock retained. Custom reason types retain ordinary action-specific semantics.
 
-`maxRetries` is removed, **not an alias**: report `maxRetries was removed and has no effect; use maxContinue instead`; never apply its value. `jevWaitCheck` reports a removed-key error without nested values/credentials and has no effect; other valid fields still load. The watchdog resolves no TypeSafe/OpenRouter credentials or shared environment changes; optional unlock review uses only the loaded service's credentials.
+`maxRetries` is removed, **not an alias**: report `maxRetries was removed and has no effect; use maxContinue instead`; never apply its value. `jevWaitCheck` reports a removed-key error without nested values/credentials and has no effect; other valid fields still load. The watchdog resolves no TypeSafe/OpenRouter credentials or shared environment changes; the private Auditor uses the parent provider registration.
 
 ## Packaging boundary and verification status
 

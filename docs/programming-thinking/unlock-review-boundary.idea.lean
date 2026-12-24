@@ -23,12 +23,8 @@ structure Candidate where
   reasonContent : String
   deriving DecidableEq, Repr
 
--- Only selected, permitted parent facts enter the fixed state packet below.
--- It is captured independently of the candidate so an omitted citation cannot
--- remove material contrary evidence. `permitted` includes local admission.
-structure ParentMacro where
-  projectionVersion : Nat
-  rubric : String
+-- The host supplies the whole eligible pre-decision branch; gaps here mean a required projection is unavailable.
+structure EffectiveBranch where
   facts : List Fact
   gaps : List String
   parentSession : String
@@ -40,6 +36,7 @@ structure ParentMacro where
 -- One captured owner fixes child/model/source identity. Host observations attest fences, including permitted owned audit descendants, rather than proving host behavior.
 structure Ownership where
   child : String
+  auditor : String
   parentSession : String
   claim : Nat
   cycle : Nat
@@ -64,14 +61,13 @@ def current (observation : CurrentnessObservation) : Bool :=
   observation.sameSessionModelThinking && observation.sameExternalGeneration &&
   observation.aggregateIdle && observation.notCancelled
 
--- Service results distinguish accepted final answers from malformed, errored and aborted results.
--- Version two removed transport-observation completeness and unresolved tracking:
--- acceptance is the strict final-answer contract alone.
-inductive NativeAcceptedAnswer where
-  | supported | challenged | continueWork | insufficient
+-- Auditor file observations distinguish abstention, invalid output and failure. Shape validation includes reason bounds;
+-- sanitization and identifying the specific disputed claim are host/model observations, not natural-language proofs.
+inductive AuditAnswer where
+  | supported | challenged | askOnly | insufficient
   deriving DecidableEq, Repr
 
-inductive ServiceStop where
+inductive AuditStop where
   | stop | capacityError | deadline | inactivity | error | aborted | malformed
   deriving DecidableEq, Repr
 
@@ -80,79 +76,64 @@ inductive IncompleteReason where
   deriving DecidableEq, Repr
 
 inductive Disposition where
-  | supported | challenged | continueWork | abstained
+  | supported | challenged (objection : String) | askOnly | abstained
   | notSubmitted (reason : IncompleteReason)
   | incomplete (reason : IncompleteReason) -- submitted without a usable answer
   deriving DecidableEq, Repr
 
-structure ServiceResult where
-  stop : ServiceStop
+structure AuditResult where
+  stop : AuditStop
   requiredShapeValid : Bool
   requiredDropped : Bool
-  acceptedAnswer : Option NativeAcceptedAnswer
+  safeReason : String
+  specificObjection : Bool
+  acceptedAnswer : Option AuditAnswer
   deriving DecidableEq, Repr
 
-def classify (result : ServiceResult) : Disposition :=
+def blankReason (reason : String) : Bool := reason.toList.all Char.isWhitespace
+
+def classify (result : AuditResult) : Disposition :=
   match result.stop with
   | .aborted => .incomplete .aborted
   | .capacityError | .deadline | .inactivity | .error => .incomplete .error
   | .malformed => .incomplete .malformed
   | .stop =>
-    if !result.requiredShapeValid then
+    if !result.requiredShapeValid || blankReason result.safeReason then
       .incomplete .malformed
     else if result.requiredDropped then .incomplete .insufficient
     else match result.acceptedAnswer with
       | none => .incomplete .malformed
       | some .supported => .supported
-      | some .challenged => .challenged
-      | some .continueWork => .continueWork
+      | some .challenged => if result.specificObjection then .challenged result.safeReason else .incomplete .malformed
+      | some .askOnly => .askOnly
       | some .insufficient => .abstained
 
--- Review sees only captured parent evidence and the initial candidate claim, with exact ownership association. Unavailable, inadmissible or foreign-parent snapshots fall back locally.
-structure ReviewRequest where
-  owner : Ownership
-  frozenParent : ParentMacro
-  candidateClaim : Candidate
-  deriving DecidableEq, Repr
+-- A rejection requires an explicit, valid, nonblank objection, not just an absent or negative answer.
+def AcceptedChallenge (result : AuditResult) (objection : String) : Prop :=
+  result.stop = .stop ∧ result.requiredShapeValid = true ∧ result.requiredDropped = false ∧
+  result.acceptedAnswer = some .challenged ∧ result.safeReason = objection ∧
+  blankReason objection = false ∧ result.specificObjection = true
 
-inductive ReviewObservation where
-  | unavailable
-  | waiting
-  | settled (result : ServiceResult)
-  deriving DecidableEq, Repr
-
-structure ReviewRun where
-  request : Option ReviewRequest
-  businessCalls : Nat
-  disposition : Option Disposition
-  deriving DecidableEq, Repr
-
-def review (owner : Ownership) (macroSnapshot : Option ParentMacro) (candidate : Candidate)
-    (observation : ReviewObservation) : ReviewRun :=
-  match macroSnapshot with
-  | none => ⟨none, 0, some (.notSubmitted .error)⟩
-  | some snapshot =>
-    if !snapshot.permitted || snapshot.gaps != [] || snapshot.parentSession != owner.parentSession then
-      ⟨none, 0, some (.notSubmitted .insufficient)⟩
-    else match observation with
-      | .unavailable => ⟨none, 0, some (.notSubmitted .error)⟩
-      | .waiting => ⟨some ⟨owner, snapshot, candidate⟩, 1, none⟩
-      | .settled result => ⟨some ⟨owner, snapshot, candidate⟩, 1, some (classify result)⟩
+theorem challenge_requires_valid_final_answer (result : AuditResult) (objection : String)
+    (challenged : classify result = .challenged objection) : AcceptedChallenge result objection := by
+  unfold classify at challenged
+  repeat' split at challenged
+  all_goals simp_all [AcceptedChallenge]
 
 -- Each abstract attempt resets the file and authorizes one response in the same child; the provider/host must enforce this primitive and settle or quarantine writes before reuse.
 -- Valid observations assume the existing file validator; waiting preserves pending state without assuming scheduler fairness or a wall-clock bound.
-inductive ResponseOutcome where
-  | valid (normalizedFileCandidate : Candidate)
+inductive ResponseOutcome (α : Type) where
+  | valid (value : α)
   | invalid
   | executionError
   | cancelled
   | waiting
   deriving DecidableEq, Repr
 
-structure AttemptObservation where
+structure AttemptObservation (α : Type) where
   beforeCurrent : CurrentnessObservation
   afterCurrent : CurrentnessObservation
-  outcome : ResponseOutcome
+  outcome : ResponseOutcome α
   deriving DecidableEq, Repr
 
 structure AttemptAction where
@@ -161,19 +142,19 @@ structure AttemptAction where
   authorizedModelResponses : Nat
   deriving DecidableEq, Repr
 
-inductive InquiryOutcome where
-  | valid (candidate : Candidate)
+inductive InquiryOutcome (α : Type) where
+  | valid (candidate : α)
   | formatExhausted | executionError | cancelled | pending
   deriving DecidableEq, Repr
 
-structure InquiryRun where
+structure InquiryRun (α : Type) where
   attempts : List AttemptAction
-  outcome : InquiryOutcome
+  outcome : InquiryOutcome α
   deriving DecidableEq, Repr
 
 def oneResponse (child : String) : AttemptAction := ⟨child, "{}", 1⟩
 
-def inquire (child : String) : Nat → (Nat → AttemptObservation) → InquiryRun
+def inquire {α : Type} (child : String) : Nat → (Nat → AttemptObservation α) → InquiryRun α
   | 0, _ => ⟨[], .formatExhausted⟩
   | fuel + 1, observations =>
     let observed := observations 0
@@ -189,38 +170,131 @@ def inquire (child : String) : Nat → (Nat → AttemptObservation) → InquiryR
       | .cancelled => ⟨[oneResponse child], .cancelled⟩
       | .waiting => ⟨[oneResponse child], .pending⟩
 
--- One private operation owns both three-response inquiries and its optional review; only an initial valid unlock can open review. Reconsideration has no review loop.
+-- Both roles share the file-attempt limit. Termination of an inquiry assumes responses actually settle.
+def InquiryInvariant {α : Type} (child : String) (fuel : Nat) (result : InquiryRun α) : Prop :=
+  result.attempts.length ≤ fuel ∧ ∀ attempt ∈ result.attempts, attempt = oneResponse child
+
+theorem inquiry_invariant {α : Type} (child : String) (fuel : Nat) (observations : Nat → AttemptObservation α) :
+    InquiryInvariant child fuel (inquire child fuel observations) := by
+  induction fuel generalizing observations with
+  | zero => simp [inquire, InquiryInvariant]
+  | succ fuel induction =>
+    have smaller := induction (fun index => observations (index + 1))
+    simp only [inquire]
+    split
+    · simp [InquiryInvariant]
+    · split <;> simp_all [InquiryInvariant, List.mem_cons]
+      omega
+
+def ResponsesSettle {α : Type} (observations : Nat → AttemptObservation α) : Prop :=
+  ∀ index, (observations index).outcome ≠ .waiting
+
+theorem inquiry_conditional_termination {α : Type} (child : String) (fuel : Nat)
+    (observations : Nat → AttemptObservation α) (settled : ResponsesSettle observations) :
+    (inquire child fuel observations).outcome ≠ .pending := by
+  induction fuel generalizing observations with
+  | zero => simp [inquire]
+  | succ fuel induction =>
+    have later : ResponsesSettle (fun index => observations (index + 1)) :=
+      fun index => settled (index + 1)
+    have next := induction (fun index => observations (index + 1)) later
+    have own := settled 0
+    by_cases before : current (observations 0).beforeCurrent = true
+    · by_cases after : current (observations 0).afterCurrent = true
+      · cases response : (observations 0).outcome <;> simp_all [inquire]
+      · simp [inquire, before, after]
+    · simp [inquire, before]
+
+-- These outcomes end one round; a challenge is internal and never passed to the main publication path.
 inductive TerminalOutcome where
   | decision (candidate : Candidate)
+  | challenged (grounds objection : String) | askOnly | reviewIncomplete
   | decisionFailed | executionError | cancelled
   deriving DecidableEq, Repr
 
-def terminalOf : InquiryOutcome → Option TerminalOutcome
+def terminalOf : InquiryOutcome Candidate → Option TerminalOutcome
   | .valid candidate => some (.decision candidate)
   | .formatExhausted => some .decisionFailed
   | .executionError => some .executionError
   | .cancelled => some .cancelled
   | .pending => none
 
+-- A qualified decision owns one Advocate and a reserved Auditor identity. Both see only their own private
+-- history and the host-routed proposal/objection pairs, not the other role’s transcript.
 structure Operation where
   owner : Ownership
-  frozenParent : Option ParentMacro
+  frozenParent : Option EffectiveBranch
   qualifiedFullFork : Bool
   reviewEnabled : Bool
   deriving DecidableEq, Repr
 
+structure Dispute where
+  grounds : String
+  objection : String
+  deriving DecidableEq, Repr
+
+structure ReviewRequest where
+  owner : Ownership
+  frozenParent : EffectiveBranch
+  candidateClaim : Candidate
+  history : List Dispute
+  deriving DecidableEq, Repr
+
 structure Observations where
-  initial : Nat → AttemptObservation
-  replacement : Nat → AttemptObservation
-  review : ReviewObservation
+  advocate : List Dispute → Nat → AttemptObservation Candidate
+  auditor : ReviewRequest → Nat → AttemptObservation AuditResult
+  lookupRequests : List Bool
   afterReviewCurrent : CurrentnessObservation
   afterCleanupCurrent : CurrentnessObservation
 
+-- A malformed Auditor submission spends format allowance, never rejection allowance.
+def validatedAttempt (attempt : AttemptObservation AuditResult) : AttemptObservation Disposition :=
+  let outcome := match attempt.outcome with
+    | .valid result => match classify result with
+      | .incomplete .malformed => .invalid
+      | other => ResponseOutcome.valid other
+    | .invalid => .invalid
+    | .cancelled => .cancelled
+    | .executionError => .executionError
+    | .waiting => .waiting
+  ⟨attempt.beforeCurrent, attempt.afterCurrent, outcome⟩
+
+-- Only an admitted stop starts a logical review. Lookup flags attest vetted read-only rounds;
+-- the host shares ten across the decision, separately from result attempts and unobserved transport costs.
+structure ReviewRun where
+  request : Option ReviewRequest
+  attempts : List AttemptAction
+  disposition : Option Disposition
+  lookups : Nat
+  deriving DecidableEq, Repr
+
+def countLookups (used : Nat) (requests : List Bool) : Nat :=
+  min (10 - used) (requests.filter id).length
+
+def review (op : Operation) (obs : Observations) (history : List Dispute) (used : Nat)
+    (candidate : Candidate) : ReviewRun :=
+  match op.frozenParent with
+  | none => ⟨none, [], some (.notSubmitted .error), 0⟩
+  | some branch =>
+    if !branch.permitted || branch.gaps != [] || branch.parentSession != op.owner.parentSession ||
+        op.owner.auditor == op.owner.child || op.owner.auditor == op.owner.parentSession then
+      ⟨none, [], some (.notSubmitted .insufficient), 0⟩
+    else
+      let request := { owner := op.owner, frozenParent := branch, candidateClaim := candidate, history }
+      let result := inquire op.owner.auditor 3 (validatedAttempt ∘ obs.auditor request)
+      let disposition := match result.outcome with
+        | .valid d => some d
+        | .formatExhausted => some (.incomplete .malformed)
+        | .executionError => some (.incomplete .error)
+        | .cancelled => some (.incomplete .aborted)
+        | .pending => none
+      ⟨some request, result.attempts, disposition, countLookups used obs.lookupRequests⟩
+
+-- A direct continuation bypasses review. Every revised stop returns to the same Auditor before host acceptance.
 structure PrivateRun where
-  initial : InquiryRun
+  advocate : InquiryRun Candidate
   review : Option ReviewRun
-  reconsideration : Option InquiryRun
-  terminal : Option TerminalOutcome
+  outcome : Option TerminalOutcome
   deriving DecidableEq, Repr
 
 def unlockCandidate (candidate : Candidate) : Bool :=
@@ -228,60 +302,124 @@ def unlockCandidate (candidate : Candidate) : Bool :=
   | .continueWork => false
   | .unlock | .waitCallback => true
 
-def localRun (operation : Operation) (observations : Observations) : PrivateRun :=
-  if !operation.qualifiedFullFork then
-    ⟨⟨[], .executionError⟩, none, none, some .executionError⟩
+def reviewedOutcome (candidate : Candidate) : Option Disposition → Option TerminalOutcome
+  | none => none
+  | some .supported => some (.decision candidate)
+  | some (.challenged objection) => some (.challenged candidate.reasonContent objection)
+  | some .askOnly => some .askOnly
+  | some (.incomplete .aborted) => some .cancelled
+  | _ => some .reviewIncomplete
+
+def run (op : Operation) (obs : Observations) (history : List Dispute) (used : Nat) : PrivateRun :=
+  if !op.qualifiedFullFork then ⟨⟨[], .executionError⟩, none, some .executionError⟩
   else
-    let initial := inquire operation.owner.child 3 observations.initial
-    match initial.outcome with
+    let proposal := inquire op.owner.child 3 (obs.advocate history)
+    match proposal.outcome with
     | .valid candidate =>
-      if unlockCandidate candidate && operation.reviewEnabled then
-        let report := review operation.owner operation.frozenParent candidate observations.review
-        if !current observations.afterReviewCurrent then
-          ⟨initial, some report, none, some .cancelled⟩
-        else match report.disposition with
-          | none => ⟨initial, some report, none, none⟩
-          | some .challenged =>
-            let replacement := inquire operation.owner.child 3 observations.replacement
-            ⟨initial, some report, some replacement, terminalOf replacement.outcome⟩
-          | some .supported | some .continueWork | some .abstained | some (.notSubmitted _) | some (.incomplete _) =>
-            -- The private result remains a proposal. The parent handles review-directed
-            -- continuation and failures with the actual authorization/receipt fences.
-            ⟨initial, some report, none, some (.decision candidate)⟩
-      else ⟨initial, none, none, some (.decision candidate)⟩
-    | other => ⟨initial, none, none, terminalOf other⟩
+      if unlockCandidate candidate && op.reviewEnabled then
+        let report := review op obs history used candidate
+        ⟨proposal, some report, if current obs.afterReviewCurrent then reviewedOutcome candidate report.disposition
+          else some .cancelled⟩
+      else ⟨proposal, none, some (.decision candidate)⟩
+    | other => ⟨proposal, none, terminalOf other⟩
 
-def run (operation : Operation) (observations : Observations) : PrivateRun :=
-  let result := localRun operation observations
-  if current observations.afterCleanupCurrent then result
-  else { result with terminal := some .cancelled }
+def terminalHandoff (result : PrivateRun) (cleanup : CurrentnessObservation) : Option TerminalOutcome :=
+  if current cleanup then result.outcome else some .cancelled
 
--- Main receives only the terminal outcome, not private attempts or intermediate candidates; origin and trace invariants constrain that handoff.
-def terminalHandoff (result : PrivateRun) : Option TerminalOutcome := result.terminal
+-- Verify the role, frozen effective source, prior disputes, exact proposal, lookup and submission bounds.
+def AuditInvariant (op : Operation) (history : List Dispute) (used : Nat) (candidate : Candidate)
+    (report : ReviewRun) : Prop :=
+  report.attempts.length ≤ 3 ∧ (∀ a ∈ report.attempts, a = oneResponse op.owner.auditor) ∧
+  report.lookups ≤ 10 - used ∧
+  ∀ request ∈ report.request, request.owner = op.owner ∧ some request.frozenParent = op.frozenParent ∧
+    request.candidateClaim = candidate ∧ request.history = history ∧ request.frozenParent.permitted = true ∧
+    request.frozenParent.gaps = [] ∧ request.frozenParent.parentSession = op.owner.parentSession ∧
+    request.owner.auditor ≠ op.owner.child ∧ request.owner.auditor ≠ op.owner.parentSession
 
-def CandidateOrigin (result : PrivateRun) (candidate : Candidate) : Prop :=
-  (result.reconsideration = none ∧ result.initial.outcome = .valid candidate) ∨
-  ∃ replacement, result.reconsideration = some replacement ∧ replacement.outcome = .valid candidate
+theorem review_bound_and_frozen (op : Operation) (obs : Observations) (history : List Dispute)
+    (used : Nat) (candidate : Candidate) :
+    AuditInvariant op history used candidate (review op obs history used candidate) := by
+  unfold review
+  split
+  · simp [AuditInvariant]
+  · split
+    · simp [AuditInvariant]
+    · rename_i branch eq allowed
+      have valid := inquiry_invariant op.owner.auditor 3
+        (validatedAttempt ∘ obs.auditor ⟨op.owner, branch, candidate, history⟩)
+      refine ⟨valid.1, valid.2, Nat.min_le_left _ _, ?_⟩
+      simp_all
 
-def allAttempts (result : PrivateRun) : List AttemptAction :=
-  result.initial.attempts ++ (result.reconsideration.map InquiryRun.attempts).getD []
+-- Each handoff and rejection must originate in this round, not an earlier candidate or historical record.
+def RunInvariant (op : Operation) (history : List Dispute) (used : Nat) (result : PrivateRun) : Prop :=
+  InquiryInvariant op.owner.child 3 result.advocate ∧
+  (∀ report ∈ result.review, ∃ candidate, result.advocate.outcome = .valid candidate ∧
+    unlockCandidate candidate = true ∧ op.reviewEnabled = true ∧ AuditInvariant op history used candidate report) ∧
+  (∀ candidate, result.outcome = some (.decision candidate) → result.advocate.outcome = .valid candidate) ∧
+  (∀ grounds objection, result.outcome = some (.challenged grounds objection) →
+    ∃ report, result.review = some report ∧ report.disposition = some (.challenged objection))
 
-def InquiryInvariant (child : String) (fuel : Nat) (result : InquiryRun) : Prop :=
-  result.attempts.length ≤ fuel ∧ ∀ attempt ∈ result.attempts, attempt = oneResponse child
+theorem run_invariant (op : Operation) (obs : Observations) (history : List Dispute) (used : Nat) :
+    RunInvariant op history used (run op obs history used) := by
+  have safe := inquiry_invariant op.owner.child 3 (obs.advocate history)
+  unfold run
+  split
+  · simp [RunInvariant, InquiryInvariant]
+  · simp only
+    cases proposal : (inquire op.owner.child 3 (obs.advocate history)).outcome with
+    | valid candidate =>
+      simp only
+      split
+      · rename_i guard
+        obtain ⟨stop, enabled⟩ := Bool.and_eq_true_iff.mp guard
+        have report := review_bound_and_frozen op obs history used candidate
+        refine ⟨safe, ?_, ?_, ?_⟩
+        · simp [proposal, stop, enabled, report]
+        · simp only [proposal]; split
+          · unfold reviewedOutcome; split <;> simp
+          · simp
+        · simp only; split
+          · unfold reviewedOutcome; split <;> simp_all
+          · simp
+      · simp [RunInvariant, proposal, safe]
+    | _ => simp [RunInvariant, proposal, safe, terminalOf]
 
-def RunInvariant (operation : Operation) (result : PrivateRun) : Prop :=
-  InquiryInvariant operation.owner.child 3 result.initial ∧
-  (∀ replacement ∈ result.reconsideration,
-    InquiryInvariant operation.owner.child 3 replacement) ∧
-  (∀ report ∈ result.review, report.businessCalls ≤ 1 ∧
-    ∃ candidate, result.initial.outcome = .valid candidate ∧
-      unlockCandidate candidate = true ∧ operation.reviewEnabled = true ∧
-      ∀ request ∈ report.request, request.owner = operation.owner ∧
-        some request.frozenParent = operation.frozenParent ∧ request.candidateClaim = candidate ∧
-        request.frozenParent.permitted = true ∧ request.frozenParent.gaps = [] ∧
-        request.frozenParent.parentSession = operation.owner.parentSession) ∧
-  (result.reconsideration.isSome = true →
-    ∃ report, result.review = some report ∧ report.disposition = some .challenged)
+-- An outstanding response can remain pending. Settled observations suffice to reach a round outcome.
+def ExternalSettlements (obs : Observations) : Prop :=
+  (∀ history, ResponsesSettle (obs.advocate history)) ∧
+  (∀ request, ResponsesSettle (validatedAttempt ∘ obs.auditor request))
+
+theorem review_conditional_termination (op : Operation) (obs : Observations) (history : List Dispute)
+    (used : Nat) (candidate : Candidate) (settled : ExternalSettlements obs) :
+    (review op obs history used candidate).disposition ≠ none := by
+  unfold review
+  split
+  · simp
+  · split
+    · simp
+    · rename_i branch eq allowed
+      have done := inquiry_conditional_termination op.owner.auditor 3 _
+        (settled.2 ⟨op.owner, branch, candidate, history⟩)
+      simp only
+      split <;> simp_all
+
+theorem run_conditional_termination (op : Operation) (obs : Observations) (history : List Dispute)
+    (used : Nat) (settled : ExternalSettlements obs) : (run op obs history used).outcome ≠ none := by
+  have done := inquiry_conditional_termination op.owner.child 3 _ (settled.1 history)
+  unfold run
+  split
+  · simp
+  · simp only
+    cases proposal : (inquire op.owner.child 3 (obs.advocate history)).outcome with
+    | valid candidate =>
+      have answer := review_conditional_termination op obs history used candidate settled
+      simp only
+      split
+      · simp only; split
+        · unfold reviewedOutcome; split <;> simp_all
+        · simp
+      · simp
+    | _ => simp_all [terminalOf]
 
 -- Parent accounting models the net state after the existing publication/rollback protocol, assuming truthful correlated receipts and currentness. This slice covers only non-recovery continuation and callback suspension, whose primary and hard-total charges move in lockstep; the counter below is therefore the primary `maxContinue` counter. Callback suspension is charged but is not continuation publication. The asymmetric WATCHDOG_RECOVERY charge is modeled in watchdog-failure-recovery.idea.lean.
 inductive ReceiptObservation where
@@ -327,35 +465,21 @@ def accept (state : ParentState) (terminal : Option TerminalOutcome)
         { state with terminalApplied := true, locked := false, effect := some .unlock }
     | _ => state
 
--- Eligibility of the next action and the wake are independent host observations.
--- Neither the review goal nor a historical task disposition selects an effect.
-def applyTerminal (state : ParentState) (result : PrivateRun)
-    (receipt : ReceiptObservation) (authorizedNext : Option String) (verifiedWake : Bool) : ParentState :=
-  match terminalHandoff result with
+-- Wake registration and eligibility for a question-only turn are independent host checks.
+-- Incomplete review is not approval; bounded recovery is separate from this ordinary acceptance path.
+def applyTerminal (state : ParentState) (terminal : Option TerminalOutcome)
+    (receipt : ReceiptObservation) (eligibleQuestion : Option String) (verifiedWake : Bool) : ParentState :=
+  match terminal with
+  | some .askOnly =>
+    match eligibleQuestion with
+    | some reason => accept state (some (.decision ⟨.continueWork, "ASK_ONLY", reason⟩)) receipt
+    | none => state
   | some (.decision candidate) =>
-    match result.review.bind ReviewRun.disposition with
-    | some .continueWork =>
-      match authorizedNext with
-      | some reason => accept state (some (.decision ⟨.continueWork, "WORK_REMAINS", reason⟩)) receipt
-      | none => state
-    | some .abstained | some (.notSubmitted _) | some (.incomplete _) =>
-      -- Ordinary failure recovery is modeled in watchdog-failure-recovery.idea.lean.
-      state
-    | _ =>
-      if candidate.action == .waitCallback && !verifiedWake then state
-      else accept state (some (.decision candidate)) receipt
+    if candidate.action == .waitCallback && !verifiedWake then state
+    else accept state terminal receipt
   | _ => state
 
--- Grouping/provenance checks precede this boundary. A parallel call does not consume a loop.
-structure ReviewLoop where
-  assistant : String
-  callIds : List String
-
-def reviewWindow (eligible : List ReviewLoop) : List ReviewLoop := eligible.drop (eligible.length - 10)
-
-theorem at_most_ten_loops (eligible : List ReviewLoop) : (reviewWindow eligible).length ≤ 10 := by
-  simp only [reviewWindow, List.length_drop]; omega
-
+-- Historical review data cannot recreate a pending call, unlock, or grant execution authority.
 def cancel (state : ParentState) : ParentState := { state with current := false }
 
 def audit (_persisted : Bool) (state : ParentState) : ParentState := state
@@ -374,112 +498,7 @@ def recoverHistory (history : List Disposition) : HistoryRecovery :=
 def mainModelContextAfter (_result : PrivateRun) (parentContext : List Fact) : List Fact :=
   parentContext
 
--- Accepted challenges, inquiry preservation and frozen review requests establish local safety independently of LLM judgment quality.
-def AcceptedChallenge (result : ServiceResult) : Prop :=
-  result.stop = .stop ∧ result.requiredShapeValid = true ∧
-  result.requiredDropped = false ∧ result.acceptedAnswer = some .challenged
-
-theorem challenge_requires_valid_final_answer (result : ServiceResult)
-    (challenged : classify result = .challenged) : AcceptedChallenge result := by
-  rcases result with ⟨transportStop, shape, dropped, answer⟩
-  cases answer with
-  | none =>
-    cases transportStop <;> cases shape <;> cases dropped <;> simp [classify] at challenged
-  | some answer =>
-    cases answer <;> cases transportStop <;> cases shape <;> cases dropped <;>
-      simp [classify, AcceptedChallenge] at challenged ⊢
-
-theorem inquiry_invariant (child : String) (fuel : Nat) (observations : Nat → AttemptObservation) :
-    InquiryInvariant child fuel (inquire child fuel observations) := by
-  induction fuel generalizing observations with
-  | zero => simp [inquire, InquiryInvariant]
-  | succ fuel induction =>
-    have smaller := induction (fun index => observations (index + 1))
-    simp only [inquire]
-    split
-    · simp [InquiryInvariant]
-    · split <;> simp_all [InquiryInvariant, List.mem_cons]
-      omega
-
-theorem review_bound_and_frozen (owner : Ownership) (snapshot : Option ParentMacro) (candidate : Candidate)
-    (observed : ReviewObservation) :
-    (review owner snapshot candidate observed).businessCalls ≤ 1 ∧
-    ∀ request ∈ (review owner snapshot candidate observed).request,
-      request.owner = owner ∧ some request.frozenParent = snapshot ∧ request.candidateClaim = candidate ∧
-      request.frozenParent.permitted = true ∧ request.frozenParent.gaps = [] ∧
-      request.frozenParent.parentSession = owner.parentSession := by
-  cases snapshot with
-  | none => simp [review]
-  | some snapshot =>
-    simp only [review]
-    split
-    · simp
-    · cases observed <;> simp_all
-
-theorem local_run_invariant (operation : Operation) (observations : Observations) :
-    RunInvariant operation (localRun operation observations) := by
-  have first := inquiry_invariant operation.owner.child 3 observations.initial
-  have second := inquiry_invariant operation.owner.child 3 observations.replacement
-  simp only [localRun]
-  split
-  · simp [RunInvariant, InquiryInvariant]
-  · split
-    · rename_i candidate valid
-      split
-      · rename_i eligible
-        have both : unlockCandidate candidate = true ∧ operation.reviewEnabled = true := by
-          simpa using eligible
-        have unlock := both.1
-        have report := review_bound_and_frozen operation.owner operation.frozenParent candidate observations.review
-        have reportValid : (review operation.owner operation.frozenParent candidate observations.review).businessCalls ≤ 1 ∧
-            ∃ claim, (inquire operation.owner.child 3 observations.initial).outcome = .valid claim ∧
-              unlockCandidate claim = true ∧ operation.reviewEnabled = true ∧
-              ∀ request ∈ (review operation.owner operation.frozenParent candidate observations.review).request,
-                request.owner = operation.owner ∧
-                some request.frozenParent = operation.frozenParent ∧ request.candidateClaim = claim ∧
-                request.frozenParent.permitted = true ∧ request.frozenParent.gaps = [] ∧
-                request.frozenParent.parentSession = operation.owner.parentSession :=
-          ⟨report.1, candidate, valid, unlock, both.2, report.2⟩
-        split
-        · simpa [RunInvariant] using And.intro first reportValid
-        · split <;> simp_all [RunInvariant]
-      · simpa [RunInvariant] using first
-    · simpa [RunInvariant] using first
-
-theorem run_invariant (operation : Operation) (observations : Observations) :
-    RunInvariant operation (run operation observations) := by
-  have valid := local_run_invariant operation observations
-  unfold run
-  split <;> exact valid
-
-theorem at_most_six_same_child_responses (operation : Operation) (observations : Observations) :
-    (allAttempts (run operation observations)).length ≤ 6 ∧
-    ∀ attempt ∈ allAttempts (run operation observations),
-      attempt.child = operation.owner.child ∧ attempt.resetFileTo = "{}" ∧
-      attempt.authorizedModelResponses = 1 := by
-  have valid := run_invariant operation observations
-  have firstBound := valid.1.1
-  rcases resultEq : (run operation observations).reconsideration with _ | replacement
-  · simp only [allAttempts, resultEq, Option.map_none, Option.getD_none, List.append_nil]
-    constructor
-    · omega
-    · intro attempt present
-      have same := valid.1.2 attempt present
-      simp [same, oneResponse]
-  · have second := valid.2.1 replacement (by simp [resultEq])
-    have secondBound := second.1
-    simp only [allAttempts, resultEq, Option.map_some, Option.getD_some, List.length_append]
-    constructor
-    · omega
-    · intro attempt present
-      rcases List.mem_append.mp present with first | later
-      · simp [valid.1.2 attempt first, oneResponse]
-      · simp [second.2 attempt later, oneResponse]
-
-theorem stale_cleanup_cannot_return_candidate (operation : Operation) (observations : Observations)
-    (stale : current observations.afterCleanupCurrent = false) :
-    (run operation observations).terminal = some .cancelled := by simp [run, stale]
-
+-- Only live, unapplied handoffs can act, and a continuation requires a confirmed publication receipt.
 theorem stale_parent_cannot_act (state : ParentState) (terminal : Option TerminalOutcome)
     (receipt : ReceiptObservation) (stale : state.current = false) :
     accept state terminal receipt = state := by simp [accept, stale]
@@ -494,7 +513,7 @@ theorem no_receipt_no_continue_charge (state : ParentState) (candidate : Candida
     accept state (some (.decision candidate)) receipt = state := by
   simp [accept, continuation, unconfirmed]
 
-theorem nondecision_has_no_effect (state : ParentState) (outcome : InquiryOutcome)
+theorem nondecision_has_no_effect (state : ParentState) (outcome : InquiryOutcome Candidate)
     (notValid : ∀ candidate, outcome ≠ .valid candidate) (receipt : ReceiptObservation) :
     accept state (terminalOf outcome) receipt = state := by
   cases outcome <;> simp_all [terminalOf, accept]
@@ -518,81 +537,6 @@ theorem no_authority_from_audit_or_recovery (state : ParentState) (persisted : B
     (recoverHistory history).activeChild = none ∧
     (recoverHistory history).temporaryFileAuthority = false ∧
     (recoverHistory history).pendingResult = none := by simp [audit, recoverHistory]
-
--- Conditional progress assumes the scheduler/provider/service supply settled observations; absent settlement remains pending. No real provider termination or hardware behavior is proved.
-def ResponsesSettle (observations : Nat → AttemptObservation) : Prop :=
-  ∀ index, (observations index).outcome ≠ .waiting
-
-def ExternalSettlements (observations : Observations) : Prop :=
-  ResponsesSettle observations.initial ∧ ResponsesSettle observations.replacement ∧
-    observations.review ≠ .waiting
-
-theorem inquiry_conditional_termination (child : String) (fuel : Nat)
-    (observations : Nat → AttemptObservation) (settled : ResponsesSettle observations) :
-    (inquire child fuel observations).outcome ≠ .pending := by
-  induction fuel generalizing observations with
-  | zero => simp [inquire]
-  | succ fuel induction =>
-    have later : ResponsesSettle (fun index => observations (index + 1)) :=
-      fun index => settled (index + 1)
-    have next := induction (fun index => observations (index + 1)) later
-    have own := settled 0
-    by_cases before : current (observations 0).beforeCurrent = true
-    · by_cases after : current (observations 0).afterCurrent = true
-      · cases response : (observations 0).outcome <;> simp_all [inquire]
-      · simp [inquire, before, after]
-    · simp [inquire, before]
-
-theorem review_conditional_termination (owner : Ownership) (snapshot : Option ParentMacro) (candidate : Candidate)
-    (observation : ReviewObservation) (settled : observation ≠ .waiting) :
-    (review owner snapshot candidate observation).disposition ≠ none := by
-  cases snapshot with
-  | none => simp [review]
-  | some snapshot =>
-    simp only [review]
-    split
-    · simp
-    · cases observation <;> simp_all
-
-theorem terminal_of_none_iff (outcome : InquiryOutcome) :
-    terminalOf outcome ≠ none ↔ outcome ≠ .pending := by
-  cases outcome <;> simp [terminalOf]
-
-theorem run_conditional_termination (operation : Operation) (observations : Observations)
-    (settled : ExternalSettlements observations) :
-    (run operation observations).terminal ≠ none := by
-  have first := inquiry_conditional_termination operation.owner.child 3 observations.initial settled.1
-  have second := inquiry_conditional_termination operation.owner.child 3 observations.replacement settled.2.1
-  simp only [run]
-  split
-  · simp only [localRun]
-    split
-    · simp
-    · split
-      · rename_i candidate valid
-        have report := review_conditional_termination operation.owner operation.frozenParent candidate observations.review settled.2.2
-        split
-        · split
-          · simp
-          · split <;> simp_all [terminal_of_none_iff]
-        · simp
-      · change terminalOf (inquire operation.owner.child 3 observations.initial).outcome ≠ none
-        exact (terminal_of_none_iff _).2 first
-  · simp
-
--- Fallback retains only a still-current original; final callback accounting and repeated acceptance cannot add a second effect.
-theorem incomplete_preserves_current_original (operation : Operation) (observations : Observations)
-    (candidate : Candidate) (reason : IncompleteReason)
-    (qualified : operation.qualifiedFullFork = true)
-    (initialValid : (inquire operation.owner.child 3 observations.initial).outcome = .valid candidate)
-    (eligible : unlockCandidate candidate = true) (enabled : operation.reviewEnabled = true)
-    (incomplete : (review operation.owner operation.frozenParent candidate observations.review).disposition =
-      some (.incomplete reason))
-    (reviewCurrent : current observations.afterReviewCurrent = true)
-    (cleanupCurrent : current observations.afterCleanupCurrent = true) :
-    (run operation observations).terminal = some (.decision candidate) ∧
-    (run operation observations).reconsideration = none := by
-  simp [run, localRun, qualified, initialValid, eligible, enabled, incomplete, reviewCurrent, cleanupCurrent]
 
 theorem callback_final_effect (state : ParentState) (candidate : Candidate) (receipt : ReceiptObservation)
     (live : state.current = true) (locked : state.locked = true)
@@ -624,147 +568,471 @@ theorem current_requires_every_fence (observation : CurrentnessObservation)
     observation.notCancelled = true := by
   simpa only [current, Bool.and_eq_true, and_assoc] using live
 
-theorem terminal_of_decision_iff (outcome : InquiryOutcome) (candidate : Candidate) :
-    terminalOf outcome = some (.decision candidate) ↔ outcome = .valid candidate := by
-  cases outcome <;> simp [terminalOf]
+-- The host owns the count across negotiations. Only trusted genuine user entry advances the cycle;
+-- another qualified settlement or verified wake resets local history and lookup allowance alone.
+structure Cycle where
+  op : Operation
+  parent : ParentState
+  rejections : Nat
+  history : List Dispute
+  lookups : Nat
+  closed : Bool
+  humanOnlyThreeOfThree : Option Dispute
+  deriving DecidableEq, Repr
 
-theorem local_final_candidate_origin (operation : Operation) (observations : Observations)
-    (candidate : Candidate)
-    (accepted : (localRun operation observations).terminal = some (.decision candidate)) :
-    CandidateOrigin (localRun operation observations) candidate := by
-  simp only [localRun] at accepted ⊢
+def genuineUserEntry (previousCycle limit : Nat) (op : Operation) : Cycle :=
+  ⟨{ op with owner := { op.owner with cycle := previousCycle + 1 } },
+    ⟨true, false, 0, limit, false, true, none⟩, 0, [], 0, false, none⟩
+
+def nextDecision (s : Cycle) (op : Operation) (verifiedWake : Bool) : Cycle :=
+  if s.closed && s.parent.locked && s.parent.current && s.rejections < 3 &&
+      (!s.parent.callbackSuspended || verifiedWake) && s.parent.primaryUsed < s.parent.primaryLimit then
+    let owner := { op.owner with cycle := s.op.owner.cycle, claim := s.op.owner.claim + 1 }
+    { s with
+      op := { op with owner }, history := [], lookups := 0, closed := false,
+      parent := { s.parent with terminalApplied := false, callbackSuspended := false, effect := none } }
+  else s
+
+-- One proposal per local round makes the host-issued cycle, decision and round its unique ticket.
+structure Ticket where
+  cycle : Nat
+  decision : Nat
+  round : Nat
+  deriving DecidableEq, Repr
+
+def pending (s : Cycle) : Ticket := ⟨s.op.owner.cycle, s.op.owner.claim, s.history.length + 1⟩
+
+structure Settlement where
+  obs : Observations
+  receipt : ReceiptObservation
+  eligibleQuestion : Option String
+  verifiedWake : Bool
+
+def canRespond (s : Cycle) : Bool :=
+  !s.closed && s.parent.current && s.parent.locked && s.rejections < 3
+
+-- Charge before terminal cleanup or publication. The third rejection records only the last sanitized dispute
+-- for the human and unlocks, never entering ordinary recovery, a callback, or another response.
+def resolve (s : Cycle) (input : Settlement) (r : PrivateRun) : Cycle :=
+  match r.outcome with
+  | none => s
+  | some (.challenged grounds objection) =>
+    let dispute := { grounds, objection : Dispute }
+    if s.rejections + 1 = 3 then
+      { s with
+        rejections := 3, closed := true, humanOnlyThreeOfThree := some dispute,
+        parent := { s.parent with
+          locked := false, terminalApplied := true, callbackSuspended := false, effect := some .unlock } }
+    else
+      { s with
+        rejections := s.rejections + 1, history := s.history ++ [dispute],
+        lookups := s.lookups + (r.review.map ReviewRun.lookups).getD 0 }
+  | _ =>
+    { s with
+      closed := true, parent := applyTerminal s.parent (terminalHandoff r input.obs.afterCleanupCurrent)
+        input.receipt input.eligibleQuestion input.verifiedWake }
+
+def deliver (s : Cycle) (key : Ticket) (input : Settlement) : Cycle :=
+  if key = pending s ∧ canRespond s = true then
+    resolve s input (run s.op input.obs s.history s.lookups)
+  else s
+
+-- Within-cycle events cannot create a new genuine request. A pending observation leaves the live state alone.
+inductive Event where
+  | settled (key : Ticket) (input : Settlement)
+  | next (op : Operation) (verifiedWake : Bool)
+  | progressOrAutomatedMessage
+  | takeover
+
+def step (s : Cycle) : Event → Cycle
+  | .settled key input => deliver s key input
+  | .next op wake => nextDecision s op wake
+  | .progressOrAutomatedMessage => s
+  | .takeover => { s with closed := true, parent := cancel s.parent }
+
+-- Induction over arbitrary finite event sequences bounds charges and keeps the user-cycle identity fixed.
+def CycleInvariant (s : Cycle) : Prop :=
+  s.rejections ≤ 3 ∧ s.history.length ≤ s.rejections ∧ s.lookups ≤ 10
+
+theorem step_preserves (s : Cycle) (e : Event) (safe : CycleInvariant s) :
+    CycleInvariant (step s e) ∧ s.rejections ≤ (step s e).rejections ∧
+    (step s e).op.owner.cycle = s.op.owner.cycle := by
+  obtain ⟨cap, rounds, lookups⟩ := safe
+  cases e with
+  | next op wake => simp only [step, nextDecision]; split <;> simp [CycleInvariant, cap, rounds, lookups]
+  | progressOrAutomatedMessage | takeover => simp [step, CycleInvariant, cap, rounds, lookups]
+  | settled key input =>
+    simp only [step, deliver]
+    split
+    · rename_i guard
+      have capacity : s.rejections < 3 := by simpa [canRespond] using (Bool.and_eq_true_iff.mp guard.2).2
+      have bound : ((run s.op input.obs s.history s.lookups).review.map ReviewRun.lookups).getD 0 ≤
+          10 - s.lookups := by
+        cases eq : (run s.op input.obs s.history s.lookups).review with
+        | none => simp
+        | some report =>
+          obtain ⟨_, _, _, _, valid⟩ := (run_invariant s.op input.obs s.history s.lookups).2.1 report (by simp [eq])
+          exact valid.2.2.1
+      unfold resolve
+      split
+      · simp [CycleInvariant, cap, rounds, lookups]
+      · split <;> simp [CycleInvariant] <;> omega
+      · simp [CycleInvariant, cap, rounds, lookups]
+    · simp [CycleInvariant, cap, rounds, lookups]
+
+theorem cycle_bound (events : List Event) (s : Cycle) (safe : CycleInvariant s) :
+    CycleInvariant (events.foldl step s) ∧ s.rejections ≤ (events.foldl step s).rejections ∧
+    (events.foldl step s).op.owner.cycle = s.op.owner.cycle := by
+  induction events generalizing s with
+  | nil => exact ⟨safe, Nat.le_refl _, rfl⟩
+  | cons e events ih =>
+    obtain ⟨next, charged, same⟩ := step_preserves s e safe
+    obtain ⟨final, later, cycle⟩ := ih (step s e) next
+    exact ⟨final, Nat.le_trans charged later, cycle.trans same⟩
+
+-- The third current rejection precludes further replies, main work, and duplicate notice delivery.
+theorem no_fourth_rejection (s : Cycle) (key : Ticket) (input : Settlement) (full : 3 ≤ s.rejections) :
+    canRespond s = false ∧ deliver s key input = s := by
+  simp [deliver, canRespond, Nat.not_lt.mpr full]
+
+def ThirdStops (s : Cycle) (input : Settlement) (grounds objection : String) : Prop :=
+    let final := deliver s (pending s) input
+    final.rejections = 3 ∧ final.closed = true ∧ canRespond final = false ∧ final.parent.locked = false ∧
+    final.parent.effect = some .unlock ∧ final.parent.callbackSuspended = false ∧
+    final.parent.primaryUsed = s.parent.primaryUsed ∧ final.history = s.history ∧
+    final.humanOnlyThreeOfThree = some ⟨grounds, objection⟩ ∧
+    (∀ op wake, nextDecision final op wake = final) ∧
+    (∀ key later, deliver final key later = final)
+
+theorem third_stops_immediately (s : Cycle) (input : Settlement) (grounds objection : String)
+    (ready : canRespond s = true) (two : s.rejections = 2)
+    (rejected : (run s.op input.obs s.history s.lookups).outcome = some (.challenged grounds objection)) :
+    ThirdStops s input grounds objection := by
+  unfold ThirdStops
+  simp only [deliver, ready, and_self, ↓reduceIte, resolve, rejected, two]
+  simp [nextDecision, canRespond]
+
+-- Earlier objections advance the private history once, leaving both roles and the primary ledger unchanged.
+def ChargeOnce (s : Cycle) (input : Settlement) (grounds objection : String) : Prop :=
+    let next := deliver s (pending s) input
+    next.rejections = s.rejections + 1 ∧ (∀ late, deliver next (pending s) late = next) ∧
+    (s.rejections < 2 → next.op = s.op ∧ next.parent = s.parent ∧
+      next.history = s.history ++ [⟨grounds, objection⟩] ∧ canRespond next = true)
+
+theorem valid_rejection_once (s : Cycle) (input : Settlement) (grounds objection : String)
+    (ready : canRespond s = true)
+    (rejected : (run s.op input.obs s.history s.lookups).outcome = some (.challenged grounds objection)) :
+    ChargeOnce s input grounds objection := by
+  unfold ChargeOnce
+  have live := ready
+  simp [canRespond] at live
+  simp only [deliver, ready, and_self, ↓reduceIte, resolve, rejected]
   split
-  · simp_all
-  · split
-    · split
-      · split
-        · simp_all
-        · split <;> simp_all [CandidateOrigin, terminal_of_decision_iff]
-      · simp_all [CandidateOrigin]
-    · simp_all [terminal_of_decision_iff]
+  · rename_i third; simp [canRespond]; omega
+  · simp [pending, canRespond, live]; omega
 
-theorem final_candidate_origin (operation : Operation) (observations : Observations)
-    (candidate : Candidate)
-    (accepted : terminalHandoff (run operation observations) = some (.decision candidate)) :
-    CandidateOrigin (run operation observations) candidate := by
-  by_cases live : current observations.afterCleanupCurrent = true
-  · simp only [terminalHandoff, run, live, ite_true] at accepted ⊢
-    exact local_final_candidate_origin operation observations candidate accepted
-  · simp [terminalHandoff, run, live] at accepted
+-- Publication rollback cannot reverse a rejection. Even after more events, a stale ticket cannot charge a fresh cycle.
+theorem concession_retains_count (s : Cycle) (key : Ticket) (input : Settlement) (candidate : Candidate)
+    (concession : (run s.op input.obs s.history s.lookups).outcome = some (.decision candidate)) :
+    (deliver s key input).rejections = s.rejections := by
+  unfold deliver
+  split <;> simp [resolve, concession]
 
-theorem supported_preserves_current_original (operation : Operation) (observations : Observations)
-    (candidate : Candidate) (qualified : operation.qualifiedFullFork = true)
-    (initialValid : (inquire operation.owner.child 3 observations.initial).outcome = .valid candidate)
-    (eligible : unlockCandidate candidate = true) (enabled : operation.reviewEnabled = true)
-    (supported : (review operation.owner operation.frozenParent candidate observations.review).disposition =
-      some .supported)
-    (reviewCurrent : current observations.afterReviewCurrent = true)
-    (cleanupCurrent : current observations.afterCleanupCurrent = true) :
-    (run operation observations).terminal = some (.decision candidate) ∧
-    (run operation observations).reconsideration = none := by
-  simp [run, localRun, qualified, initialValid, eligible, enabled, supported, reviewCurrent, cleanupCurrent]
+theorem stale_after_genuine_entry (previous limit : Nat) (op : Operation) (events : List Event)
+    (old : Ticket) (stale : old.cycle ≤ previous) (input : Settlement) :
+    let fresh := genuineUserEntry previous limit op
+    let later := events.foldl step fresh
+    fresh.rejections = 0 ∧ CycleInvariant later ∧ deliver later old input = later := by
+  let fresh := genuineUserEntry previous limit op
+  obtain ⟨safe, _, same⟩ := cycle_bound events fresh (by simp [fresh, genuineUserEntry, CycleInvariant])
+  refine ⟨rfl, safe, ?_⟩
+  have wrong : old ≠ pending (events.foldl step fresh) := by
+    intro eq
+    have impossible := congrArg Ticket.cycle eq
+    change old.cycle = (events.foldl step fresh).op.owner.cycle at impossible
+    rw [same] at impossible
+    change old.cycle = previous + 1 at impossible
+    omega
+  unfold deliver; split
+  · rename_i guard; exact False.elim (wrong guard.1)
+  · rfl
 
-theorem necessary_gaps_never_dispatch (owner : Ownership) (snapshot : ParentMacro)
-    (candidate : Candidate) (observation : ReviewObservation) (gaps : snapshot.gaps ≠ []) :
-    (review owner (some snapshot) candidate observation).businessCalls = 0 ∧
-    (review owner (some snapshot) candidate observation).disposition = some (.notSubmitted .insufficient) := by
-  simp [review, gaps]
+-- A settled current round either ends the negotiation or strictly reduces the remaining rejection allowance.
+theorem settled_round_closes_or_decreases (s : Cycle) (input : Settlement)
+    (ready : canRespond s = true) (done : ExternalSettlements input.obs) :
+    let next := deliver s (pending s) input
+    next.closed = true ∨ 3 - next.rejections < 3 - s.rejections := by
+  have complete := run_conditional_termination s.op input.obs s.history s.lookups done
+  have capacity := Bool.and_eq_true_iff.mp ready
+  simp only [deliver, ready, and_self, ↓reduceIte, resolve]
+  split
+  · contradiction
+  · split <;> simp_all
+    omega
+  · exact .inl rfl
 
-theorem disabled_review_never_reconsiders (operation : Operation) (observations : Observations)
-    (disabled : operation.reviewEnabled = false) :
-    (run operation observations).review = none ∧
-    (run operation observations).reconsideration = none := by
-  simp only [run, localRun]
-  repeat' split
-  all_goals simp_all
+theorem disabled_review_never_reconsiders (op : Operation) (obs : Observations) (history : List Dispute)
+    (used : Nat) (disabled : op.reviewEnabled = false) : (run op obs history used).review = none := by
+  cases eq : (run op obs history used).review with
+  | none => rfl
+  | some report =>
+    obtain ⟨_, _, _, enabled, _⟩ := (run_invariant op obs history used).2.1 report (by simp [eq])
+    simp [disabled] at enabled
 
--- Combined correctness covers finite observed workflow, bounded same-child actions, initial-only frozen review, terminal provenance, guarded effects, isolation and history-only recovery.
--- Truthful projection/validation/fence/receipt observations and enforcement of abstract response/write actions remain scope assumptions, not conclusions about final wire payloads.
-theorem process_is_correct (operation : Operation) (observations : Observations) :
-    RunInvariant operation (run operation observations) ∧
-    ((allAttempts (run operation observations)).length ≤ 6 ∧
-      ∀ attempt ∈ allAttempts (run operation observations),
-        attempt.child = operation.owner.child ∧ attempt.resetFileTo = "{}" ∧
-        attempt.authorizedModelResponses = 1) ∧
-    (∀ result, classify result = .challenged → AcceptedChallenge result) ∧
+theorem stale_cleanup_cannot_return_candidate (result : PrivateRun) (cleanup : CurrentnessObservation)
+    (stale : current cleanup = false) : terminalHandoff result cleanup = some .cancelled := by
+  simp [terminalHandoff, stale]
+
+-- Collect both roles’ file attempts for one negotiation. A pending round stops observation without prompting again.
+structure DecisionTrace where
+  final : Cycle
+  advocateAttempts : List AttemptAction
+  auditorAttempts : List AttemptAction
+
+def finishNegotiation (inputs : Cycle → Settlement) : Nat → Cycle → DecisionTrace
+  | 0, s => ⟨s, [], []⟩
+  | fuel + 1, s =>
+    if canRespond s then
+      let input := inputs s
+      let r := run s.op input.obs s.history s.lookups
+      let next := if r.outcome = none then DecisionTrace.mk s [] []
+                  else finishNegotiation inputs fuel (deliver s (pending s) input)
+      ⟨next.final, r.advocate.attempts ++ next.advocateAttempts,
+        (r.review.map ReviewRun.attempts).getD [] ++ next.auditorAttempts⟩
+    else ⟨s, [], []⟩
+
+-- Three attempts per role per remaining round give at most nine each, always in the original role sessions.
+def TraceBound (owner : Ownership) (fuel : Nat) (trace : DecisionTrace) : Prop :=
+  trace.advocateAttempts.length ≤ 3 * fuel ∧ trace.auditorAttempts.length ≤ 3 * fuel ∧
+  (∀ a ∈ trace.advocateAttempts, a = oneResponse owner.child) ∧
+  (∀ a ∈ trace.auditorAttempts, a = oneResponse owner.auditor)
+
+theorem same_child_response_bound (inputs : Cycle → Settlement) (fuel : Nat) (s : Cycle) :
+    TraceBound s.op.owner fuel (finishNegotiation inputs fuel s) := by
+  induction fuel generalizing s with
+  | zero => simp [finishNegotiation, TraceBound]
+  | succ fuel ih =>
+    rw [finishNegotiation]
+    split
+    · let input := inputs s
+      let r := run s.op input.obs s.history s.lookups
+      have same : (deliver s (pending s) input).op = s.op := by
+        unfold deliver; split
+        · unfold resolve; split <;> try rfl
+          split <;> rfl
+        · rfl
+      have next : TraceBound s.op.owner fuel (if r.outcome = none then DecisionTrace.mk s [] []
+          else finishNegotiation inputs fuel (deliver s (pending s) input)) := by
+        split
+        · simp [TraceBound]
+        · simpa only [same] using ih (deliver s (pending s) input)
+      obtain ⟨laterA, laterB, sameA, sameB⟩ := next
+      have valid : RunInvariant s.op s.history s.lookups r := run_invariant _ _ _ _
+      obtain ⟨firstA, childA⟩ := valid.1
+      have auditSafe : ((r.review.map ReviewRun.attempts).getD []).length ≤ 3 ∧
+          ∀ a ∈ (r.review.map ReviewRun.attempts).getD [], a = oneResponse s.op.owner.auditor := by
+        cases eq : r.review with
+        | none => simp
+        | some report =>
+          obtain ⟨_, _, _, _, reviewSafe⟩ := valid.2.1 report (by simp [eq])
+          exact ⟨reviewSafe.1, reviewSafe.2.1⟩
+      obtain ⟨firstB, childB⟩ := auditSafe
+      simp only [TraceBound, List.length_append]
+      unfold r input at firstA firstB
+      unfold r input at laterA laterB
+      refine ⟨by omega, by omega, ?_, ?_⟩
+      · intro a member; exact (List.mem_append.mp member).elim (childA a) (sameA a)
+      · intro a member; exact (List.mem_append.mp member).elim (childB a) (sameB a)
+    · simp [TraceBound]
+
+-- Conditional progress covers only this negotiation, not the scheduler, provider or overall task.
+theorem negotiation_terminates_when_settled (inputs : Cycle → Settlement)
+    (settled : ∀ s, ExternalSettlements (inputs s).obs) (fuel : Nat) (s : Cycle)
+    (enough : 3 - s.rejections ≤ fuel) : canRespond (finishNegotiation inputs fuel s).final = false := by
+  induction fuel generalizing s with
+  | zero => simp [finishNegotiation, canRespond, show ¬s.rejections < 3 by omega]
+  | succ fuel ih =>
+    rw [finishNegotiation]
+    split
+    · rename_i ready
+      have complete := run_conditional_termination s.op (inputs s).obs s.history s.lookups (settled s)
+      simp only [complete, ↓reduceIte]
+      have progress := settled_round_closes_or_decreases s (inputs s) ready (settled s)
+      rcases progress with closed | decreased
+      · cases fuel <;> simp [finishNegotiation, canRespond, closed]
+      · apply ih; omega
+    · simp_all
+
+-- An authorized, confirmed Advocate continuation uses one primary unit without consuming a rejection.
+theorem ordinary_continuation (s : Cycle) (input : Settlement) (candidate : Candidate)
+    (ready : canRespond s = true) (fresh : s.parent.terminalApplied = false)
+    (capacity : s.parent.primaryUsed < s.parent.primaryLimit) (qualified : s.op.qualifiedFullFork = true)
+    (valid : (inquire s.op.owner.child 3 (input.obs.advocate s.history)).outcome = .valid candidate)
+    (work : candidate.action = .continueWork) (cleanup : current input.obs.afterCleanupCurrent = true)
+    (receipt : input.receipt = .confirmed) :
+    let next := deliver s (pending s) input
+    (run s.op input.obs s.history s.lookups).review = none ∧ next.rejections = s.rejections ∧
+    next.parent.primaryUsed = s.parent.primaryUsed + 1 ∧ next.parent.effect = some .continueMain := by
+  have live := ready
+  simp [canRespond] at live
+  simp [deliver, ready, run, qualified, valid, unlockCandidate, work, resolve, applyTerminal,
+    terminalHandoff, cleanup, accept, live, fresh, capacity, receipt]
+
+theorem charged_only_on_challenge (s : Cycle) (key : Ticket) (input : Settlement)
+    (charged : (deliver s key input).rejections ≠ s.rejections) :
+    key = pending s ∧ canRespond s = true ∧
+    ∃ grounds objection, (run s.op input.obs s.history s.lookups).outcome = some (.challenged grounds objection) := by
+  unfold deliver at charged
+  split at charged
+  · rename_i gate
+    refine ⟨gate.1, gate.2, ?_⟩
+    unfold resolve at charged
+    split at charged <;> simp_all
+  · contradiction
+
+-- Combine per-role safety and conditional settlement with cycle-wide charge, release and stale-ticket laws.
+-- Host observation accuracy, permission checks and physical persistence remain outside this model.
+theorem process_is_correct (op : Operation) (obs : Observations) (history : List Dispute) (used : Nat) :
+    RunInvariant op history used (run op obs history used) ∧
+    (∀ result reason, classify result = .challenged reason → AcceptedChallenge result reason) ∧
     (∀ state terminal receipt, state.current = false → accept state terminal receipt = state) ∧
     (∀ state terminal receipt, state.terminalApplied = true → accept state terminal receipt = state) ∧
     (∀ state candidate receipt, candidate.action = .continueWork → receipt ≠ .confirmed →
       accept state (some (.decision candidate)) receipt = state) ∧
     (∀ state terminal receipt, (accept state terminal receipt).primaryUsed ≤ state.primaryUsed + 1) ∧
-    (∀ parentContext, mainModelContextAfter (run operation observations) parentContext = parentContext) ∧
-    (ExternalSettlements observations → (run operation observations).terminal ≠ none) ∧
-    (∀ candidate, terminalHandoff (run operation observations) = some (.decision candidate) →
-      CandidateOrigin (run operation observations) candidate) ∧
-    (∀ state persisted history, audit persisted state = state ∧
-      (recoverHistory history).history = history ∧
-      (recoverHistory history).parent.current = false ∧
-      (recoverHistory history).parent.locked = false ∧
-      (recoverHistory history).parent.effect = none ∧
-      (recoverHistory history).activeChild = none ∧
-      (recoverHistory history).temporaryFileAuthority = false ∧
-      (recoverHistory history).pendingResult = none) := by
-  exact ⟨run_invariant operation observations, at_most_six_same_child_responses operation observations,
-    challenge_requires_valid_final_answer, stale_parent_cannot_act, terminal_callback_is_inert,
-    no_receipt_no_continue_charge, final_primary_budget_bound,
-    parent_context_isolated (run operation observations), run_conditional_termination operation observations,
-    final_candidate_origin operation observations, no_authority_from_audit_or_recovery⟩
+    (∀ parentContext, mainModelContextAfter (run op obs history used) parentContext = parentContext) ∧
+    (ExternalSettlements obs → (run op obs history used).outcome ≠ none) ∧
+    (∀ state persisted records, audit persisted state = state ∧
+      (recoverHistory records).history = records ∧ (recoverHistory records).parent.current = false ∧
+      (recoverHistory records).parent.locked = false ∧ (recoverHistory records).parent.effect = none ∧
+      (recoverHistory records).activeChild = none ∧ (recoverHistory records).temporaryFileAuthority = false ∧
+      (recoverHistory records).pendingResult = none) ∧
+    (∀ previous limit (events : List Event) (old : Ticket) input, old.cycle ≤ previous →
+      let fresh := genuineUserEntry previous limit op
+      let later := events.foldl step fresh
+      fresh.rejections = 0 ∧ CycleInvariant later ∧ deliver later old input = later) ∧
+    (∀ s (input : Settlement) grounds objection, canRespond s = true →
+      (run s.op input.obs s.history s.lookups).outcome = some (.challenged grounds objection) →
+      ChargeOnce s input grounds objection ∧ (s.rejections = 2 → ThirdStops s input grounds objection)) ∧
+    (∀ (s : Cycle) key (input : Settlement) candidate,
+      (run s.op input.obs s.history s.lookups).outcome = some (.decision candidate) →
+      (deliver s key input).rejections = s.rejections) ∧
+    (∀ (inputs : Cycle → Settlement) (s : Cycle), (∀ state, ExternalSettlements (inputs state).obs) →
+      canRespond (finishNegotiation inputs (3 - s.rejections) s).final = false) ∧
+    (∀ inputs (s : Cycle), TraceBound s.op.owner (3 - s.rejections)
+      (finishNegotiation inputs (3 - s.rejections) s)) ∧
+    (∀ s key input, (deliver s key input).rejections ≠ s.rejections →
+      key = pending s ∧ canRespond s = true ∧
+      ∃ grounds objection, (run s.op input.obs s.history s.lookups).outcome = some (.challenged grounds objection)) ∧
+    (∀ (s : Cycle) key input, 3 ≤ s.rejections → canRespond s = false ∧ deliver s key input = s) ∧
+    (∀ s (input : Settlement), canRespond s = true → ExternalSettlements input.obs →
+      let next := deliver s (pending s) input
+      next.closed = true ∨ 3 - next.rejections < 3 - s.rejections) := by
+  exact ⟨run_invariant op obs history used, challenge_requires_valid_final_answer, stale_parent_cannot_act,
+    terminal_callback_is_inert, no_receipt_no_continue_charge, final_primary_budget_bound,
+    parent_context_isolated (run op obs history used), run_conditional_termination op obs history used,
+    no_authority_from_audit_or_recovery, fun previous limit events old input stale =>
+      stale_after_genuine_entry previous limit op events old stale input,
+    fun s input grounds objection ready rejected =>
+      ⟨valid_rejection_once s input grounds objection ready rejected,
+       fun two => third_stops_immediately s input grounds objection ready two rejected⟩,
+    concession_retains_count, fun inputs s settled => negotiation_terminates_when_settled inputs settled _ s (Nat.le_refl _),
+    fun inputs s => same_child_response_bound inputs _ s, charged_only_on_challenge,
+    no_fourth_rejection, settled_round_closes_or_decreases⟩
 
--- Kernel-checked finite examples exercise six responses, original fallback, pending review, cancellation, exhaustion, no second review and primary callback accounting.
+-- Controlled examples use maxContinue=10 and distinct fork pairs, not real provider responses.
 def demoLive : CurrentnessObservation := ⟨true, true, true, true, true, true, true⟩
 
-def demoCandidate (action : Action) : Candidate := ⟨action, "configured-reason", "normalized claim"⟩
-
-def demoOperation : Operation :=
-  { owner := ⟨"sole-child", "parent", 7, 4, "source-leaf", 2, "provider/model", "selected"⟩
-    frozenParent := some ⟨3, "review rubric", [], [], "parent", some "source-leaf", none, true⟩
+def demoOperation (id : Nat) : Operation :=
+  { owner := ⟨s!"advocate-{id}", s!"auditor-{id}", "parent", id, 1, "leaf", 2, "model", "selected"⟩
+    frozenParent := some ⟨[], [], "parent", some "leaf", none, true⟩
     qualifiedFullFork := true
     reviewEnabled := true }
 
-def demoResponses (action : Action) (index : Nat) : AttemptObservation :=
-  ⟨demoLive, demoLive, if index < 2 then .invalid else .valid (demoCandidate action)⟩
+def demoInitial := genuineUserEntry 0 10 (demoOperation 0)
 
-def demoChallenge : ServiceResult :=
-  ⟨.stop, true, false, some .challenged⟩
+def demoSettlement (action : Action) (grounds := "waiting for GPG") : Settlement :=
+  let candidate : Candidate := ⟨action, "configured-reason", grounds⟩
+  let rejected : AuditResult := ⟨.stop, true, false, "Independent work remains", true, some .challenged⟩
+  { obs := {
+      advocate := fun _ _ => ⟨demoLive, demoLive, .valid candidate⟩
+      auditor := fun _ _ => ⟨demoLive, demoLive, .valid rejected⟩
+      lookupRequests := List.replicate 6 true
+      afterReviewCurrent := demoLive
+      afterCleanupCurrent := demoLive }
+    receipt := .confirmed
+    eligibleQuestion := none
+    verifiedWake := false }
 
-def demoObservations : Observations :=
-  ⟨demoResponses .unlock, demoResponses .continueWork, .settled demoChallenge, demoLive, demoLive⟩
+def demoRound (s : Cycle) (action : Action) (grounds := "waiting for GPG") : Cycle :=
+  deliver s (pending s) (demoSettlement action grounds)
 
-def demoRun : PrivateRun := run demoOperation demoObservations
+def demoNext (s : Cycle) : Cycle := nextDecision s (demoOperation (s.op.owner.claim + 1)) false
 
-def demoParent : ParentState := ⟨true, false, 2, 5, false, true, none⟩
+def demoConcession (s : Cycle) : Cycle := demoNext (demoRound (demoRound s .unlock) .continueWork)
 
-example : (allAttempts demoRun).length = 6 ∧
-    demoRun.terminal = some (.decision (demoCandidate .continueWork)) ∧
-    (demoRun.review.map ReviewRun.businessCalls) = some 1 := by decide
+def repeatedWait := demoRound (demoConcession (demoConcession demoInitial)) .unlock
 
-example : (accept demoParent demoRun.terminal .confirmed).primaryUsed = 3 ∧
-    (accept demoParent demoRun.terminal .absent) = demoParent ∧
-    (accept demoParent demoRun.terminal .unknown) = demoParent ∧
-    (accept demoParent demoRun.terminal .busyBeforeStart) = demoParent := by decide
+def sustained := (finishNegotiation (fun _ => demoSettlement .unlock) 3 demoInitial).final
 
-example :
-    (run demoOperation { demoObservations with review := .unavailable }).terminal =
-      some (.decision (demoCandidate .unlock)) ∧
-    (run demoOperation { demoObservations with review := .waiting }).terminal = none ∧
-    (run demoOperation { demoObservations with
-      afterReviewCurrent := { demoLive with notCancelled := false } }).terminal = some .cancelled := by decide
+def ordinaryProgress := (List.range 10).foldl (fun s _ => demoNext (demoRound s .continueWork)) demoInitial
 
-example : (inquire "sole-child" 3 (fun _ => ⟨demoLive, demoLive, .invalid⟩)).outcome = .formatExhausted ∧
-    (inquire "sole-child" 3 (fun _ => ⟨demoLive, demoLive, .executionError⟩)).attempts.length = 1 := by decide
+-- Contrast consecutive concessions, sustained objection, ordinary progress and mixed disputes.
+example : repeatedWait.rejections = 3 ∧ repeatedWait.parent.primaryUsed = 2 ∧
+    repeatedWait.parent.locked = false ∧ repeatedWait.history = [] ∧
+    repeatedWait.humanOnlyThreeOfThree = some ⟨"waiting for GPG", "Independent work remains"⟩ := by decide
 
-example :
-    (run demoOperation { demoObservations with replacement := demoResponses .unlock }).terminal =
-      some (.decision (demoCandidate .unlock)) ∧
-    ((run demoOperation { demoObservations with replacement := demoResponses .unlock }).review.map
-      ReviewRun.businessCalls) = some 1 ∧
-    (run demoOperation { demoObservations with
-      replacement := fun _ => ⟨demoLive, demoLive, .invalid⟩ }).terminal = some .decisionFailed := by decide
+example : sustained.rejections = 3 ∧ sustained.parent.primaryUsed = 0 ∧ sustained.parent.locked = false ∧
+    sustained.history.length = 2 ∧ sustained.lookups = 10 := by decide
 
-example :
-    (accept demoParent (some (.decision (demoCandidate .waitCallback))) .unknown).primaryUsed = 3 ∧
-    (accept demoParent (some (.decision (demoCandidate .waitCallback))) .unknown).callbackSuspended = true ∧
-    (accept demoParent (some (.decision (demoCandidate .waitCallback))) .unknown).locked = true := by decide
+example : ordinaryProgress.rejections = 0 ∧ ordinaryProgress.parent.primaryUsed = 10 := by decide
+
+example : let mixed := demoRound (demoRound (demoConcession demoInitial) .unlock "pause") .waitCallback "CI"
+          mixed.rejections = 3 ∧ mixed.parent.primaryUsed = 1 ∧ mixed.parent.callbackSuspended = false ∧
+          mixed.humanOnlyThreeOfThree = some ⟨"CI", "Independent work remains"⟩ := by decide
+
+-- Check rollback, malformed results, revised acceptance, cancellation, callback wake and fresh user input.
+example : let challenged := demoRound demoInitial .unlock
+          let rolledBack := deliver challenged (pending challenged)
+            { demoSettlement .continueWork with receipt := .absent }
+          rolledBack.rejections = 1 ∧ rolledBack.parent.primaryUsed = 0 ∧
+          (demoNext rolledBack).rejections = 1 := by decide
+
+example : let input := demoSettlement .unlock
+          let malformed := { input.obs with auditor := fun _ _ =>
+            ⟨demoLive, demoLive, .valid ⟨.stop, true, false, " ", false, some .challenged⟩⟩ }
+          let result := run demoInitial.op malformed [] 0
+          (result.review.map fun r => r.attempts.length) = some 3 ∧ result.outcome = some .reviewIncomplete ∧
+          (deliver demoInitial (pending demoInitial) { input with obs := malformed }).rejections = 0 := by decide
+
+example : let input := demoSettlement .unlock
+          let revised := demoRound demoInitial .unlock
+          let accepted := { input.obs with auditor := fun _ _ =>
+            ⟨demoLive, demoLive, .valid ⟨.stop, true, false, "Scope verified", false, some .supported⟩⟩ }
+          let final := deliver revised (pending revised) { input with obs := accepted }
+          final.rejections = 1 ∧ final.parent.locked = false ∧ final.humanOnlyThreeOfThree = none := by decide
+
+example : let input := demoSettlement .unlock
+          let pendingReview := { input.obs with auditor := fun _ _ => ⟨demoLive, demoLive, .waiting⟩ }
+          let stale := { input.obs with afterReviewCurrent := { demoLive with notCancelled := false } }
+          (run demoInitial.op pendingReview [] 0).outcome = none ∧
+          (run demoInitial.op stale [] 0).outcome = some .cancelled ∧
+          (run { demoInitial.op with frozenParent := none } input.obs [] 0).outcome = some .reviewIncomplete ∧
+          (run { demoInitial.op with reviewEnabled := false } input.obs [] 0).review = none := by decide
+
+example : let challenged := demoRound demoInitial .unlock
+          let input := demoSettlement .waitCallback
+          let accepted := { input.obs with auditor := fun _ _ =>
+            ⟨demoLive, demoLive, .valid ⟨.stop, true, false, "Verified wake", false, some .supported⟩⟩ }
+          let suspended := deliver challenged (pending challenged) { input with obs := accepted, verifiedWake := true }
+          let resumed := nextDecision suspended (demoOperation 1) true
+          suspended.parent.callbackSuspended = true ∧ resumed.parent.callbackSuspended = false ∧
+          resumed.parent.primaryUsed = 1 ∧ resumed.rejections = 1 ∧ (pending resumed).round = 1 := by decide
+
+example : let previous := demoConcession (demoConcession demoInitial)
+          let fresh := genuineUserEntry previous.op.owner.cycle 10 (demoOperation 2)
+          previous.rejections = 2 ∧ (deliver fresh (pending previous) (demoSettlement .unlock)).rejections = 0 ∧
+          (demoRound fresh .unlock).rejections = 1 := by decide
 
 /-- Tool admission under an ask-only handoff. Before an answer only the questionnaire may run;
 after a matching answer the handoff imposes nothing and ordinary Pi rules decide. -/
@@ -912,15 +1180,15 @@ example : (askBatch (observeAskReply (askBatch demoAsk [.questionnaire]).1 .decl
 
 end UnlockReviewBoundary
 
--- Inspect foundations of the top theorem; no project-specific assumptions are introduced as axioms.
+-- Inspect standard foundations (propext, Classical.choice, Quot.sound); no project-specific axioms.
 #print axioms UnlockReviewBoundary.process_is_correct
 
 -- Deterministic computation and stdout illustrate the bounded workflow and net receipt accounting, without filesystem or provider effects.
 def main : IO Unit := do
-  let result := UnlockReviewBoundary.demoRun
-  IO.println s!"Challenged initial unlock: responses={(UnlockReviewBoundary.allAttempts result).length}, review calls={repr (result.review.map UnlockReviewBoundary.ReviewRun.businessCalls)}, final={repr result.terminal}"
-  IO.println s!"Primary continuation budget: confirmed={(UnlockReviewBoundary.accept UnlockReviewBoundary.demoParent result.terminal .confirmed).primaryUsed}; absent/net unchanged={(UnlockReviewBoundary.accept UnlockReviewBoundary.demoParent result.terminal .absent).primaryUsed}"
-  IO.println "Proved: same child; reset {}; one abstract response per attempt; three per inquiry; at most six total; initial-only review; final-only effects; stale and repeated callbacks inert; termination conditional on external settlements."
+  let repeated := UnlockReviewBoundary.repeatedWait
+  IO.println s!"GPG waits: rejections={repeated.rejections}/3; continuations={repeated.parent.primaryUsed}/10; locked={repeated.parent.locked}; human notice={repr repeated.humanOnlyThreeOfThree}"
+  IO.println s!"One sustained dispute: continuations={UnlockReviewBoundary.sustained.parent.primaryUsed}. No rejections: ordinary continuations={UnlockReviewBoundary.ordinaryProgress.parent.primaryUsed}."
+  IO.println "Three attempts per role submission, ten permitted lookups per negotiation. Settled rounds close or reduce the cycle allowance; neither provider nor task termination is guaranteed."
   let ask := UnlockReviewBoundary.askBatch UnlockReviewBoundary.demoAsk [.questionnaire]
   let after (reply : UnlockReviewBoundary.AskReply) :=
     (UnlockReviewBoundary.askBatch (UnlockReviewBoundary.observeAskReply ask.1 reply) [.dependent]).2
