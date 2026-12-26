@@ -240,12 +240,42 @@ structure ReviewRequest where
   history : List Dispute
   deriving DecidableEq, Repr
 
+-- One optional, validated opinion per negotiation. Absence includes abstention, failure and timeout.
+-- This models the prompt input, not plugin discovery, transport attempts or a deadline implementation.
+inductive StopAdvice where
+  | workRemains | askUser | waitRequired | taskComplete
+  deriving DecidableEq, Repr
+
+-- Count only newly appended advice. Corrections and revisions retain the Auditor's private history.
+def newAdvice (history : List Dispute) (attempt : Nat) (advice : Option StopAdvice) : Option StopAdvice :=
+  if history = [] ∧ attempt = 0 then advice else none
+
 structure Observations where
   advocate : List Dispute → Nat → AttemptObservation Candidate
-  auditor : ReviewRequest → Nat → AttemptObservation AuditResult
+  advice : Option StopAdvice := none
+  auditor : ReviewRequest → Nat → Option StopAdvice → AttemptObservation AuditResult
   lookupRequests : List Bool
   afterReviewCurrent : CurrentnessObservation
   afterCleanupCurrent : CurrentnessObservation
+
+-- Attempt indices start at zero. Only the Auditor receives the extra prompt input.
+def Observations.auditAttempt (obs : Observations) (request : ReviewRequest) (attempt : Nat) :=
+  obs.auditor request attempt (newAdvice request.history attempt obs.advice)
+
+theorem advice_only_on_first_prompt (history : List Dispute) (attempt : Nat)
+    (advice : Option StopAdvice) (label : StopAdvice) :
+    newAdvice history attempt advice = some label ↔ history = [] ∧ attempt = 0 ∧ advice = some label := by
+  simp [newAdvice, and_assoc]
+
+-- If the first response is unchanged, no other attempt receives a new label to distinguish the runs.
+theorem unchanged_attempts (obs : Observations) (advice : Option StopAdvice)
+    (unchanged : ∀ request : ReviewRequest, request.history = [] →
+      obs.auditor request 0 advice = obs.auditor request 0 obs.advice) :
+    { obs with advice }.auditAttempt = obs.auditAttempt := by
+  funext request n
+  by_cases first : request.history = [] ∧ n = 0
+  · simp [Observations.auditAttempt, newAdvice, first.1, first.2, unchanged request first.1]
+  · simp [Observations.auditAttempt, newAdvice, first]
 
 -- A malformed Auditor submission spends format allowance, never rejection allowance.
 def validatedAttempt (attempt : AttemptObservation AuditResult) : AttemptObservation Disposition :=
@@ -281,7 +311,7 @@ def review (op : Operation) (obs : Observations) (history : List Dispute) (used 
       ⟨none, [], some (.notSubmitted .insufficient), 0⟩
     else
       let request := { owner := op.owner, frozenParent := branch, candidateClaim := candidate, history }
-      let result := inquire op.owner.auditor 3 (validatedAttempt ∘ obs.auditor request)
+      let result := inquire op.owner.auditor 3 (validatedAttempt ∘ obs.auditAttempt request)
       let disposition := match result.outcome with
         | .valid d => some d
         | .formatExhausted => some (.incomplete .malformed)
@@ -346,7 +376,7 @@ theorem review_bound_and_frozen (op : Operation) (obs : Observations) (history :
     · simp [AuditInvariant]
     · rename_i branch eq allowed
       have valid := inquiry_invariant op.owner.auditor 3
-        (validatedAttempt ∘ obs.auditor ⟨op.owner, branch, candidate, history⟩)
+        (validatedAttempt ∘ obs.auditAttempt ⟨op.owner, branch, candidate, history⟩)
       refine ⟨valid.1, valid.2, Nat.min_le_left _ _, ?_⟩
       simp_all
 
@@ -387,7 +417,7 @@ theorem run_invariant (op : Operation) (obs : Observations) (history : List Disp
 -- An outstanding response can remain pending. Settled observations suffice to reach a round outcome.
 def ExternalSettlements (obs : Observations) : Prop :=
   (∀ history, ResponsesSettle (obs.advocate history)) ∧
-  (∀ request, ResponsesSettle (validatedAttempt ∘ obs.auditor request))
+  (∀ request, ResponsesSettle (validatedAttempt ∘ obs.auditAttempt request))
 
 theorem review_conditional_termination (op : Operation) (obs : Observations) (history : List Dispute)
     (used : Nat) (candidate : Candidate) (settled : ExternalSettlements obs) :
@@ -636,6 +666,14 @@ def deliver (s : Cycle) (key : Ticket) (input : Settlement) : Cycle :=
   if key = pending s ∧ canRespond s = true then
     resolve s input (run s.op input.obs s.history s.lookups)
   else s
+
+-- Hold all other observations fixed. Advice may influence an Auditor, but has no separate route
+-- to the host's lock, publication, callback, question handoff or rejection budget.
+theorem advice_grants_nothing (s : Cycle) (key : Ticket) (input : Settlement) (advice : Option StopAdvice)
+    (unchanged : ∀ request : ReviewRequest, request.history = [] →
+      input.obs.auditor request 0 advice = input.obs.auditor request 0 input.obs.advice) :
+    deliver s key { input with obs := { input.obs with advice } } = deliver s key input := by
+  simp only [deliver, resolve, run, review, unchanged_attempts input.obs advice unchanged]
 
 -- Within-cycle events cannot create a new genuine request. A pending observation leaves the live state alone.
 inductive Event where
@@ -890,10 +928,15 @@ theorem charged_only_on_challenge (s : Cycle) (key : Ticket) (input : Settlement
     split at charged <;> simp_all
   · contradiction
 
--- Combine per-role safety and conditional settlement with cycle-wide charge, release and stale-ticket laws.
+-- Combine per-role safety, advisory isolation and conditional settlement with the cycle-wide laws.
 -- Host observation accuracy, permission checks and physical persistence remain outside this model.
 theorem process_is_correct (op : Operation) (obs : Observations) (history : List Dispute) (used : Nat) :
     RunInvariant op history used (run op obs history used) ∧
+    (∀ attempt label, newAdvice history attempt obs.advice = some label ↔
+      history = [] ∧ attempt = 0 ∧ obs.advice = some label) ∧
+    (∀ s key (input : Settlement) advice, (∀ request : ReviewRequest, request.history = [] →
+      input.obs.auditor request 0 advice = input.obs.auditor request 0 input.obs.advice) →
+      deliver s key { input with obs := { input.obs with advice } } = deliver s key input) ∧
     (∀ result reason, classify result = .challenged reason → AcceptedChallenge result reason) ∧
     (∀ state terminal receipt, state.current = false → accept state terminal receipt = state) ∧
     (∀ state terminal receipt, state.terminalApplied = true → accept state terminal receipt = state) ∧
@@ -928,7 +971,8 @@ theorem process_is_correct (op : Operation) (obs : Observations) (history : List
     (∀ s (input : Settlement), canRespond s = true → ExternalSettlements input.obs →
       let next := deliver s (pending s) input
       next.closed = true ∨ 3 - next.rejections < 3 - s.rejections) := by
-  exact ⟨run_invariant op obs history used, challenge_requires_valid_final_answer, stale_parent_cannot_act,
+  exact ⟨run_invariant op obs history used, fun attempt => advice_only_on_first_prompt history attempt obs.advice,
+    advice_grants_nothing, challenge_requires_valid_final_answer, stale_parent_cannot_act,
     terminal_callback_is_inert, no_receipt_no_continue_charge, final_primary_budget_bound,
     parent_context_isolated (run op obs history used), run_conditional_termination op obs history used,
     no_authority_from_audit_or_recovery, fun previous limit events old input stale =>
@@ -956,13 +1000,23 @@ def demoSettlement (action : Action) (grounds := "waiting for GPG") : Settlement
   let rejected : AuditResult := ⟨.stop, true, false, "Independent work remains", true, some .challenged⟩
   { obs := {
       advocate := fun _ _ => ⟨demoLive, demoLive, .valid candidate⟩
-      auditor := fun _ _ => ⟨demoLive, demoLive, .valid rejected⟩
+      auditor := fun _ _ _ => ⟨demoLive, demoLive, .valid rejected⟩
       lookupRequests := List.replicate 6 true
       afterReviewCurrent := demoLive
       afterCleanupCurrent := demoLive }
     receipt := .confirmed
     eligibleQuestion := none
     verifiedWake := false }
+
+-- A completion label cannot substitute for an Auditor verdict. Ordinary acceptance has no effect.
+def demoMissingVerdict : Cycle :=
+  let input := demoSettlement .unlock
+  let obs := { input.obs with advice := some .taskComplete, auditor := fun _ _ _ =>
+    ⟨demoLive, demoLive, .executionError⟩ }
+  deliver demoInitial (pending demoInitial) { input with obs }
+
+example : demoMissingVerdict.parent = demoInitial.parent ∧ demoMissingVerdict.rejections = 0 ∧
+    demoMissingVerdict.closed = true := by decide
 
 def demoRound (s : Cycle) (action : Action) (grounds := "waiting for GPG") : Cycle :=
   deliver s (pending s) (demoSettlement action grounds)
@@ -999,7 +1053,7 @@ example : let challenged := demoRound demoInitial .unlock
           (demoNext rolledBack).rejections = 1 := by decide
 
 example : let input := demoSettlement .unlock
-          let malformed := { input.obs with auditor := fun _ _ =>
+          let malformed := { input.obs with auditor := fun _ _ _ =>
             ⟨demoLive, demoLive, .valid ⟨.stop, true, false, " ", false, some .challenged⟩⟩ }
           let result := run demoInitial.op malformed [] 0
           (result.review.map fun r => r.attempts.length) = some 3 ∧ result.outcome = some .reviewIncomplete ∧
@@ -1007,13 +1061,13 @@ example : let input := demoSettlement .unlock
 
 example : let input := demoSettlement .unlock
           let revised := demoRound demoInitial .unlock
-          let accepted := { input.obs with auditor := fun _ _ =>
+          let accepted := { input.obs with auditor := fun _ _ _ =>
             ⟨demoLive, demoLive, .valid ⟨.stop, true, false, "Scope verified", false, some .supported⟩⟩ }
           let final := deliver revised (pending revised) { input with obs := accepted }
           final.rejections = 1 ∧ final.parent.locked = false ∧ final.humanOnlyThreeOfThree = none := by decide
 
 example : let input := demoSettlement .unlock
-          let pendingReview := { input.obs with auditor := fun _ _ => ⟨demoLive, demoLive, .waiting⟩ }
+          let pendingReview := { input.obs with auditor := fun _ _ _ => ⟨demoLive, demoLive, .waiting⟩ }
           let stale := { input.obs with afterReviewCurrent := { demoLive with notCancelled := false } }
           (run demoInitial.op pendingReview [] 0).outcome = none ∧
           (run demoInitial.op stale [] 0).outcome = some .cancelled ∧
@@ -1022,7 +1076,7 @@ example : let input := demoSettlement .unlock
 
 example : let challenged := demoRound demoInitial .unlock
           let input := demoSettlement .waitCallback
-          let accepted := { input.obs with auditor := fun _ _ =>
+          let accepted := { input.obs with auditor := fun _ _ _ =>
             ⟨demoLive, demoLive, .valid ⟨.stop, true, false, "Verified wake", false, some .supported⟩⟩ }
           let suspended := deliver challenged (pending challenged) { input with obs := accepted, verifiedWake := true }
           let resumed := nextDecision suspended (demoOperation 1) true
@@ -1181,10 +1235,13 @@ example : (askBatch (observeAskReply (askBatch demoAsk [.questionnaire]).1 .decl
 end UnlockReviewBoundary
 
 -- Inspect standard foundations (propext, Classical.choice, Quot.sound); no project-specific axioms.
+#print axioms UnlockReviewBoundary.advice_grants_nothing
 #print axioms UnlockReviewBoundary.process_is_correct
 
 -- Deterministic computation and stdout illustrate the bounded workflow and net receipt accounting, without filesystem or provider effects.
 def main : IO Unit := do
+  let missing := UnlockReviewBoundary.demoMissingVerdict
+  IO.println s!"TASK_COMPLETE advice with a failed Auditor: effect={repr missing.parent.effect}, rejections={missing.rejections}, units={missing.parent.primaryUsed}"
   let repeated := UnlockReviewBoundary.repeatedWait
   IO.println s!"GPG waits: rejections={repeated.rejections}/3; continuations={repeated.parent.primaryUsed}/10; locked={repeated.parent.locked}; human notice={repr repeated.humanOnlyThreeOfThree}"
   IO.println s!"One sustained dispute: continuations={UnlockReviewBoundary.sustained.parent.primaryUsed}. No rejections: ordinary continuations={UnlockReviewBoundary.ordinaryProgress.parent.primaryUsed}."

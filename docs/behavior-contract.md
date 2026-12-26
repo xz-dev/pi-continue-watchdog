@@ -136,7 +136,11 @@ The outer private operation remains pending through corrections and optional rev
 
 ## Optional AI-unlock review
 
-`unlockReviewEnabled` defaults to `true`. The Advocate must represent an explicit stopping reason before substituting independent work. A valid `continue` bypasses audit. Review initial and revised stops privately, never manual cancellation or aborted work. Do not contact JEV.
+`unlockReviewEnabled` defaults to `true`. The Advocate must represent an explicit stopping reason before substituting independent work. A valid `continue` bypasses audit. Review initial and revised stops privately, never manual cancellation or aborted work.
+
+Only the first eligible stop in a negotiation can request advice from the loaded `pi-llm-as-jev` v2 service. Share only bounded, filtered task instructions and recent main replies. Skip unsafe or incomplete goals. Watchdog makes at most one `judge()` call; backend selection and any provider failover belong to the plugin. Missing, failed, timed-out, dropped, malformed, overflowing or inconclusive advice leaves the prompt unchanged and consumes no review or recovery allowance.
+
+Place a usable label in one `IMPORTANT` sentence after the serialized proposal, immediately before the runtime result-file marker. Ask the Auditor to give it significant weight and decide independently from evidence and user instructions. Never repeat the sentence on corrections or revised stops. Do not inject it into the Advocate or main conversation. It cannot authorize work, cause a rejection or replace a missing Auditor verdict.
 
 Both forks inherit the same effective branch and retain their own history. The Auditor may use at most ten read-only lookups per negotiation. Only host-approved text snapshots are readable. Keep credentials, raw lookup content and private paths out of feedback and notices. The Auditor submits a verdict and a nonempty reason of at most 1000 Unicode code points. Missing evidence is not proof.
 

@@ -1,0 +1,21 @@
+## 1. Bound the optional classification
+
+- [x] 1.1 Build the advisory input from the current trusted goal, restrictions and recent visible replies. Test with and without an available questionnaire. Inspect the outgoing state for size, exclusions, redaction and absence of private reasoning, tool payloads and sibling history. Verify unsafe or incomplete goals skip dispatch.
+- [x] 1.2 Use the loaded v2 service for one choice question. Test valid Jev and non-Jev answers, missing or incompatible services, thrown errors, dropped answers, overflow, unknown labels and abstention. Verify only known actionable classifications produce advice and Watchdog never retries or calls a substitute model.
+- [x] 1.3 Bound the wait and forward cancellation. Use a delayed fake service to verify that timeout resumes ordinary review, takeover cancels it and late answers cannot start review or affect a newer negotiation.
+
+## 2. Present advice only to the Auditor
+
+- [x] 2.1 Request advice at the first eligible stop in `src/private-audit.ts`. Test the actual child prompt order: instructions, complete serialized proposal, one `IMPORTANT` sentence giving the classification significant weight while preserving independent judgment, then only the result-file marker. Compare the no-advice prompt byte for byte with the original for the same file path.
+- [x] 2.2 Exercise format correction and a revised stop in the same sessions. Assert one service call per negotiation, no repeated advisory, no injection into the Advocate or main transcript, and zero discovery for bypassed decisions. Verify contradictory labels cannot override Auditor verdicts, host permissions, ask-only checks or rejection accounting.
+
+## 3. Verify the integration and document its limits
+
+- [x] 3.1 Update the registry spies in runtime, replay and packed tests to distinguish discovery, classification and review. Compare the pre-change control with absent, failed and available service cases using the same pending-CI, actionable-query and joint-release inputs. Verify actual wakes, queries and withheld actions, not agreement with the classifier.
+- [x] 3.2 Update `README.md` and the affected behavior and architecture docs. Verify they distinguish one Watchdog request from plugin-managed backend attempts and describe the data shared. Keep the affected review boundary model consistent and run `lean` and `lean --run` on any updated model to verify that advice alone grants no authority.
+  - Lean 4.37.1 checked and ran `docs/programming-thinking/unlock-review-boundary.idea.lean`. `process_is_correct` includes first-prompt-only advice and unchanged host delivery when the Auditor observations are unchanged. With `TASK_COMPLETE` and a failed Auditor, the example produced no effect, rejection or primary charge. Both checked theorems use only `propext`, `Classical.choice` and `Quot.sound`.
+  - A fresh foreground reader independently reconstructed the model's scope. The parent compared both recorded reads with the checked file byte for byte (SHA-256 `ba246285ea304bee83a189b848c2f344b56dab4dee3767f531d5b48778b4c4c5`). This verifies the model, not live model behavior or TypeScript refinement.
+- [x] 3.3 Run `npm run check`, the targeted packed private-audit cases and `openspec validate add-advisory-stop-classification --strict`. Record results and any untested provider behavior separately from the controlled prompt-order checks.
+  - `npm run check` passed lint, type checking, 787 tests (0 skipped) and build. Strict OpenSpec validation and `git diff --check` passed. Six packed cases passed: absent, failed and available advice, ask-only follow-up and two 502 recovery controls.
+  - The pre-advice control also ran against `4c694bd`. The four controlled replay arms each observed one matching CI wake, one admitted status query in the actionable case and no reserved release action. Scripted outcomes test routing and authority, not model quality.
+  - A local `pi-llm-as-jev` v2 service (`1c7f70f`) with a stub registry handled Jev and Clef, one classification each. Child prompts and the packed mock provider verified placement. No live provider, provider-side retry counts, reduction in premature stops or full E2E matrix was tested.

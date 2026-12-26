@@ -53,10 +53,14 @@ An automatic wake requires a current matching host registration. A tool handle, 
 
 ### Unlock review
 
-Review is on by default (`unlockReviewEnabled: true`). The Advocate first represents an explicit stop and its grounds. The Auditor assesses each proposed `unlock`, including revised stops and callbacks. An authorized `continue` goes directly through normal publication. No JEV installation, lookup or fallback is involved.
+Review is on by default (`unlockReviewEnabled: true`). The Advocate first represents an explicit stop and its grounds. The Auditor assesses each proposed `unlock`, including revised stops and callbacks. An authorized `continue` goes directly through normal publication.
+
+If `pi-llm-as-jev` v2 is already loaded, Watchdog asks for one opinion before the first audit in a negotiation. The plugin's provider can receive filtered user instructions and up to ten recent main replies, not private fork exchanges or tool results. The Auditor sees a usable classification as an **IMPORTANT** final note and still decides independently. Without the plugin, or if advice fails or takes more than five seconds, review proceeds without the note.
+
+Watchdog does not retry classification or call a substitute LLM. The plugin can make additional provider attempts in automatic modes. Its `classifier` mode allows native classifiers other than Jev without switching to a chat LLM.
 
 - **Evidence:** the Auditor inherits effective main context and can make up to ten read-only helper calls per negotiation. Only host-supplied snapshots are available, not arbitrary files. A trusted project can provide filtered task lines from an explicitly referenced `openspec/changes/<name>/tasks.md`.
-- **Cost:** both roles use the selected model. The private role declaration can change the provider's system prefix and reduce cache reuse. Set `unlockReviewEnabled: false` to skip the second fork.
+- **Cost:** both roles use the selected model. The private role declaration can change the provider's system prefix and reduce cache reuse. Set `unlockReviewEnabled: false` to skip both the Auditor and classification.
 - **Objections:** the first two rejections in a genuine user-message cycle return specific feedback to the Advocate. It can defend the stop or propose its own next step. Concessions, different disputes, progress, callback wakes and delivery rollback do not reset the count. A new genuine user message starts at zero.
 - **Third rejection:** automatic work stops immediately. The lock is released and one human-only 3/3 notice shows the last disagreement. This is not task completion. Resume with a new user message.
 - **Other outcomes:** the host verifies permissions, question eligibility and callback registration. Incomplete review is not approval or rejection. Existing bounded recovery applies only where permitted. Manual intervention or stale ownership cancels both children. History does not resume work.
