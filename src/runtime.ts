@@ -144,6 +144,7 @@ import {
 	emitSemanticHook,
 	type UserReadyValues,
 } from "./semantic-hook.js";
+import { advisoryInput } from "./stop-advice.js";
 import {
 	buildUnlockReviewProjection,
 	HUMAN_QUESTIONNAIRE_TOOL,
@@ -2388,13 +2389,15 @@ export function createDecisionRuntime(
 						reason: decision.reason,
 						callback: isWaitCallbackReasonType(decision.matchedReasonType),
 					};
+		const projectReview = () =>
+			buildUnlockReviewProjection(
+				ctx.sessionManager.buildContextEntries(),
+				(entry) => isTrustedTaskInput(ctx.sessionManager, entry),
+			);
 		let macro: UnlockReviewProjection | undefined;
 		if (questionnaireAvailable()) {
 			try {
-				macro = buildUnlockReviewProjection(
-					ctx.sessionManager.buildContextEntries(),
-					(entry) => isTrustedTaskInput(ctx.sessionManager, entry),
-				);
+				macro = projectReview();
 			} catch {
 				/* Missing evidence cannot establish an ask-only handoff. */
 			}
@@ -2653,6 +2656,8 @@ export function createDecisionRuntime(
 				audit: privateAudit
 					? {
 							priorRejections,
+							advisoryInput: () =>
+								advisoryInput(macro ?? projectReview(), evidence.inputs),
 							evidence: () =>
 								taskEvidence(ctx.cwd, latestInput, ctx.isProjectTrusted()),
 							canAsk: questionnaireAvailable(),

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { createDecisionPromptMessage } from "../src/context-fold.js";
+import { advisoryInput } from "../src/stop-advice.js";
 import {
 	buildUnlockReviewProjection,
 	scopedUsage,
@@ -120,6 +121,13 @@ test("ask eligibility excludes sibling, hidden and owned turns before windowing"
 	assert.deepEqual(projection.stopReview.loops, [
 		{ entryId: chosen, text: "visible active branch reply" },
 	]);
+	assert.deepEqual(
+		advisoryInput(projection, [{ id: root, text: "Keep the test read-only." }]),
+		{
+			goal: ["Keep the test read-only."],
+			replies: ["visible active branch reply"],
+		},
+	);
 	assert.doesNotMatch(JSON.stringify(projection), /SENTINEL/);
 });
 
@@ -154,11 +162,45 @@ test("unsupported trusted user content blocks ask eligibility without retaining 
 	assert.deepEqual(projection.gaps, [
 		{ entryId, reason: "unsupported-content" },
 	]);
+	assert.equal(
+		advisoryInput(projection, [{ id: entryId, text: "Look at this image." }]),
+		undefined,
+	);
 	assert.doesNotMatch(JSON.stringify(projection), /IMAGE_SENTINEL/);
 	assert.deepEqual(
 		buildUnlockReviewProjection(manager.buildContextEntries(), () => false)
 			.gaps,
 		[],
+	);
+});
+
+test("advice never exports an unsafe, partial or oversized goal", () => {
+	for (const text of [
+		"",
+		"Check with api_key=secret",
+		"git clone https://alice:password@host",
+		"x".repeat(8000),
+	]) {
+		const manager = SessionManager.inMemory();
+		const id = user(manager, text);
+		const view = buildUnlockReviewProjection(
+			manager.buildContextEntries(),
+			() => true,
+		);
+		assert.equal(advisoryInput(view, [{ id, text }]), undefined);
+	}
+	const manager = SessionManager.inMemory();
+	const id = user(manager, "Continue the check.");
+	const view = buildUnlockReviewProjection(
+		manager.buildContextEntries(),
+		() => true,
+	);
+	assert.equal(
+		advisoryInput(view, [
+			{ id: "discarded", text: "No writes." },
+			{ id, text: "Continue the check." },
+		]),
+		undefined,
 	);
 });
 

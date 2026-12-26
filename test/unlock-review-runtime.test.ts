@@ -32,6 +32,7 @@ import {
 	type PrivateDriver,
 	settlePrivateDecision,
 } from "./fixtures/private-decision-driver.js";
+import { classified, spyOnAdvice } from "./fixtures/stop-advice.js";
 
 interface TimerRecord {
 	callback: () => void;
@@ -145,6 +146,7 @@ afterEach(async () => {
 function createHarness(options?: {
 	readonly config?: Partial<ContinueWatchdogConfig>;
 	readonly questionnaireAvailable?: boolean;
+	readonly goal?: string;
 	readonly processDomain?: ProcessDomainCoordinator;
 	readonly hooks?: HarnessHooks;
 }): Harness {
@@ -190,7 +192,9 @@ function createHarness(options?: {
 								text: "Verify https://github.com/example/owned/actions/runs/141 after it completes.",
 							},
 						]
-					: [],
+					: options?.goal
+						? [{ type: "text", text: options.goal }]
+						: [],
 				timestamp: 0,
 			},
 		},
@@ -491,6 +495,142 @@ async function openReconsideration(harness: Harness, reasonType = "JOB_DONE") {
 	return inquiry;
 }
 
+for (const questionnaireAvailable of [false, true]) {
+	test(`advisory input excludes private and unsafe data (questionnaire: ${questionnaireAvailable})`, async (t) => {
+		let state: unknown;
+		const counts = spyOnAdvice(t, (request) => {
+			state = request.state;
+			return classified("WORK_REMAINS");
+		});
+		const h = createHarness({
+			questionnaireAvailable,
+			goal: "Check CI. Do not publish.",
+		});
+		h.branch.push(
+			{
+				id: "hidden-id",
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [
+						{ type: "thinking", thinking: "hidden deliberation" },
+						{
+							type: "toolCall",
+							name: "bash",
+							arguments: { command: "private command" },
+						},
+						{ type: "text", text: "The build passed." },
+					],
+				},
+			},
+			{
+				id: "secret",
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: "token=forbidden" }],
+				},
+			},
+		);
+		await h.openDecision();
+		await h.settle(h.answer("CI is pending.", "WAIT_USER"));
+		assert.deepEqual(counts, { lookups: 1, calls: 1 });
+		assert.deepEqual(state, {
+			goal: ["Check CI. Do not publish."],
+			replies: ["The build passed.", "[redacted]"],
+		});
+		const [marker, advisory, proposal] = latestPrivatePrompt(h)
+			.trimEnd()
+			.split("\n")
+			.filter(Boolean)
+			.reverse();
+		assert.equal(JSON.parse(proposal).reason, "CI is pending.");
+		assert.match(
+			advisory,
+			/^IMPORTANT: .*significant weight.*WORK_REMAINS.*own verdict/,
+		);
+		assert.equal(
+			marker,
+			`<private_inquiry_result_file>${JSON.stringify(h.driver.forkInputs[1].resultFile)}</private_inquiry_result_file>`,
+		);
+		await h.unlock();
+	});
+}
+
+test("absent, failed, unsafe and timed out advice leave the ordinary Auditor prompt intact", async (t) => {
+	let original: string | undefined;
+	for (const mode of ["absent", "failure", "unsafe", "timeout"]) {
+		await t.test(mode, async (sub) => {
+			const h = createHarness({
+				goal: mode === "unsafe" ? "token=secret" : "Check the build.",
+			});
+			await h.openDecision();
+			const deadline = new AbortController();
+			if (mode === "timeout")
+				sub.mock.method(AbortSignal, "timeout", () => deadline.signal);
+			const counts = spyOnAdvice(
+				sub,
+				mode === "absent"
+					? undefined
+					: () => {
+							if (mode === "timeout") {
+								queueMicrotask(() => deadline.abort());
+								return new Promise(() => {});
+							}
+							throw new Error("private provider failure");
+						},
+			);
+			await h.settle(h.answer());
+			assert.equal(
+				counts.calls,
+				mode === "failure" || mode === "timeout" ? 1 : 0,
+			);
+			const prompt = latestPrivatePrompt(h).replace(
+				JSON.stringify(h.driver.forkInputs[1].resultFile),
+				'"same-path"',
+			);
+			assert.doesNotMatch(prompt, /IMPORTANT|classifier|provider failure/);
+			original ??= prompt;
+			assert.equal(prompt, original);
+			await h.settle(auditorReply("accept"));
+			assert.equal(h.controller.snapshot.attempt, 0);
+		});
+	}
+});
+
+test("takeover while awaiting advice prevents late review and leaves the next audit independent", {
+	timeout: 3000,
+}, async (t) => {
+	let resolve!: (result: unknown) => void;
+	const delayed = new Promise<unknown>((done) => {
+		resolve = done;
+	});
+	let start!: (signal: AbortSignal) => void;
+	const started = new Promise<AbortSignal>((done) => {
+		start = done;
+	});
+	const counts = spyOnAdvice(t, (_, { signal }) => {
+		start(signal);
+		return counts.calls === 1 ? delayed : classified("WAIT_REQUIRED");
+	});
+	const h = createHarness({ goal: "Check CI." });
+	await h.openDecision();
+	h.driver.respond(h.answer());
+	const signal = await started;
+	await h.unlock();
+	await settlePrivateDecision(h.driver);
+	assert.equal(signal.aborted, true);
+	const next = createHarness({ goal: "Wait for approval." });
+	await next.openDecision();
+	resolve(classified("TASK_COMPLETE"));
+	await next.settle(next.answer());
+	assert.equal(h.driver.children.length, 1);
+	assert.equal(h.controller.snapshot.attempt, 0);
+	assert.match(latestPrivatePrompt(next), /IMPORTANT: .*WAIT_REQUIRED/);
+	assert.doesNotMatch(latestPrivatePrompt(next), /TASK_COMPLETE/);
+	await next.unlock();
+});
+
 const ENABLED = { unlockReviewEnabled: true };
 const DISABLED = { unlockReviewEnabled: false };
 
@@ -543,63 +683,67 @@ for (const mode of [
 	"disabled",
 	"incomplete",
 ] as const) {
-	test(`private audit handoff: ${mode}`, async () => {
-		const lookups = await withDiscoverySpy(async () => {
-			const h = createHarness({
-				config:
-					mode === "callback"
-						? CALLBACK_ENABLED
-						: mode === "disabled"
-							? DISABLED
-							: ENABLED,
+	test(`private audit handoff: ${mode}`, async (t) => {
+		const counts = spyOnAdvice(t);
+		t.after(() => {
+			assert.deepEqual(counts, {
+				lookups: mode === "disabled" ? 0 : 1,
+				calls: 0,
 			});
-			await h.openDecision();
-			await h.settle(h.answer("Waiting for GPG.", "WAIT_USER"));
-			if (mode === "disabled") {
-				assert.equal(h.driver.children.length, 1);
-				assert.equal(h.controller.snapshot.locked, false);
-				return;
-			}
-			if (mode === "incomplete") {
-				await h.settle(auditorReply("insufficient_evidence"));
-				assert.doesNotMatch(JSON.stringify(h.entries), /"kind":"unresolved"/);
-				const result = await h.driver.current?.result;
-				assert.equal(
-					result?.kind === "decision-failed" && result.reviewFailure,
-					"incomplete",
-				);
-				return;
-			}
-			await h.settle(auditorReply("reject"));
-			if (mode === "concede") {
-				await h.settle(
-					h.answer("Update Shell lockfile only.", "WORK_REMAINS", "continue"),
-				);
-				assert.equal(h.sent.length, 1);
-				assert.match(JSON.stringify(h.sent), /Update Shell lockfile only/);
-				assert.doesNotMatch(
-					JSON.stringify(h.sent),
-					/proposed task is independent/,
-				);
-			} else {
-				await h.settle(
-					h.answer(
-						"Rechecked the prerequisite.",
-						mode === "callback" ? "WAIT_CALLBACK" : "WAIT_USER",
-					),
-				);
-				await h.settle(auditorReply("accept"));
-				assert.equal(h.triggeredTurns, 0, JSON.stringify(h.sent));
-				assert.equal(
-					h.controller.snapshot.callbackSuspended,
-					mode === "callback",
-				);
-			}
-			assert.equal(h.controller.snapshot.attempt, mode === "defend" ? 0 : 1);
-			assert.equal(h.driver.children.length, 2);
-			assert.ok(h.driver.children.every((child) => child.disposed));
 		});
-		assert.equal(lookups, 0);
+		const h = createHarness({
+			config:
+				mode === "callback"
+					? CALLBACK_ENABLED
+					: mode === "disabled"
+						? DISABLED
+						: ENABLED,
+		});
+		await h.openDecision();
+		await h.settle(h.answer("Waiting for GPG.", "WAIT_USER"));
+		if (mode === "disabled") {
+			assert.equal(h.driver.children.length, 1);
+			assert.equal(h.controller.snapshot.locked, false);
+			return;
+		}
+		if (mode === "incomplete") {
+			await h.settle(auditorReply("insufficient_evidence"));
+			assert.doesNotMatch(JSON.stringify(h.entries), /"kind":"unresolved"/);
+			const result = await h.driver.current?.result;
+			assert.equal(
+				result?.kind === "decision-failed" && result.reviewFailure,
+				"incomplete",
+			);
+			return;
+		}
+		await h.settle(auditorReply("reject"));
+		if (mode === "concede") {
+			await h.settle(
+				h.answer("Update Shell lockfile only.", "WORK_REMAINS", "continue"),
+			);
+			assert.equal(h.sent.length, 1);
+			assert.match(JSON.stringify(h.sent), /Update Shell lockfile only/);
+			assert.doesNotMatch(
+				JSON.stringify(h.sent),
+				/proposed task is independent/,
+			);
+		} else {
+			await h.settle(
+				h.answer(
+					"Rechecked the prerequisite.",
+					mode === "callback" ? "WAIT_CALLBACK" : "WAIT_USER",
+				),
+			);
+			await h.settle(auditorReply("accept"));
+			assert.equal(h.triggeredTurns, 0, JSON.stringify(h.sent));
+			assert.equal(
+				h.controller.snapshot.callbackSuspended,
+				mode === "callback",
+			);
+		}
+		assert.equal(h.controller.snapshot.attempt, mode === "defend" ? 0 : 1);
+		assert.equal(h.driver.children.length, 2);
+		assert.ok(h.driver.children.every((child) => child.disposed));
 	});
 }
 
@@ -660,7 +804,8 @@ for (const phase of ["review", "reply"] as const) {
 	}
 }
 
-test("an explicit user hold bypasses audit and overrides a proposed stop", async () => {
+test("an explicit user hold bypasses audit and overrides a proposed stop", async (t) => {
+	const counts = spyOnAdvice(t);
 	const h = createHarness();
 	h.branch.push({
 		id: "hold",
@@ -675,6 +820,7 @@ test("an explicit user hold bypasses audit and overrides a proposed stop", async
 	await h.settle(h.answer());
 	assert.equal(h.driver.children.length, 1);
 	assert.equal(h.controller.snapshot.locked, false);
+	assert.equal(counts.lookups, 0);
 	assert.equal(h.triggeredTurns, 0);
 	assert.match(
 		JSON.stringify(
@@ -684,21 +830,25 @@ test("an explicit user hold bypasses audit and overrides a proposed stop", async
 	);
 });
 
-test("continue candidates never start an Auditor", async () => {
+test("continue candidates never start an Auditor", async (t) => {
+	const counts = spyOnAdvice(t);
 	const harness = createHarness({ config: ENABLED });
 	await harness.openDecision();
 	await harness.settle(harness.answer("work", "WORK_REMAINS", "continue"));
+	assert.equal(counts.lookups, 0);
 	assert.equal(harness.driver.children.length, 1);
 	assert.equal(harness.controller.snapshot.attempt, 1);
 });
 
-test("manual unlock cancels only the Advocate before audit", async () => {
+test("manual unlock cancels only the Advocate before audit", async (t) => {
+	const counts = spyOnAdvice(t);
 	const harness = createHarness({ config: ENABLED });
 	await harness.openDecision();
 	const child = harness.driver.children[0];
 	assert.ok(child);
 	await harness.unlock();
 	await settlePrivateDecision(harness.driver);
+	assert.equal(counts.lookups, 0);
 	assert.equal(child.aborted, true);
 	assert.equal(child.disposed, true);
 	assert.equal(harness.parentAborts, 0);
@@ -707,28 +857,8 @@ test("manual unlock cancels only the Advocate before audit", async () => {
 	assert.equal(harness.triggeredTurns, 0);
 });
 
-// A private review must not even look up the retired registry.
-function withDiscoverySpy(run: () => Promise<void>): Promise<number> {
-	const key = Symbol.for("pi-llm-as-jev:service");
-	const registry = globalThis as Record<symbol, unknown>;
-	const previous = Object.getOwnPropertyDescriptor(registry, key);
-	let lookups = 0;
-	Object.defineProperty(registry, key, {
-		configurable: true,
-		get() {
-			lookups += 1;
-			return undefined;
-		},
-	});
-	return run()
-		.then(() => lookups)
-		.finally(() => {
-			if (previous === undefined) delete registry[key];
-			else Object.defineProperty(registry, key, previous);
-		});
-}
-
-test("invalid, aborted and terminal-error Advocate responses never start an Auditor", async () => {
+test("invalid, aborted and terminal-error Advocate responses never start an Auditor", async (t) => {
+	const counts = spyOnAdvice(t);
 	const cases: Array<[string, DriverReply | undefined]> = [
 		["invalid", undefined],
 		[
@@ -748,6 +878,7 @@ test("invalid, aborted and terminal-error Advocate responses never start an Audi
 		const harness = createHarness();
 		await harness.openDecision();
 		await harness.settle(message ?? harness.answerInvalid());
+		assert.equal(counts.lookups, 0, label);
 		assert.equal(harness.driver.children.length, 1, label);
 		assert.equal(
 			harness.entries.filter((e) => e.type === UNLOCK_REVIEW_ENTRY_TYPE).length,
@@ -1869,9 +2000,11 @@ for (const cancel of [
 	});
 }
 
-test("ask-only verdict requires visible trusted scope without missing user media", async () => {
+test("ask-only verdict requires visible trusted scope without missing user media", async (t) => {
+	const counts = spyOnAdvice(t, () => classified("WAIT_REQUIRED"));
 	for (const hasImage of [false, true]) {
 		const h = createHarness({ questionnaireAvailable: true });
+		h.branch.length = 0;
 		h.branch.push(
 			{
 				id: "scope",
@@ -1905,6 +2038,8 @@ test("ask-only verdict requires visible trusted scope without missing user media
 		);
 		await h.openDecision();
 		await h.settle(h.answer("Waiting for shipping approval.", "WAIT_USER"));
+		assert.equal(latestPrivatePrompt(h).includes("IMPORTANT:"), !hasImage);
+		assert.equal(counts.calls, 1);
 		await h.settle(auditorReply("ask_only"));
 		assert.equal(h.triggeredTurns, hasImage ? 0 : 1);
 		assert.equal(h.controller.snapshot.attempt, hasImage ? 0 : 1);
@@ -1912,10 +2047,16 @@ test("ask-only verdict requires visible trusted scope without missing user media
 	}
 });
 
-test("review history associates both roles and scopes usage to the terminal Auditor response", async () => {
-	const h = createHarness();
+test("review history associates both roles and scopes usage to the terminal Auditor response", async (t) => {
+	const counts = spyOnAdvice(t, () => classified("TASK_COMPLETE"));
+	const h = createHarness({
+		goal: "Verify the build locally. Do not publish.",
+	});
 	await h.openDecision();
 	await h.settle(h.answer());
+	assert.match(latestPrivatePrompt(h), /IMPORTANT: .*TASK_COMPLETE/);
+	await h.settle(h.answerInvalid());
+	assert.match(latestPrivatePrompt(h), /Correct the audit submission/);
 	const [advocate, auditor] = h.driver.children;
 	assert.ok(advocate && auditor);
 	auditor.emit({
@@ -1925,6 +2066,17 @@ test("review history associates both roles and scopes usage to the terminal Audi
 	await h.settle(auditorReply("reject"));
 	await h.settle(h.answer("Rechecked the independent step."));
 	await h.settle(auditorReply("accept"));
+	assert.deepEqual(counts, { lookups: 1, calls: 1 });
+	assert.equal(auditor.prompts.length, 3);
+	assert.doesNotMatch(
+		JSON.stringify([
+			auditor.prompts.slice(1),
+			advocate.prompts,
+			h.sent,
+			h.entries,
+		]),
+		/IMPORTANT: Give significant weight|TASK_COMPLETE/,
+	);
 	const records = h.entries
 		.filter((e) => e.type === UNLOCK_REVIEW_ENTRY_TYPE)
 		.map((e) => e.data as Record<string, unknown>);

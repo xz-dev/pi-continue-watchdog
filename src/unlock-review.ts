@@ -18,7 +18,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Only local questionnaire eligibility needs this bounded view. The Auditor inherits the branch. */
+/** Local projection for questionnaire eligibility and filtered stop advice. */
 export function buildUnlockReviewProjection(
 	contextEntries: readonly SessionEntry[],
 	trustedUser: (entry: SessionEntry) => boolean,

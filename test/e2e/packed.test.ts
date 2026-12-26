@@ -29,6 +29,8 @@ import {
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
 
+import { classified, spyOnAdvice } from "../fixtures/stop-advice.js";
+
 const execFileAsync = promisify(execFile);
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const continuePrompt = "Continue until user assistance is required.";
@@ -1729,34 +1731,8 @@ export default function (pi) {
 	}
 });
 
-function spyOnJevRegistry(t: TestContext, present: boolean): void {
-	const key = Symbol.for("pi-llm-as-jev:service");
-	const original = Object.getOwnPropertyDescriptor(globalThis, key);
-	let lookups = 0;
-	let calls = 0;
-	const service = {
-		version: 2,
-		async judge() {
-			calls++;
-			throw new Error("Unexpected JEV fallback");
-		},
-	};
-	Object.defineProperty(globalThis, key, {
-		configurable: true,
-		get() {
-			lookups++;
-			return present ? service : undefined;
-		},
-	});
-	t.after(() => {
-		if (original === undefined) Reflect.deleteProperty(globalThis, key);
-		else Object.defineProperty(globalThis, key, original);
-		assert.deepEqual({ lookups, calls }, { lookups: 0, calls: 0 });
-	});
-}
-
-for (const present of [false, true]) {
-	test(`packed private audit reconsiders and reviews the revised stop ${present ? "with" : "without"} JEV`, {
+for (const availability of ["absent", "failed", "available"]) {
+	test(`packed private audit reconsiders and reviews the revised stop (JEV ${availability})`, {
 		timeout: 180_000,
 	}, async (t) => {
 		const fixture = await makePackedFixture(t, {
@@ -1764,7 +1740,15 @@ for (const present of [false, true]) {
 			// Omit the fixture's opt-out to exercise the shipped default.
 			watchdogConfig: { unlockReviewEnabled: undefined },
 		});
-		spyOnJevRegistry(t, present);
+		const counts = spyOnAdvice(
+			t,
+			availability === "absent"
+				? undefined
+				: () => {
+						if (availability === "failed") throw new Error("Offline");
+						return classified("WORK_REMAINS", "native/clef");
+					},
+		);
 		const initial = "Signing is blocked by device authentication.";
 		const objection =
 			"Device authentication blocks signing but not local preparation.";
@@ -1799,6 +1783,23 @@ for (const present of [false, true]) {
 			assert.deepEqual(session.getActiveToolNames().sort(), mainTools);
 			assert.ok(isDecisionRequest(proposal) && isDecisionRequest(reply));
 			assert.ok(requestPromptText(audit).includes(initial));
+			assert.deepEqual(counts, {
+				lookups: 1,
+				calls: availability === "absent" ? 0 : 1,
+			});
+			const hint = /IMPORTANT: Give significant weight[^\n]*WORK_REMAINS/;
+			assert.equal(
+				hint.test(requestPromptText(audit)),
+				availability === "available",
+			);
+			if (availability === "available") {
+				assert.match(
+					requestPromptText(audit),
+					/authentication\."[^\n]*\}\s+IMPORTANT: [^\n]+\s+<private_inquiry_result_file>/,
+				);
+			}
+			for (const request of [main, proposal, reply])
+				assert.doesNotMatch(requestPromptText(request), hint);
 			assert.ok(requestPromptText(reply).includes(objection));
 			assert.ok(requestPromptText(secondAudit).includes(revised));
 			// Each second round retains only that child's first result write.
@@ -3586,7 +3587,10 @@ for (const tracked of [false, true])
 				? [{ kind: "text", text: "Checked the outstanding report." } as const]
 				: []),
 		]);
-		spyOnJevRegistry(t, true);
+		const counts = spyOnAdvice(t, () => classified("WORK_REMAINS"));
+		t.after(() => {
+			assert.deepEqual(counts, { lookups: 0, calls: 0 });
+		});
 		const sm = SessionManager.create(
 			fixture.cwd,
 			join(fixture.root, "retry-sessions"),

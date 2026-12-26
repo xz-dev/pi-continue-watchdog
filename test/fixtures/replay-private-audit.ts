@@ -179,6 +179,7 @@ export default function replay(pi: ExtensionAPI) {
 					JSON.stringify({
 						name,
 						lookups,
+						adviceService: "absent",
 						calls,
 						state: controller.snapshot,
 						proposals: proposals.map((p) => p?.reasonType),
@@ -187,7 +188,11 @@ export default function replay(pi: ExtensionAPI) {
 						),
 					}),
 				);
-				assert.equal(lookups, 0);
+				assert.equal(
+					lookups,
+					reviews.filter((e) => (e.data as { round: number }).round === 1)
+						.length,
+				);
 				assert.ok(reviews.length > 0);
 				if (name === "verification") {
 					assert.deepEqual(calls, [42]);

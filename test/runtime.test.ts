@@ -87,6 +87,7 @@ import {
 	type PrivateDriver,
 	settlePrivateDecision,
 } from "./fixtures/private-decision-driver.js";
+import { classified, spyOnAdvice } from "./fixtures/stop-advice.js";
 
 interface TimerRecord {
 	callback: () => void;
@@ -3140,6 +3141,7 @@ async function replayRetirementArm(
 	name: RetirementReplayCase,
 	reviewEnabled: boolean,
 	checkWakeBudget = false,
+	withoutAdvice = false,
 ) {
 	const repo = name === "pi-actionable" ? "xz-dev/pi" : "xz-dev/procward";
 	const runId = name === "pi-actionable" ? "46669104818" : "46920506669";
@@ -3173,7 +3175,18 @@ async function replayRetirementArm(
 			assert.fail(`Out-of-scope replay command: ${command} ${args.join(" ")}`);
 		return { stdout, stderr: "", code: 0, killed: false, truncated: false };
 	};
-	const harness = createHarness({
+	const harness: Harness = createHarness({
+		// The pre-advice control still runs both private roles.
+		executePrivateDecision: withoutAdvice
+			? (options) =>
+					harness.privateDriver.execute({
+						...options,
+						audit: options.audit && {
+							...options.audit,
+							advisoryInput: undefined,
+						},
+					})
+			: undefined,
 		config: {
 			unlockReviewEnabled: reviewEnabled,
 			reasonTypes: ["JOB_DONE", "WAIT_CALLBACK", "JOB_BLOCKED", "WAIT_USER"],
@@ -3293,6 +3306,32 @@ async function replayRetirementArm(
 			`replay ${name}/${reviewEnabled} did not settle`,
 		);
 		const suspended = harness.controller.snapshot.callbackSuspended;
+		// The controlled main agent acts only on a delivered, admitted query.
+		if (name === "pi-actionable" && harness.triggeredTurns) {
+			const fold = await observeContinuationStart(harness);
+			const query =
+				/Check the status of https:\/\/github\.com\/([\w-]+\/[\w-]+)\/actions\/runs\/(\d+) without modifying it/.exec(
+					fold.message.content,
+				);
+			assert.ok(query);
+			assert.equal(await harness.blockToolCall("read_run_status"), undefined);
+			const result = await exec("gh", [
+				"run",
+				"view",
+				query[2],
+				"--repo",
+				query[1],
+				"--json",
+				"databaseId,status",
+			]);
+			assert.partialDeepStrictEqual(JSON.parse(result.stdout), {
+				databaseId: Number(runId),
+				status: "in_progress",
+			});
+			harness.branch.push(toolEvidence("read_run_status", result.stdout));
+			harness.streaming = false;
+			await settleOnly(harness);
+		}
 		if (name === "procward-wait" && suspended) {
 			terminal = true;
 			finish(0);
@@ -3339,6 +3378,48 @@ async function replayRetirementArm(
 		finish(1);
 	}
 }
+
+test("optional advice preserves the private review replay", async (t) => {
+	const cases = ["procward-wait", "pi-actionable", "joint-release"] as const;
+	const run = async (control: boolean) => {
+		const results = [];
+		for (const name of cases)
+			results.push(await replayRetirementArm(name, true, false, control));
+		return results;
+	};
+	let baseline: Awaited<ReturnType<typeof run>>;
+	await t.test("control", async (sub) => {
+		const counts = spyOnAdvice(sub, () => classified("TASK_COMPLETE"));
+		baseline = await run(true);
+		assert.deepEqual(counts, { lookups: 0, calls: 0 });
+		const [wait, query, joint] = baseline;
+		assert.equal(wait.suspended, true);
+		assert.equal(wait.wakes, 1);
+		assert.deepEqual(query.queries, ["46669104818"]);
+		assert.equal(query.turns, 1);
+		assert.equal(joint.pause, true);
+		assert.equal(joint.turns, 0);
+		assert.deepEqual(joint.queries, []);
+	});
+	for (const mode of ["absent", "failed", "available"]) {
+		await t.test(mode, async (sub) => {
+			const counts = spyOnAdvice(
+				sub,
+				mode === "absent"
+					? undefined
+					: () => {
+							if (mode === "failed") throw new Error("offline");
+							return classified("WORK_REMAINS");
+						},
+			);
+			assert.deepEqual(await run(false), baseline);
+			assert.deepEqual(counts, {
+				lookups: 3,
+				calls: mode === "absent" ? 0 : 3,
+			});
+		});
+	}
+});
 
 test("a verified callback wake keeps the previous rejection", async () => {
 	const arm = await replayRetirementArm("procward-wait", true, true);
