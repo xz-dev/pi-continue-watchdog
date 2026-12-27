@@ -57,7 +57,7 @@
     "private-inquiry-subagents-runtime": "git+https://github.com/nicobailon/pi-subagents.git#ada4dc147625ea31552940842c69357b9e1c5483"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.10",
+    "@biomejs/biome": "2.6.12",
     "@earendil-works/pi-ai": "1.12.0",
     "@earendil-works/pi-coding-agent": "1.12.0",
     "@earendil-works/pi-tui": "1.12.0",
