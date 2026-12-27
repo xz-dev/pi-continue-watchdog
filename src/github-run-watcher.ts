@@ -513,6 +513,13 @@ export async function watchGitHubRun(
 						"The GitHub Actions watcher stopped before a verified conclusion.",
 					);
 				const after = await inspectRun(pi, run, cwd, signal);
+				if (
+					after?.kind === "terminal" &&
+					after.headSha.toLowerCase() !== before.headSha.toLowerCase()
+				)
+					return unavailable(
+						"The watched GitHub Actions revision changed before completion.",
+					);
 				return after?.kind === "terminal" || after?.kind === "unavailable"
 					? after
 					: unavailable(

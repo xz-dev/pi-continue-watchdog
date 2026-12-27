@@ -396,8 +396,7 @@ test("one private response completes its file write without a follow-up response
 						name: "write",
 						arguments: {
 							path: resultFile,
-							content:
-								'{"action":"unlock","reason_type":"JOB_DONE","reason_content":"Delivered."}',
+							content: '{"action":"DONE","reason_content":"Delivered."}',
 						},
 					},
 				]
@@ -409,7 +408,7 @@ test("one private response completes its file write without a follow-up response
 	await child.prompt("Write the decision to the designated result file.");
 	assert.equal(
 		JSON.parse(await readFile(fixture.resultFile, "utf8")).action,
-		"unlock",
+		"DONE",
 	);
 	assert.equal(
 		fixture.requests.length,
@@ -436,7 +435,7 @@ test("validation feedback starts the next single response in the same private ch
 							content:
 								request === 1
 									? '{"reason_type":"JOB_DONE","reason_content":"Missing action."}'
-									: '{"action":"unlock","reason_type":"JOB_DONE","reason_content":"Corrected."}',
+									: '{"action":"DONE","reason_content":"Corrected."}',
 						},
 					},
 				]
@@ -459,7 +458,7 @@ test("validation feedback starts the next single response in the same private ch
 	assert.deepEqual(initialFiles, ["{}", "{}"]);
 	assert.equal(
 		JSON.parse(await readFile(fixture.resultFile, "utf8")).action,
-		"unlock",
+		"DONE",
 	);
 	assert.match(
 		JSON.stringify(fixture.requests[1]),
@@ -476,8 +475,8 @@ test("private negotiation holds both roles through three rejections and separate
 		const audit = ![1, 5, 7].includes(request);
 		const payload = !audit
 			? {
-					action: "unlock",
-					reason_type: "WAIT_USER",
+					action: "BLOCKED",
+					blocker: "user",
 					reason_content: `Signing blocked ${request}`,
 				}
 			: request === 2
@@ -855,7 +854,7 @@ for (const {
 						path: ownedResultFile,
 						content:
 							reply === "valid"
-								? '{"action":"unlock","reason_type":"JOB_DONE","reason_content":"Done."}'
+								? '{"action":"DONE","reason_content":"Done."}'
 								: "{}",
 					},
 				},

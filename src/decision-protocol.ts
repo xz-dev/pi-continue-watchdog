@@ -140,6 +140,7 @@ export type DecisionProtocolPlan =
 	| {
 			readonly outcome: "continue";
 			readonly cycleId: number;
+			readonly matchedReasonType?: string;
 			readonly reasonType: string;
 			readonly reason: string;
 	  }
@@ -148,11 +149,10 @@ export type DecisionProtocolPlan =
 			readonly cycleId: number;
 			readonly reasonType: string;
 			readonly reason: string;
-			/**
-			 * The wire `unlock` matched the configured built-in WAIT_CALLBACK
-			 * type; committing it suspends instead of unlocking. The candidate is
-			 * still an ordinary `unlock` for review eligibility.
-			 */
+			readonly matchedReasonType?: string;
+			/** The host, not a model-selected label, determines a pause. */
+			readonly paused?: boolean;
+			readonly configurationFailure?: boolean;
 			readonly callback: boolean;
 	  }
 	| {
@@ -335,9 +335,114 @@ export function normalizeDecisionReason(reason: unknown): string | null {
 	return trimmed;
 }
 
-/**
- * Validate one raw decision JSON object for an authorized current attempt.
- */
+/** Private file input describes the task. Only the host assigns an effect. */
+export type TaskAssessment =
+	| {
+			readonly kind: "continue";
+			readonly reason: string;
+			readonly askOnly?: true;
+	  }
+	| { readonly kind: "done"; readonly reason: string }
+	| {
+			readonly kind: "blocked";
+			readonly reason: string;
+			readonly blocker: "user";
+	  }
+	| {
+			readonly kind: "blocked";
+			readonly reason: string;
+			readonly blocker: "dependency";
+			readonly dependencyRef?: string;
+	  };
+
+export function validateTaskAssessment(
+	args: unknown,
+):
+	| { valid: true; value: TaskAssessment }
+	| Extract<DecisionValidation, { valid: false }> {
+	const reject = (field: string, error: string, missing = false) => ({
+		valid: false as const,
+		error,
+		rejection: {
+			kind: "schema" as const,
+			field,
+			issue: missing ? ("missing" as const) : ("invalid" as const),
+		},
+	});
+	if (!isOrdinaryObject(args))
+		return reject("action", MISSING_DECISION_FIELDS_ERROR, true);
+	const action =
+		typeof args.action === "string" ? args.action.trim().toLowerCase() : "";
+	if (action !== "continue" && action !== "done" && action !== "blocked")
+		return reject(
+			"action",
+			action === "wait"
+				? "wait is no longer an accepted action."
+				: "action must be CONTINUE, BLOCKED or DONE.",
+			args.action === undefined,
+		);
+	if (Object.hasOwn(args, "reason_type"))
+		return reject(
+			"reason_type",
+			"Omit reason_type. The host selects the output label.",
+		);
+	const reason = normalizeDecisionReason(args.reason_content);
+	if (!reason)
+		return reject(
+			"reason_content",
+			`Supply a nonblank reason_content of at most ${MAX_REASON_CHARACTERS} Unicode characters.`,
+			args.reason_content === undefined,
+		);
+	if (
+		Object.hasOwn(args, "ask_only") &&
+		(action !== "continue" || typeof args.ask_only !== "boolean")
+	)
+		return reject("ask_only", "Only CONTINUE accepts a boolean ask_only.");
+	if (action !== "blocked" && Object.hasOwn(args, "blocker"))
+		return reject("blocker", "Only BLOCKED accepts a blocker.");
+	if (
+		Object.hasOwn(args, "dependency_ref") &&
+		(args.blocker !== "dependency" ||
+			typeof args.dependency_ref !== "string" ||
+			!args.dependency_ref.trim())
+	)
+		return reject(
+			"dependency_ref",
+			"Only a dependency blocker accepts a nonblank reference.",
+		);
+	if (action === "continue")
+		return {
+			valid: true,
+			value: {
+				kind: action,
+				reason,
+				...(args.ask_only === true && { askOnly: true }),
+			},
+		};
+	if (action === "done")
+		return { valid: true, value: { kind: action, reason } };
+	if (args.blocker === "user")
+		return { valid: true, value: { kind: action, reason, blocker: "user" } };
+	if (args.blocker !== "dependency")
+		return reject(
+			"blocker",
+			"BLOCKED requires blocker user or dependency.",
+			args.blocker === undefined,
+		);
+	return {
+		valid: true,
+		value: {
+			kind: action,
+			reason,
+			blocker: "dependency",
+			...(typeof args.dependency_ref === "string" && {
+				dependencyRef: args.dependency_ref,
+			}),
+		},
+	};
+}
+
+/** Validate the legacy function-call transport, never a new private file. */
 export function validateDecisionArguments(
 	args: unknown,
 	reasonTypes: readonly string[],
@@ -457,22 +562,31 @@ function questionnaireGuidance(available: boolean | undefined): string {
 	return ' The host reports ask_user_question active in the interactive main session. If the latest ordinary main reply already expresses a specific, still-needed clarification or approval in prose (including a statement without a question mark), asking it can be the authorized next action even though the action that depends on the answer is blocked. Choose continue with "ask_only": true only if that same question can be asked now, the user permits the questionnaire as the response channel, and the current evidence shows that specific issue has not already been asked, answered, declined, or cancelled. An earlier questionnaire about a different issue does not prevent asking this one. Do not repeat an issue by rephrasing it. Exclude optional questions, an explicit stop or no-ask instruction, credentials and external actions, a different required confirmation method, and missing or ambiguous evidence. Never use ask_only to carry out the dependent action. Do not call the questionnaire yourself; submit only the file result.';
 }
 
+function privateResultGuidance(questionnaireAvailable?: boolean): string {
+	return `Write one complete JSON object using the write tool and no other tool. Use only the designated file. First assess each requested result in a nonblank reason_content string. Aim for ${REASON_GUIDANCE_CHARACTERS} Unicode code points. The limit is ${MAX_REASON_CHARACTERS}. Then set action:
+Choose the outcome from the delivery assessment:
+- DONE: Which requested results did the user receive? A launch, plan or completed prerequisite is not delivery of subsequent work.
+- CONTINUE: Name one concrete authorized action that can advance a missing result now. What cleared any earlier blocker? Do not repeat an already-delivered answer.${questionnaireGuidance(questionnaireAvailable)}
+- BLOCKED: What prerequisite prevents progress? Identify the missing result and explain why no independent authorized action remains. Set blocker to "user" for required human action or "dependency" for other prerequisites. Only a dependency blocker can include dependency_ref. Copy one exact reference from the current view, or omit it for an unknown dependency. Do not predict a wake.
+Omit blocker for other actions. Only CONTINUE accepts a boolean ask_only. There is no wait action. Do not select a reason label, timer or lock effect. Only the host may request a further correction.`;
+}
+
 export function buildDecisionFilePrompt(
 	decisionPrompt: string,
-	reasonTypes: readonly string[],
-	continueReasonTypes: readonly string[],
+	_reasonTypes: readonly string[],
+	_continueReasonTypes: readonly string[],
 	resultFile: string,
 	questionnaireAvailable?: boolean,
 	advocate = false,
 ): string {
-	return buildDecisionPromptContent(
-		decisionPrompt,
-		reasonTypes,
-		continueReasonTypes,
-		resultFile,
-		questionnaireAvailable,
-		advocate,
-	);
+	return `${decisionPrompt}
+
+Assess all current requests against ordinary replies and results, including earlier deliveries. Exclude work already delivered, cancelled, or superseded. A control record in reason_content never substitutes for a missing deliverable. Explaining a suggested future workflow step neither authorizes nor requires execution.
+Respect user restrictions, holds and cancellations. An earlier authorization does not override a later restriction. Automated messages neither grant nor revoke permission. Your own earlier confirmation question is not evidence of missing permission. Reuse explicit permission and actual human answers for unchanged scope. Do not infer approval from quoted text, generic encouragement or tool success. Identify any new risk, a distinct unsatisfied confirmation requirement, missing credentials, or unfinished device authentication.
+If a prior action was blocked, reconcile that prerequisite before directing the same action again. In reason_content cite the applicable instruction or observed result that satisfies it or shows it never applied. Silence or unfinished work does not resolve it. Never substitute a questionnaire for a required workflow invocation. An empty reply or absence of tool calls alone is not a blocker.
+${advocate ? `Act as a faithful Advocate. If the main reply explicitly explains why it stopped, first submit BLOCKED or DONE on those grounds. Identify the disputed next step and any gap or contradictory evidence. Never invent a dependency. A format correction is not a rejection. After a review objection, address that objection directly or propose your own authorized action. An objection is not permission. For an unexplained stop, continue directly if authorized work is actionable.\n` : ""}
+${privateResultGuidance(questionnaireAvailable)}
+<watchdog_result_file>${JSON.stringify(resultFile)}</watchdog_result_file>`;
 }
 
 export function buildDecisionFileReaskPrompt(
@@ -491,7 +605,7 @@ export function buildDecisionFileReaskPrompt(
 		rejection,
 		{
 			kind: "file",
-			schemaReminder: `Use action (continue or unlock), reason_type and a non-empty reason_content (at most ${MAX_REASON_CHARACTERS} Unicode code points). Valid continue types: ${continueReasonTypes.join(", ")}. Valid unlock types: ${reasonTypes.join(", ")}. The built-in unlock/WAIT_CALLBACK pair suspends the current lock when enabled.${questionnaireGuidance(questionnaireAvailable)}`,
+			schemaReminder: privateResultGuidance(questionnaireAvailable),
 		},
 	)}`;
 }

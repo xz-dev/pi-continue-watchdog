@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
 import test from "node:test";
-
 import type {
 	ExtensionAPI,
 	ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { createEventBus } from "@earendil-works/pi-coding-agent";
 
 import { validateConfig } from "../src/config.js";
 import type { LoadedConfig } from "../src/config-loader.js";
@@ -62,7 +61,7 @@ function createAttachmentHarness(options: {
 	const sentMessages: unknown[] = [];
 	const semanticHooks: unknown[] = [];
 	const clock = new FakeClock();
-	const events = new EventEmitter();
+	const events = createEventBus();
 	events.on("pi:semantic-hook:v1", (event) => semanticHooks.push(event));
 	let activeTools = ["read", "bash"];
 

@@ -100,7 +100,7 @@ export interface LockDecisionController {
 	 */
 	recordValidCallbackSuspension(decisionId: number): ControllerTransition;
 	/** Actual ordinary work started: leave suspension in the same cycle (+0). */
-	resumeFromCallback(): ControllerTransition;
+	resumeFromCallback(delivery?: "late-native"): ControllerTransition;
 	/** Close a stale decision without consuming attempts or unlocking. */
 	invalidateDecision(decisionId: number): ControllerTransition;
 }
@@ -478,9 +478,15 @@ class PureLockDecisionController implements LockDecisionController {
 		return this.applied([{ kind: "restoreDecisionTools", decisionId }]);
 	}
 
-	public resumeFromCallback(): ControllerTransition {
-		if (!this.state.locked || !this.state.callbackSuspended) return this.noop();
-		this.state = { ...this.state, callbackSuspended: false };
+	public resumeFromCallback(delivery?: "late-native"): ControllerTransition {
+		// A matching parent turn may start after an incomplete pause. It already paid both units.
+		const late =
+			delivery === "late-native" &&
+			!this.state.locked &&
+			this.state.primaryAttempt > 0;
+		if (!late && (!this.state.locked || !this.state.callbackSuspended))
+			return this.noop();
+		this.state = { ...this.state, locked: true, callbackSuspended: false };
 		return this.applied([]);
 	}
 

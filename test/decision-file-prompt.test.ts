@@ -4,7 +4,7 @@ import test from "node:test";
 import {
 	buildDecisionFilePrompt,
 	buildDecisionFileReaskPrompt,
-	validateDecisionArguments,
+	validateTaskAssessment,
 } from "../src/decision-protocol.js";
 
 const reasons = ["JOB_DONE", "WAIT_USER", "WAIT_CALLBACK"];
@@ -22,7 +22,7 @@ test("an explicit stop precedes alternatives, but silence does not force review"
 	);
 	assert.match(
 		prompt,
-		/explicitly explains why it stopped, first submit unlock/,
+		/explicitly explains why it stopped, first submit BLOCKED or DONE/,
 	);
 	assert.match(prompt, /disputed next step and any gap/);
 	assert.match(prompt, /format correction is not a rejection/);
@@ -65,8 +65,11 @@ test("file decision guidance preserves scope and delivery rules without a result
 		prompt,
 		/reason_content never substitutes for a missing deliverable/,
 	);
-	assert.ok(prompt.includes(JSON.stringify(reasons)));
-	assert.ok(prompt.includes(JSON.stringify(continueReasons)));
+	assert.match(prompt, /dependency_ref/);
+	assert.doesNotMatch(
+		prompt,
+		/WAIT_CALLBACK|JOB_DONE|WORK_REMAINS|reason_type/,
+	);
 	const marker = prompt.match(
 		/<watchdog_result_file>(.*?)<\/watchdog_result_file>/s,
 	);
@@ -96,21 +99,59 @@ test("private ask-only guidance requires main tool availability and never grants
 	assert.doesNotMatch(unavailable, /"ask_only": true/);
 });
 
-test("only an explicit continue marker carries ask-only intent", () => {
-	const decision = {
-		action: "continue",
-		reason_type: "WORK_REMAINS",
-		reason_content: "Ask first.",
-	};
-	for (const marker of [true, "true", undefined]) {
-		const verdict = validateDecisionArguments(
-			{ ...decision, ask_only: marker },
-			reasons,
-			continueReasons,
-		);
-		assert.ok(verdict.valid && verdict.decision.kind === "continue");
-		assert.equal(verdict.decision.askOnly, marker === true ? true : undefined);
+test("private assessments separate delivery, blockers and authorized progress", () => {
+	const reason = "Check the current matrix.";
+	const check = (action: unknown, fields: Record<string, unknown> = {}) =>
+		validateTaskAssessment({ action, reason_content: reason, ...fields });
+	assert.deepEqual(check(" continue ", { ask_only: true }), {
+		valid: true,
+		value: { kind: "continue", reason, askOnly: true },
+	});
+	assert.deepEqual(check("Done", { unrelated: true }), {
+		valid: true,
+		value: { kind: "done", reason },
+	});
+	for (const blocker of ["user", "dependency"]) {
+		assert.deepEqual(check("BLOCKED", { blocker }), {
+			valid: true,
+			value: { kind: "blocked", blocker, reason },
+		});
 	}
+	assert.deepEqual(
+		check("BLOCKED", { blocker: "dependency", dependency_ref: "D1" }),
+		{
+			valid: true,
+			value: {
+				kind: "blocked",
+				blocker: "dependency",
+				dependencyRef: "D1",
+				reason,
+			},
+		},
+	);
+	for (const invalid of [
+		check("wait"),
+		check("unlock", { reason_type: "WAIT_CALLBACK" }),
+		check("WAIT_CALLBACK"),
+		check("CONTINUE", { reason_type: "WORK_REMAINS" }),
+		check("CONTINUE", { ask_only: "true" }),
+		check("CONTINUE", { blocker: "user" }),
+		check("DONE", { ask_only: true }),
+		check("DONE", { dependency_ref: "D1" }),
+		check("BLOCKED"),
+		check("BLOCKED", { blocker: "unknown" }),
+		check("BLOCKED", { blocker: "user", dependency_ref: "D1" }),
+		check("BLOCKED", { blocker: "dependency", dependency_ref: "  " }),
+		check("BLOCKED", { blocker: "dependency", dependency_ref: ["D1"] }),
+		check("DONE", { reason_content: 4 }),
+		check("DONE", { reason_content: " " }),
+		check("DONE", { reason_content: "𠮷".repeat(1001) }),
+	])
+		assert.equal(invalid.valid, false);
+	assert.equal(
+		check("DONE", { reason_content: "𠮷".repeat(1000) }).valid,
+		true,
+	);
 });
 
 test("file correction teaches the same contract and includes the concrete validator error", () => {

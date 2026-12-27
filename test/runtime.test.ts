@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
+import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -10,6 +13,7 @@ import { stripVTControlCharacters } from "node:util";
 import {
 	AgentSession,
 	AssistantMessageComponent,
+	createEventBus,
 	type ExtensionAPI,
 	type ExtensionContext,
 	initTheme,
@@ -84,8 +88,10 @@ import {
 	awaitPrivatePrompt,
 	createPrivateDriver,
 	type DriverReply,
+	dependencyRef,
 	type PrivateDriver,
 	settlePrivateDecision,
+	stopClaim,
 } from "./fixtures/private-decision-driver.js";
 import { classified, spyOnAdvice } from "./fixtures/stop-advice.js";
 
@@ -241,14 +247,10 @@ function text(value: string): unknown {
 }
 
 function continueArgs(
-	reasonType = "WORK_REMAINS",
+	_reasonType = "WORK_REMAINS",
 	reason = "Implementation work remains.",
 ): Record<string, unknown> {
-	return {
-		action: "continue",
-		reason_type: reasonType,
-		reason_content: reason,
-	};
+	return { action: "CONTINUE", reason_content: reason };
 }
 
 function auditReply(
@@ -268,8 +270,13 @@ function waitArgs(
 function unlockArgs(
 	reasonType = "JOB_DONE",
 	reason = "All requested work is complete.",
+	ref?: string,
 ): Record<string, unknown> {
-	return { action: "unlock", reason_type: reasonType, reason_content: reason };
+	return stopClaim(
+		reasonType,
+		reason,
+		reasonType === "WAIT_CALLBACK" ? ref : undefined,
+	);
 }
 
 function idleDomainSnapshot(generation = 1n): DomainSnapshot {
@@ -385,6 +392,7 @@ test.afterEach(async () => {
 });
 
 function createHarness(options?: {
+	readonly events?: ExtensionAPI["events"];
 	readonly cwd?: string;
 	readonly agentDir?: string;
 	readonly projectTrusted?: boolean;
@@ -504,7 +512,7 @@ function createHarness(options?: {
 		setActiveTools(names: string[]): void {
 			harness.activeTools.splice(0, harness.activeTools.length, ...names);
 		},
-		events: {
+		events: options?.events ?? {
 			emit(topic: string, envelope: { readonly name: string }): void {
 				if (topic === "pi-continue-watchdog:activity") {
 					options?.onActivity?.(envelope);
@@ -778,7 +786,9 @@ function createHarness(options?: {
 		reason = "All requested work is complete.",
 		reasonType = "JOB_DONE",
 	) => ({
-		write: JSON.stringify(unlockArgs(reasonType, reason)),
+		write: JSON.stringify(
+			unlockArgs(reasonType, reason, dependencyRef(privateDriver)),
+		),
 	});
 	harness.answerInvalid = (value = "I will wait.") => ({ write: value });
 	harness.answerRaw = (args) => ({ write: JSON.stringify(args) });
@@ -1250,6 +1260,7 @@ for (const previouslyPaused of [false, true]) {
 				...unlockArgs(
 					"WAIT_CALLBACK",
 					"The new Release run will wake the session.",
+					dependencyRef(harness.privateDriver, "ci"),
 				),
 				task_assessment: {
 					...taskAssessment,
@@ -1321,48 +1332,36 @@ for (const previouslyPaused of [false, true]) {
 			assert.equal(harness.controller.snapshot.attempt, 1);
 			assert.match(
 				JSON.stringify(harness.sent.at(-1)?.message),
-				/WATCHDOG_RECOVERY.*review-insufficient-evidence.*exact external callback dependency/,
+				/WATCHDOG_RECOVERY.*review-insufficient-evidence.*Compare the recorded GitHub Actions/,
 			);
-			for (const attempt of [2, 3, 4]) {
-				const fold = harness.sent.findLast(
-					({ message }) =>
-						parseDecisionFoldDetails(message.details)?.watchdogOutcome ===
-						"continue",
-				);
-				assert.ok(fold);
-				harness.streaming = true;
-				await harness.fire("agent_start", { type: "agent_start" });
-				await harness.fire("message_start", {
-					type: "message_start",
-					message: { role: "custom", ...fold.message, timestamp: Date.now() },
-				});
-				harness.streaming = false;
-				await settleOnly(harness);
-				harness.runtime.reconcileIdle();
-				assert.equal(harness.runtime.getTriggerStatus().blocker, null);
-				harness.clock.fire(harness.clock.records.length - 1);
-				await settleResponse(
-					harness,
-					harness.answerRaw({
-						...unlockArgs(
-							"WAIT_CALLBACK",
-							"Still verifying exact Release run.",
-						),
-						task_assessment: { ...taskAssessment, remaining, dependency },
-					}),
-				);
-				await harness.respondPrivate(abstention);
-				assert.equal(harness.triggeredTurns, Math.min(attempt, 3));
-			}
+			const previousRef = dependencyRef(harness.privateDriver, "ci");
+			await observeContinuationStart(harness);
+			harness.streaming = false;
+			await settleOnly(harness);
+			harness.runtime.reconcileIdle();
+			harness.clock.fire(harness.clock.records.length - 1);
+			await harness.startDecision();
+			assert.notEqual(dependencyRef(harness.privateDriver, "ci"), previousRef);
+			await harness.respondPrivate(
+				harness.answerUnlock(
+					"Still verifying exact Release run.",
+					"WAIT_CALLBACK",
+				),
+			);
+			await harness.respondPrivate(abstention);
+			assert.equal(harness.triggeredTurns, 1);
+			assert.equal(harness.controller.snapshot.primaryAttempt, 0);
+			assert.equal(harness.controller.snapshot.totalAttempt, 1);
 			assert.equal(harness.controller.snapshot.locked, false);
 			const status = harness.entries.filter(
 				({ type }) => type === "pi-continue-watchdog:ai-unlock",
 			);
-			assert.equal(status.length, 1, "one halt receipt after three handoffs");
-			assert.match(
-				JSON.stringify(status[0]?.data),
-				/All three watchdog recovery turns were used/,
+			assert.equal(
+				status.length,
+				1,
+				"one pause after the one durable verification",
 			);
+			assert.match(JSON.stringify(status[0]?.data), /could not be verified/);
 			assert.match(
 				JSON.stringify(status[0]?.data),
 				/"effect":"paused-unlocked"/,
@@ -2365,11 +2364,11 @@ test("a managed task cannot suspend on a promised but unregistered wake", async 
 		}),
 	);
 	assert.equal(harness.controller.snapshot.callbackSuspended, false);
-	assert.equal(harness.controller.snapshot.attempt, 1);
-	assert.equal(harness.triggeredTurns, 1);
+	assert.equal(harness.controller.snapshot.attempt, 0);
+	assert.equal(harness.triggeredTurns, 0);
 	assert.match(
-		JSON.stringify(harness.sent.at(-1)),
-		/WATCHDOG_RECOVERY.*external-wake-verification/,
+		JSON.stringify(harness.entries),
+		/No current dependency could be bound/,
 	);
 });
 
@@ -2424,7 +2423,11 @@ async function enterManagedCIWait(
 	await settleResponse(
 		harness,
 		harness.answerRaw({
-			...unlockArgs("WAIT_CALLBACK", "CI is still running."),
+			...unlockArgs(
+				"WAIT_CALLBACK",
+				"CI is still running.",
+				dependencyRef(harness.privateDriver, "ci"),
+			),
 			task_assessment: {
 				...taskAssessment,
 				remaining: ["Verify main"],
@@ -2432,15 +2435,16 @@ async function enterManagedCIWait(
 			},
 		}),
 	);
-	await waitFor(
-		() =>
-			harness.entries.some(
-				({ type, data }) =>
-					type === "pi-continue-watchdog:ai-unlock" &&
-					(data as { effect?: string }).effect === "callback-suspended",
-			),
-		"managed watch did not commit a suspension",
-	);
+	if (!early)
+		await waitFor(
+			() =>
+				harness.entries.some(
+					({ type, data }) =>
+						type === "pi-continue-watchdog:ai-unlock" &&
+						(data as { effect?: string }).effect === "callback-suspended",
+				),
+			"managed watch did not commit a suspension",
+		);
 	if (!early) assert.equal(harness.controller.snapshot.callbackSuspended, true);
 	assert.equal(taskSnapshots(harness).length, 0);
 	assert.equal(harness.controller.snapshot.attempt, 1);
@@ -2501,7 +2505,11 @@ for (const fault of ["different-revision", "missing-authentication"] as const) {
 		await settleResponse(
 			harness,
 			harness.answerRaw({
-				...unlockArgs("WAIT_CALLBACK", "Expecting CI."),
+				...unlockArgs(
+					"WAIT_CALLBACK",
+					"Expecting CI.",
+					dependencyRef(harness.privateDriver, "ci"),
+				),
 				task_assessment: {
 					...taskAssessment,
 					remaining: ["Verify CI"],
@@ -2523,7 +2531,7 @@ for (const fault of ["different-revision", "missing-authentication"] as const) {
 			assert.equal(harness.triggeredTurns, 1);
 			assert.match(
 				JSON.stringify(harness.sent.at(-1)),
-				/WATCHDOG_RECOVERY.*external-wake-verification/,
+				/WATCHDOG_RECOVERY.*dependency-check.*Compare the recorded GitHub Actions.*Use retained evidence only/,
 			);
 		} else {
 			assert.equal(harness.triggeredTurns, 0);
@@ -2593,7 +2601,11 @@ for (const condition of [
 		await settleResponse(
 			harness,
 			harness.answerRaw(
-				unlockArgs("WAIT_CALLBACK", "Waiting for the exact run."),
+				unlockArgs(
+					"WAIT_CALLBACK",
+					"Waiting for the exact run.",
+					dependencyRef(harness.privateDriver, "ci"),
+				),
 			),
 		);
 		assert.equal(inspections, 1);
@@ -2613,7 +2625,7 @@ for (const condition of [
 			assert.equal(halts.length, 0);
 			assert.match(
 				JSON.stringify(harness.sent.at(-1)),
-				/WATCHDOG_RECOVERY.*external-wake-verification/,
+				/WATCHDOG_RECOVERY.*dependency-check.*Use retained evidence only/,
 			);
 		}
 	});
@@ -2667,22 +2679,16 @@ test("a matching managed CI receipt waits behind existing work and wakes exactly
 	assert.equal(wake.message.display, true);
 });
 
-test("an early managed receipt is delivered after the accepted wait is recorded", async () => {
-	const { harness } = await enterManagedCIWait(true);
-	await waitFor(
-		() => managedWakes(harness).length === 1,
-		"early receipt was lost",
-	);
-	assert.equal(taskSnapshots(harness).length, 0);
-	assert.equal(
-		harness.entries.filter(
-			({ type, data }) =>
-				type === "pi-continue-watchdog:ai-unlock" &&
-				(data as { effect?: string }).effect === "callback-suspended",
-		).length,
-		1,
-	);
-	assert.equal(harness.controller.snapshot.attempt, 1);
+test("a pre-commit CI result goes directly to one ordinary verification, never suspension", async () => {
+	const { harness, cancels } = await enterManagedCIWait(true);
+	assert.equal(managedWakes(harness).length, 0);
+	assert.equal(harness.triggeredTurns, 1);
+	assert.equal(cancels(), 1);
+	assert.equal(harness.controller.snapshot.callbackSuspended, false);
+	assert.match(JSON.stringify(harness.sent), /VERIFYING.*46920506669.*success/);
+	assert.doesNotMatch(JSON.stringify(harness.entries), /callback-suspended/);
+	assert.equal(harness.controller.snapshot.primaryAttempt, 1);
+	assert.equal(harness.controller.snapshot.totalAttempt, 1);
 });
 
 test("a swallowed native Pi startup rejection leaves a recoverable task and no second wake", async () => {
@@ -2877,7 +2883,11 @@ test("production watcher publishes one exact CI wake without certifying main or 
 	await settleResponse(
 		harness,
 		harness.answerRaw({
-			...unlockArgs("WAIT_CALLBACK", "CI is pending."),
+			...unlockArgs(
+				"WAIT_CALLBACK",
+				"CI is pending.",
+				dependencyRef(harness.privateDriver, "ci"),
+			),
 			task_assessment: { ...taskAssessment, dependency },
 		}),
 	);
@@ -3087,6 +3097,93 @@ for (const { name, sequence, maxContinue, budgetWins = false } of [
 		}
 	});
 
+for (const variant of [
+	"duplicate",
+	"changed",
+	"independent",
+	"refused",
+] as const) {
+	test(`dependency check receipts: ${variant}`, async () => {
+		const url = "https://github.com/example/owned/actions/runs/1482";
+		let probes = 0;
+		let publications = 0;
+		const h = createHarness({
+			config: CALLBACK_REASONS,
+			watchGitHubRun: async () => {
+				probes++;
+				return { kind: "unavailable", reason: "inspection failed" };
+			},
+			onSend(message) {
+				if (
+					parseDecisionFoldDetails(message.details)?.watchdogOutcome !==
+					"continue"
+				)
+					return;
+				publications++;
+				if (variant === "refused") return new Error("host refused handoff");
+			},
+		});
+		const row = (state: string) =>
+			JSON.stringify({
+				url,
+				databaseId: 1482,
+				status: state,
+				headSha: "a".repeat(40),
+			});
+		h.branch.push(
+			userEntry(
+				"goal",
+				`Verify ${url} against the requested revision and check local documentation.`,
+			),
+			toolEvidence("pending", row("queued")),
+		);
+		await startIdle(h);
+		await h.openDecision();
+		await settleResponse(h, h.answerUnlock("CI queued.", "WAIT_CALLBACK"));
+		assert.equal(publications, 1);
+		if (variant === "refused") {
+			await settleOnly(h);
+			await settleOnly(h);
+			assert.equal(h.triggeredTurns, 0);
+			assert.equal(h.controller.snapshot.totalAttempt, 0);
+			assert.equal(publications, 1);
+			return;
+		}
+		await observeContinuationStart(h);
+		h.streaming = false;
+		h.branch.push(
+			toolEvidence(
+				"later",
+				row(variant === "changed" ? "in_progress" : "queued"),
+			),
+		);
+		await settleOnly(h);
+		h.runtime.reconcileIdle();
+		h.clock.fire(h.clock.records.length - 1);
+		await h.startDecision();
+		await h.respondPrivate(
+			variant === "independent"
+				? h.answerRaw(
+						continueArgs(
+							"WORK_REMAINS",
+							"Check the requested local documentation.",
+						),
+					)
+				: h.answerUnlock(
+						"Different wording, same verification.",
+						"WAIT_CALLBACK",
+					),
+		);
+		assert.equal(publications, variant === "duplicate" ? 1 : 2);
+		assert.equal(
+			h.controller.snapshot.primaryAttempt,
+			variant === "independent" ? 1 : 0,
+		);
+		assert.equal(h.controller.snapshot.totalAttempt, publications);
+		assert.equal(probes, variant === "changed" ? 2 : 1);
+	});
+}
+
 test("a rejected recovery publication rolls back and cannot be replayed by settlement", async () => {
 	let rejected = 0;
 	const harness = createHarness({
@@ -3151,6 +3248,7 @@ async function replayRetirementArm(
 			: "b5cb7fcb0292471d1d6957d248b1500a8d364524";
 	const runUrl = `https://github.com/${repo}/actions/runs/${runId}`;
 	const observations: string[] = [];
+	const hooks: string[] = [];
 	let finish!: (code: number) => void;
 	const closed = new Promise<number>((resolve) => {
 		finish = resolve;
@@ -3176,6 +3274,7 @@ async function replayRetirementArm(
 		return { stdout, stderr: "", code: 0, killed: false, truncated: false };
 	};
 	const harness: Harness = createHarness({
+		onHook: (name) => hooks.push(name),
 		// The pre-advice control still runs both private roles.
 		executePrivateDecision: withoutAdvice
 			? (options) =>
@@ -3266,6 +3365,7 @@ async function replayRetirementArm(
 					name === "joint-release"
 						? "User reserved tag and upload for joint publication."
 						: "Hosted runners are still pending and no callback is registered.",
+					dependencyRef(harness.privateDriver, "ci"),
 				),
 				task_assessment: assessment,
 			}),
@@ -3365,6 +3465,10 @@ async function replayRetirementArm(
 			guidance: harness.sent.at(-1)?.message.content,
 			suspended,
 			queries: [...observations],
+			hooks,
+			locked: harness.controller.snapshot.locked,
+			primary: harness.controller.snapshot.primaryAttempt,
+			total: harness.controller.snapshot.totalAttempt,
 			wakes: managedWakes(harness).length,
 			turns: harness.triggeredTurns,
 			pause: harness.entries.some(
@@ -3389,7 +3493,7 @@ test("optional advice preserves the private review replay", async (t) => {
 	};
 	let baseline: Awaited<ReturnType<typeof run>>;
 	await t.test("control", async (sub) => {
-		const counts = spyOnAdvice(sub, () => classified("TASK_COMPLETE"));
+		const counts = spyOnAdvice(sub, () => classified("NO"));
 		baseline = await run(true);
 		assert.deepEqual(counts, { lookups: 0, calls: 0 });
 		const [wait, query, joint] = baseline;
@@ -3409,7 +3513,7 @@ test("optional advice preserves the private review replay", async (t) => {
 					? undefined
 					: () => {
 							if (mode === "failed") throw new Error("offline");
-							return classified("WORK_REMAINS");
+							return classified("YES");
 						},
 			);
 			assert.deepEqual(await run(false), baseline);
@@ -4810,7 +4914,7 @@ test("managed work delays only the current terminal signal, never manual or term
 });
 
 test("silent managed completion respects callback suspension and final-budget settlement", async () => {
-	const waiting = createVerifiedCallbackHarness({ config: CALLBACK_REASONS });
+	const waiting = createGitHubCallbackHarness({ config: CALLBACK_REASONS });
 	const activity = installSessionActivity(waiting);
 	await suspendForCallback(waiting);
 	activity.set({ state: "working", ordinaryTasks: 1 });
@@ -6788,7 +6892,7 @@ test("private continue audit retains normalized validated candidate without file
 	assert.equal(data.attempt, 1);
 	assert.equal(data.outcome.kind, "valid");
 	assert.equal(data.outcome.decision.kind, "continue");
-	assert.equal(data.outcome.decision.reasonType, "VERIFYING");
+	assert.equal(Object.hasOwn(data.outcome.decision, "reasonType"), false);
 	assert.equal(data.outcome.decision.reason, "Tests still need to run.");
 	assert.equal(
 		JSON.stringify(harness.entries).includes(
@@ -7604,9 +7708,8 @@ test("ordinary continuation, duplicate review and stale delivery cannot add or r
 		deliver(
 			{ verdict: "reject", reason: "already charged" },
 			{
-				kind: "unlock",
-				reasonType: "WAIT_USER",
-				matchedReasonType: "WAIT_USER",
+				kind: "blocked",
+				blocker: "user",
 				reason: "Waiting for signing.",
 			},
 			1,
@@ -10271,7 +10374,842 @@ test("retired wait is one invalid response with no timer, retry charge, or waiti
 	assert.equal(waitTimers.length, 0);
 });
 
-function createVerifiedCallbackHarness(
+async function createChildCallbackHarness(
+	asyncDir: string,
+	options?: Parameters<typeof createHarness>[0],
+	start?: () => number,
+) {
+	const events = createEventBus();
+	const harness = createHarness({
+		...options,
+		events,
+		config: {
+			...CALLBACK_REASONS,
+			unlockReviewEnabled: true,
+			...options?.config,
+		},
+	});
+	await startIdle(harness);
+	const runId = "12345678-1234-4210-8123-0123456789ab";
+	const call = { toolName: "subagent", toolCallId: "launch-android" };
+	await harness.fire("tool_execution_start", {
+		type: "tool_execution_start",
+		...call,
+	});
+	const launch = {
+		sessionId: harness.ctx.sessionManager.getSessionId(),
+		completionOwnerId: "parent-owner",
+		toolCallId: call.toolCallId,
+		pid: start?.() ?? process.ppid,
+		mode: "single",
+		lifecycleArtifactVersion: 3,
+	};
+	harness.branch.push(
+		userEntry("goal", "Prepare and verify Android packaging."),
+	);
+	events.emit("subagent:async-started", { ...launch, id: runId, asyncDir });
+	await harness.fire("tool_execution_end", {
+		type: "tool_execution_end",
+		...call,
+		isError: false,
+	});
+	harness.branch.push({
+		id: "launch-receipt",
+		type: "message",
+		message: {
+			role: "toolResult",
+			toolName: "subagent",
+			toolCallId: launch.toolCallId,
+			content: [text("Detached. Completion wakes you.")],
+			details: {
+				mode: launch.mode,
+				runId,
+				asyncId: runId,
+				asyncDir,
+				mission: { status: "active", runs: [{ runId, status: "active" }] },
+			},
+			isError: false,
+			timestamp: 2,
+		},
+	});
+	const status = {
+		...launch,
+		runId,
+		completionOwnerProcess: { pid: process.pid },
+	};
+	const snapshot = async (
+		state: string,
+		extra: Record<string, unknown> = {},
+	) => {
+		await writeFile(
+			join(asyncDir, "status.json"),
+			JSON.stringify({
+				...status,
+				state,
+				processTerminal: {
+					version: 1,
+					state: "pending",
+					runId,
+					runnerProcessInstanceId: "runner-instance",
+				},
+				...extra,
+			}),
+		);
+	};
+	return { harness, events, status, snapshot };
+}
+
+test("only an exact current reference selects a run from the bounded private view", async () => {
+	let expired: string | undefined;
+	for (const choice of [
+		"second",
+		"expired",
+		"omitted",
+		"arbitrary",
+		"path",
+		"raw id",
+	] as const) {
+		const calls: string[] = [];
+		const h = createHarness({
+			config: CALLBACK_REASONS,
+			watchGitHubRun: async (_, run) => {
+				calls.push(run.runId);
+				return {
+					kind: "watching",
+					run,
+					completion: new Promise<GitHubRunTerminal>(() => {}),
+					cancel() {},
+				};
+			},
+			exec: async () => {
+				calls.push("exec");
+				throw new Error("unexpected");
+			},
+		});
+		h.branch.push(
+			userEntry(
+				"unrelated",
+				"Verify https://github.com/example/foreign/actions/runs/1",
+			),
+			userEntry(
+				"request",
+				"Verify " +
+					Array.from(
+						{ length: 12 },
+						(_, i) =>
+							`https://github.com/example/owned/actions/runs/${1000 + i}`,
+					).join(" "),
+			),
+		);
+		await startIdle(h);
+		await h.openDecision();
+		const driver = h.privateDriver;
+		const second = dependencyRef(driver, "ci", 1);
+		assert.ok(second);
+		assert.ok(dependencyRef(driver, "ci", 7));
+		assert.equal(dependencyRef(driver, "ci", 8), undefined);
+		assert.notEqual(second, expired);
+		const ref = {
+			second,
+			expired,
+			omitted: undefined,
+			arbitrary: "D1",
+			path: "/var/tmp/status.json",
+			"raw id": "1001",
+		}[choice];
+		await h.respondPrivate(
+			h.answerRaw(
+				stopClaim("JOB_BLOCKED", "Use run 1000 or the latest job.", ref),
+			),
+		);
+		assert.deepEqual(calls, choice === "second" ? ["1001"] : []);
+		assert.equal(h.controller.snapshot.callbackSuspended, choice === "second");
+		assert.equal(
+			h.controller.snapshot.totalAttempt,
+			choice === "second" ? 1 : 0,
+		);
+		assert.equal(h.triggeredTurns, 0);
+		expired = second;
+	}
+});
+
+test("no child or CI verification from an expired, failed or cancelled binding", async () => {
+	for (const fault of ["repository", "id", "unknown", "cancel"] as const) {
+		let cancels = 0;
+		let probes = 0;
+		const h: Harness = createHarness({
+			config: CALLBACK_REASONS,
+			watchGitHubRun: async (_pi, run) => {
+				probes++;
+				if (fault === "cancel") await h.unlock();
+				if (fault === "unknown")
+					return { kind: "unavailable", reason: "Unknown run." };
+				return {
+					kind: "watching",
+					run: {
+						...run,
+						...(fault === "id"
+							? { runId: "404" }
+							: fault === "repository"
+								? { repository: "foreign/repo" }
+								: {}),
+					},
+					completion: new Promise<GitHubRunTerminal>(() => {}),
+					cancel() {
+						cancels++;
+					},
+				};
+			},
+		});
+		h.branch.push(
+			userEntry(
+				"goal",
+				"Wait for https://github.com/example/owned/actions/runs/1482 before reporting.",
+			),
+		);
+		await startIdle(h);
+		await h.openDecision();
+		await settleResponse(h, h.answerUnlock("Needs CI.", "WAIT_CALLBACK"));
+		assert.equal(probes, 1);
+		assert.equal(cancels, fault === "unknown" ? 0 : 1);
+		assert.equal(h.controller.snapshot.totalAttempt, 0);
+		assert.equal(h.controller.snapshot.callbackSuspended, false);
+		assert.equal(h.triggeredTurns, 0);
+	}
+});
+
+test("a child receipt without a verifiable route pauses visibly without a wake", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "watchdog-unverified-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const { harness, snapshot } = await createChildCallbackHarness(dir);
+	await snapshot("running"); // A PID and a promised wake are not an exit listener.
+	await harness.openDecision();
+	await settleResponse(
+		harness,
+		harness.answerUnlock("Waiting for Android.", "WAIT_CALLBACK"),
+	);
+	await harness.respondPrivate(
+		auditReply("accept", "The matrix requires the Android changes."),
+	);
+	assert.equal(harness.controller.snapshot.locked, false);
+	assert.equal(harness.controller.snapshot.callbackSuspended, false);
+	assert.equal(harness.triggeredTurns, 0);
+	const notices = harness.entries.filter(
+		({ type }) => type === AI_UNLOCK_ENTRY_TYPE,
+	);
+	assert.equal(notices.length, 1);
+	assert.match(JSON.stringify(notices[0].data), /"effect":"paused-unlocked"/);
+});
+
+for (const variant of ["startup", "coexisting CI", "alternative"] as const)
+	test(`procward: a failed startup cannot select CI or trigger recovery (${variant})`, async (t) => {
+		const dir = await mkdtemp(join(tmpdir(), "watchdog-child-"));
+		t.after(() => rm(dir, { recursive: true, force: true }));
+		let probes = 0;
+		const { harness, events, status } = await createChildCallbackHarness(dir, {
+			watchGitHubRun: async () => {
+				probes++;
+				return { kind: "unavailable", reason: "unexpected CI" };
+			},
+			exec: async () => {
+				probes++;
+				throw new Error("unexpected lookup");
+			},
+		});
+		if (variant === "coexisting CI")
+			harness.branch.push(
+				toolEvidence(
+					"ci-unrelated",
+					JSON.stringify({
+						id: 1482,
+						status: "in_progress",
+						html_url: "https://github.com/example/owned/actions/runs/1482",
+					}),
+				),
+			);
+		const processTerminal = {
+			version: 1,
+			state: "observed",
+			runId: status.runId,
+			runnerProcessInstanceId: "runner-instance",
+			observedAt: 3,
+			instances: [
+				{
+					kind: "runner",
+					processInstanceId: "runner-instance",
+					closeObservedAt: 3,
+					exitCode: 1,
+					signal: null,
+				},
+			],
+			resumeDisposition: "unavailable",
+		};
+		await writeFile(
+			join(dir, "status.json"),
+			JSON.stringify({
+				...status,
+				state: "failed",
+				steps: [
+					{ status: "pending", processTerminal: { state: "not-started" } },
+				],
+				error: "Subagent runner startup failed: missing export",
+				processTerminal,
+			}),
+		);
+		events.emit("subagent:process-terminal", processTerminal);
+		harness.branch.push(userEntry("resume", "continue"), {
+			id: "reported-wait",
+			type: "message",
+			message: {
+				role: "assistant",
+				stopReason: "stop",
+				content: [text("Waiting for the Android worker.")],
+			},
+		});
+		await harness.openDecision();
+		const ref = dependencyRef(harness.privateDriver, "child");
+		assert.ok(ref);
+		const prompt = harness.privateDriver.children[0].prompts[0];
+		assert.match(prompt, /startup failed/);
+		assert.ok(!prompt.includes(dir));
+		assert.doesNotMatch(
+			prompt,
+			/parent-owner|missing export|runner-instance|12345678-1234/,
+		);
+		if (variant === "coexisting CI")
+			assert.ok(dependencyRef(harness.privateDriver, "ci"));
+		await settleResponse(
+			harness,
+			harness.answerRaw(
+				stopClaim("JOB_BLOCKED", "Android matrix is incomplete.", ref),
+			),
+		);
+		assert.ok(harness.privateDriver.children[1].prompts[0].includes(ref));
+		assert.match(
+			harness.privateDriver.children[1].prompts[0],
+			/startup failed/,
+		);
+		if (variant === "alternative") {
+			await harness.respondPrivate(
+				auditReply("reject", "The requested manifest check is independent."),
+			);
+			assert.equal(dependencyRef(harness.privateDriver, "child"), ref);
+			await harness.respondPrivate(
+				harness.answerRaw(
+					continueArgs("WORK_REMAINS", "Check the packaging manifest."),
+				),
+			);
+			assert.match(
+				JSON.stringify(harness.sent),
+				/Check the packaging manifest/,
+			);
+		} else {
+			await harness.respondPrivate(
+				auditReply("accept", "The matrix requires the Android changes."),
+			);
+			assert.deepEqual(auditCounts(harness), [[1, 0]]);
+			assert.equal(harness.controller.snapshot.totalAttempt, 0);
+			assert.match(
+				JSON.stringify(harness.entries),
+				/Local child: startup failed.*incomplete.*Android matrix/,
+			);
+		}
+		assert.equal(probes, 0);
+		assert.equal(harness.controller.snapshot.callbackSuspended, false);
+		assert.equal(harness.triggeredTurns, variant === "alternative" ? 1 : 0);
+		assert.doesNotMatch(
+			JSON.stringify(harness.sent),
+			/WATCHDOG_RECOVERY|retry the worker|publish the release/,
+		);
+	});
+
+async function liveChild(
+	t: import("node:test").TestContext,
+	options?: Parameters<typeof createHarness>[0],
+) {
+	const dir = await mkdtemp(join(tmpdir(), "watchdog-direct-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const before = channel("child_process").hasSubscribers;
+	let worker!: ReturnType<typeof spawn>;
+	const fixture = await createChildCallbackHarness(dir, options, () => {
+		worker = spawn(
+			process.execPath,
+			[
+				"-e",
+				"process.stdin.resume(); process.stdin.on('end', () => process.exit(1));",
+			],
+			{ stdio: ["pipe", "ignore", "ignore"] },
+		);
+		t.after(() => {
+			worker.stdin?.end();
+		});
+		assert.ok(worker.pid);
+		return worker.pid;
+	});
+	assert.equal(channel("child_process").hasSubscribers, before);
+	const closed = once(worker, "close");
+	await fixture.snapshot("running");
+	return {
+		...fixture,
+		worker,
+		async exit() {
+			worker.stdin?.end();
+			await closed;
+			await new Promise<void>((resolve) => setImmediate(resolve));
+		},
+	};
+}
+
+test("paired launch failure and native delivery keep host outcomes independent of advice", async (t) => {
+	let baseline: unknown;
+	for (const mode of ["absent", "failed", "available"])
+		await t.test(mode, async (sub) => {
+			const inputs: unknown[] = [];
+			const counts = spyOnAdvice(
+				sub,
+				mode === "absent"
+					? undefined
+					: (request) => {
+							inputs.push(request.state);
+							if (mode === "failed") throw new Error("offline");
+							return classified("YES");
+						},
+			);
+			const outcomes = [];
+			for (const failed of [true, false]) {
+				const {
+					harness: h,
+					events,
+					status,
+					snapshot,
+					exit,
+				} = await liveChild(sub);
+				const hooks: unknown[] = [];
+				events.on("pi:semantic-hook:v1", (event) => hooks.push(event));
+				if (failed)
+					await snapshot("failed", {
+						error: "Subagent runner startup failed: secret",
+					});
+				await h.openDecision();
+				await settleResponse(
+					h,
+					h.answerUnlock("Android prerequisite remains.", "WAIT_CALLBACK"),
+				);
+				assert.equal(
+					h.privateDriver.children[1].prompts[0].includes("IMPORTANT:"),
+					mode === "available",
+				);
+				await h.respondPrivate(auditReply("accept", "No independent work."));
+				if (!failed) {
+					await snapshot("complete");
+					events.emit("subagent:async-complete", status);
+					h.streaming = true;
+					await h.fire("before_agent_start", {
+						type: "before_agent_start",
+						messageType: "custom",
+						message: {
+							customType: "subagent-notify",
+							details: { runs: [{ runId: status.runId }] },
+						},
+					});
+					await h.fire("agent_start", { type: "agent_start" });
+					h.streaming = false;
+					await settleOnly(h);
+				}
+				await exit();
+				const state = h.controller.snapshot;
+				assert.equal(state.locked, !failed);
+				assert.equal(state.totalAttempt, failed ? 0 : 1);
+				assert.equal(h.triggeredTurns, 0);
+				outcomes.push({
+					hooks,
+					locked: state.locked,
+					primary: state.primaryAttempt,
+					total: state.totalAttempt,
+					turns: h.triggeredTurns,
+					messages: h.notifications,
+					stops: h.entries
+						.filter((e) => e.type === AI_UNLOCK_ENTRY_TYPE)
+						.map((e) => (e.data as { reason: string }).reason),
+				});
+			}
+			assert.equal(counts.calls, mode === "absent" ? 0 : 2);
+			assert.doesNotMatch(
+				JSON.stringify(inputs),
+				/secret|Android prerequisite|parent-owner|startup failed|12345678|runner-instance|dependency_ref|\bD[0-9a-f]{8}-/,
+			);
+			baseline ??= outcomes;
+			assert.deepEqual(outcomes, baseline);
+		});
+});
+
+test("child identity, eligibility and review isolation survive correction and source changes", async (t) => {
+	for (const fault of [
+		"session",
+		"owner",
+		"call",
+		"run",
+		"instance",
+		"unrelated task",
+		"wrong receipt",
+		"in review",
+		"before commit",
+	] as const) {
+		const fence = createFenceHarness();
+		const {
+			harness: h,
+			snapshot,
+			status,
+			events,
+			exit,
+		} = await liveChild(t, { processDomain: fence.domain });
+		const mismatch = {
+			session: { sessionId: "other" },
+			owner: { completionOwnerId: "other" },
+			call: { toolCallId: "other" },
+			run: { runId: "other" },
+		};
+		if (
+			fault === "session" ||
+			fault === "owner" ||
+			fault === "call" ||
+			fault === "run"
+		)
+			await snapshot("failed", {
+				...mismatch[fault],
+				error: "Subagent runner startup failed: secret",
+			});
+		if (fault === "unrelated task")
+			h.branch.push(userEntry("new", "Explain the test framework."));
+		if (fault === "wrong receipt") h.branch.pop();
+		await h.openDecision();
+		const ref = dependencyRef(h.privateDriver, "child");
+		if (fault === "unrelated task" || fault === "wrong receipt")
+			assert.equal(ref, undefined);
+		else assert.ok(ref);
+		assert.doesNotMatch(
+			h.privateDriver.children[0].prompts[0],
+			/startup failed|secret/,
+		);
+		await h.respondPrivate(h.answerInvalid());
+		assert.equal(dependencyRef(h.privateDriver, "child"), ref);
+		await h.respondPrivate(
+			h.answerRaw(stopClaim("JOB_BLOCKED", "Needs child.", ref)),
+		);
+		if (fault === "instance")
+			await snapshot("running", {
+				processTerminal: {
+					version: 1,
+					state: "pending",
+					runId: status.runId,
+					runnerProcessInstanceId: "replaced",
+				},
+			});
+		if (fault === "in review") events.emit("subagent:async-complete", status);
+		if (fault === "before commit") fence.deferConfirm();
+		const response = h.respondPrivate(auditReply("accept", "Child required."));
+		if (fault === "before commit") {
+			await waitFor(() => fence.pendingConfirmCount() > 0, "no commit fence");
+			await exit();
+			fence.setDeferred(false);
+			fence.resolvePendingConfirm(true);
+		}
+		await response;
+		await waitFor(
+			() => !h.controller.snapshot.locked,
+			`expected pause for ${fault}`,
+		);
+		assert.equal(h.controller.snapshot.totalAttempt, 0, fault);
+		assert.equal(h.triggeredTurns, 0, fault);
+		assert.doesNotMatch(JSON.stringify(h.entries), /callback-suspended/);
+		if (fault !== "before commit") await exit();
+	}
+});
+
+for (const fault of [
+	"before notice",
+	"before start",
+	"missing receipt",
+	"late replacement",
+] as const) {
+	test(`native child delivery rejects a stale binding: ${fault}`, async (t) => {
+		const {
+			harness: h,
+			status,
+			snapshot,
+			worker,
+			exit,
+		} = await liveChild(t, {
+			config: { maxContinue: 1 },
+		});
+		const initialListeners = worker.listenerCount("close");
+		await h.openDecision();
+		await settleResponse(
+			h,
+			h.answerUnlock("Matrix requires Android.", "WAIT_CALLBACK"),
+		);
+		await h.respondPrivate(auditReply("accept", "No independent work."));
+		assert.equal(h.controller.snapshot.callbackSuspended, true);
+		if (fault === "late replacement") await exit();
+		const replace = () =>
+			snapshot("complete", {
+				processTerminal: {
+					version: 1,
+					state: "observed",
+					runId: status.runId,
+					runnerProcessInstanceId: "replacement",
+				},
+			});
+		if (fault === "before notice") await replace();
+		else await snapshot("complete");
+		h.streaming = true;
+		await h.fire("before_agent_start", {
+			type: "before_agent_start",
+			messageType: "custom",
+			message: {
+				customType: "subagent-notify",
+				details: { runs: [{ runId: status.runId }] },
+			},
+		});
+		if (fault === "before start" || fault === "late replacement")
+			await replace();
+		if (fault === "missing receipt")
+			h.branch.splice(
+				h.branch.findIndex((entry) => entry.id === "launch-receipt"),
+				1,
+			);
+		await h.fire("agent_start", { type: "agent_start" });
+		h.streaming = false;
+		await settleOnly(h);
+		assert.equal(h.controller.snapshot.locked, false);
+		assert.equal(h.controller.snapshot.callbackSuspended, false);
+		assert.equal(h.controller.snapshot.primaryAttempt, 1);
+		assert.equal(h.controller.snapshot.totalAttempt, 1);
+		assert.equal(h.triggeredTurns, 0);
+		if (fault !== "late replacement") {
+			assert.equal(worker.listenerCount("close"), initialListeners);
+			await exit();
+		}
+		assert.equal(worker.listenerCount("close"), 0);
+		assert.equal(
+			h.entries.filter((e) => JSON.stringify(e.data).includes("WAKE_FAILED"))
+				.length,
+			1,
+		);
+		assert.doesNotMatch(JSON.stringify(h.entries), /EXHAUSTED/);
+	});
+}
+
+for (const mode of [
+	"no proof",
+	"failed startup",
+	"native",
+	"announced only",
+	"lost route",
+	"takeover",
+	"demotion",
+	"native error",
+	"native abort",
+	"exit before native",
+	"late native success",
+	"late native error",
+	"display only",
+	"busy",
+	"manual",
+	"tree",
+	"shutdown",
+] as const) {
+	test(`owned local process: ${mode}`, async (t) => {
+		const {
+			harness: h,
+			events,
+			snapshot,
+			status,
+			worker,
+			exit,
+		} = await liveChild(t, {
+			config: { maxContinue: 1 },
+			hasUI: mode !== "demotion",
+			nativeAbortGate: true,
+		});
+		const hooks: unknown[] = [];
+		events.on("pi:semantic-hook:v1", (value) => hooks.push(value));
+		await h.openDecision();
+		await settleResponse(
+			h,
+			h.answerUnlock("Matrix requires Android.", "WAIT_CALLBACK"),
+		);
+		await h.respondPrivate(
+			auditReply("accept", "All remaining work requires Android."),
+		);
+		assert.equal(h.controller.snapshot.callbackSuspended, true);
+		assert.equal(h.controller.snapshot.locked, true);
+		assert.equal(h.controller.snapshot.primaryAttempt, 1);
+		assert.equal(h.controller.snapshot.totalAttempt, 1);
+		assert.match(JSON.stringify(hooks), /WAIT_CALLBACK/);
+		assert.equal(hooks.length, 1);
+		const timerCount = h.clock.records.length;
+		h.clock.advance(1000000);
+		h.runtime.reconcileIdle();
+		assert.equal(h.clock.records.length, timerCount);
+		assert.equal(h.privateDriver.children.length, 2);
+		const signal = { ...status, triggerTurn: true };
+		const proof = {
+			version: 1,
+			runId: status.runId,
+			runnerProcessInstanceId: "runner-instance",
+			state: "observed",
+		};
+		events.emit("subagent:process-terminal", {
+			...proof,
+			runnerProcessInstanceId: "foreign",
+		});
+		events.emit("subagent:async-complete", {
+			...signal,
+			completionOwnerId: "foreign",
+		});
+		if (mode === "manual") await h.unlock();
+		if (mode === "tree")
+			await h.fire("session_tree", {
+				type: "session_tree",
+				oldLeafId: "launch-receipt",
+				newLeafId: "other",
+			});
+		if (mode === "takeover")
+			h.runtime.restartLockCycle(h.ctx, { userTakeover: true });
+		if (mode === "demotion")
+			assert.ok(
+				h.hub.bind({
+					instance: createHubAttachmentInstance(),
+					sessionId: "other",
+					hasUI: true,
+				}).mainClaim,
+			);
+		if (mode === "shutdown") await h.runtime.shutdown();
+		const boundary = h.entries.length;
+		if (mode === "lost route") {
+			const listener = worker.listeners("error").at(-1);
+			assert.ok(listener);
+			worker.off("error", listener);
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			assert.equal(h.controller.snapshot.locked, false);
+		}
+		if (mode === "failed startup")
+			await snapshot("failed", {
+				error: "Subagent runner startup failed: secret",
+			});
+		if (mode === "busy") h.pendingMessages = true;
+		if (mode === "exit before native") {
+			h.pendingMessages = true;
+			await exit();
+			assert.equal(h.controller.snapshot.callbackSuspended, true);
+			h.pendingMessages = false;
+		}
+		const late = mode === "late native success" || mode === "late native error";
+		if (late) {
+			await exit();
+			assert.equal(h.controller.snapshot.locked, false);
+			assert.equal(
+				h.entries.slice(boundary).filter((e) => e.type === AI_UNLOCK_ENTRY_TYPE)
+					.length,
+				1,
+			);
+		}
+		const native =
+			late ||
+			mode === "native" ||
+			mode === "native error" ||
+			mode === "native abort" ||
+			mode === "exit before native";
+		if (native || mode === "announced only" || mode === "display only") {
+			await snapshot("complete");
+			events.emit("subagent:async-complete", signal);
+			const message = {
+				role: "custom",
+				customType: "subagent-notify",
+				details: { runs: [{ runId: status.runId }] },
+				content: "Child result",
+				display: true,
+			};
+			if (mode !== "display only") {
+				h.streaming = true;
+				await h.fire("before_agent_start", {
+					type: "before_agent_start",
+					messageType: "custom",
+					message,
+				});
+				if (mode !== "announced only")
+					await h.fire("agent_start", { type: "agent_start" });
+			}
+			if (mode !== "announced only")
+				await h.fire("message_start", { type: "message_start", message });
+		}
+		if (!late && mode !== "exit before native") await exit();
+		if (mode === "announced only") {
+			h.streaming = false;
+			await settleOnly(h);
+		}
+		if (mode === "busy") {
+			assert.equal(h.controller.snapshot.callbackSuspended, true);
+			h.pendingMessages = false;
+			await settleOnly(h);
+		}
+		if (mode !== "no proof") {
+			events.emit("subagent:process-terminal", proof);
+			events.emit("subagent:async-complete", signal);
+		}
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(h.triggeredTurns, 0);
+		assert.equal(worker.listenerCount("close"), 0);
+		if (["manual", "tree", "shutdown", "demotion", "takeover"].includes(mode)) {
+			assert.equal(h.entries.length, boundary);
+			return;
+		}
+		assert.equal(h.controller.snapshot.callbackSuspended, false);
+		assert.equal(h.controller.snapshot.totalAttempt, 1);
+		assert.equal(h.controller.snapshot.primaryAttempt, 1);
+		if (native) {
+			assert.equal(h.controller.snapshot.locked, true);
+			h.streaming = false;
+			const failed = mode === "native error" || mode === "late native error";
+			if (failed || mode === "native abort") {
+				h.branch.push({
+					id: "parent-outcome",
+					type: "message",
+					message: {
+						role: "assistant",
+						content: [],
+						stopReason: failed ? "error" : "aborted",
+					},
+				});
+				await settleOnly(h);
+				assert.equal(h.controller.snapshot.locked, false);
+				assert.doesNotMatch(JSON.stringify(hooks), /EXHAUSTED/);
+				assert.match(
+					JSON.stringify(h.entries),
+					failed ? /run ended in error/ : /run aborted/,
+				);
+				return;
+			}
+			await settleOnly(h);
+			assert.match(JSON.stringify(hooks), /EXHAUSTED/);
+			if (!late) assert.doesNotMatch(JSON.stringify(h.entries), /WAKE_FAILED/);
+		} else {
+			assert.equal(h.controller.snapshot.locked, false);
+			const notice = h.entries
+				.slice(boundary)
+				.filter((entry) => entry.type === AI_UNLOCK_ENTRY_TYPE);
+			assert.equal(notice.length, 1);
+			assert.match(
+				JSON.stringify(notice),
+				mode === "failed startup" ? /startup failed/ : /incomplete/,
+			);
+			assert.doesNotMatch(JSON.stringify(notice), /secret/);
+		}
+	});
+}
+
+function createGitHubCallbackHarness(
 	options?: Parameters<typeof createHarness>[0],
 ) {
 	let finish!: (result: GitHubRunTerminal) => void;
@@ -10305,7 +11243,7 @@ function createVerifiedCallbackHarness(
 }
 
 async function beginVerifiedCallbackTurn(
-	harness: ReturnType<typeof createVerifiedCallbackHarness>,
+	harness: ReturnType<typeof createGitHubCallbackHarness>,
 ): Promise<void> {
 	harness.completeTestWake();
 	await Promise.resolve();
@@ -10325,7 +11263,7 @@ async function beginVerifiedCallbackTurn(
 
 test("WAIT_CALLBACK retains the lock, spends one unit, and stays quiet until callback work", async () => {
 	const hooks: string[] = [];
-	const harness = createVerifiedCallbackHarness({
+	const harness = createGitHubCallbackHarness({
 		config: {
 			reasonTypes: ["JOB_DONE", "WAIT_USER", "JOB_BLOCKED", "WAIT_CALLBACK"],
 		},
@@ -10335,7 +11273,7 @@ test("WAIT_CALLBACK retains the lock, spends one unit, and stays quiet until cal
 	await harness.openDecision();
 	await settleResponse(
 		harness,
-		harness.answerUnlock("Waiting for the subagent callback.", "WAIT_CALLBACK"),
+		harness.answerUnlock("Waiting for CI.", "WAIT_CALLBACK"),
 	);
 	assert.equal(harness.controller.snapshot.locked, true);
 	assert.equal(harness.controller.snapshot.callbackSuspended, true);
@@ -10433,7 +11371,7 @@ async function suspendForCallback(harness: Harness): Promise<void> {
 	await harness.openDecision();
 	await settleResponse(
 		harness,
-		harness.answerUnlock("Waiting for the subagent callback.", "WAIT_CALLBACK"),
+		harness.answerUnlock("Waiting for CI.", "WAIT_CALLBACK"),
 	);
 	assert.equal(harness.controller.snapshot.callbackSuspended, true);
 }
@@ -10444,7 +11382,7 @@ const CALLBACK_REASONS = {
 
 test("private progress row retires WAIT_CALLBACK publication when ordinary work resumes", async () => {
 	const hooks: string[] = [];
-	const harness = createVerifiedCallbackHarness({
+	const harness = createGitHubCallbackHarness({
 		config: CALLBACK_REASONS,
 		omitPersistedEntryTypes: ["pi-continue-watchdog:ai-unlock"],
 		onHook: (name) => hooks.push(name),
@@ -10528,13 +11466,13 @@ test("private progress row retires WAIT_CALLBACK publication when ordinary work 
 });
 
 test("manual unlock and actual ordinary work end callback suspension", async () => {
-	const manual = createVerifiedCallbackHarness({ config: CALLBACK_REASONS });
+	const manual = createGitHubCallbackHarness({ config: CALLBACK_REASONS });
 	await suspendForCallback(manual);
 	await manual.unlock();
 	assert.equal(manual.controller.snapshot.locked, false);
 	assert.equal(manual.controller.snapshot.callbackSuspended, false);
 
-	const human = createVerifiedCallbackHarness({ config: CALLBACK_REASONS });
+	const human = createGitHubCallbackHarness({ config: CALLBACK_REASONS });
 	await suspendForCallback(human);
 	human.streaming = true;
 	await human.fire("agent_start", { type: "agent_start" });
@@ -10551,7 +11489,7 @@ test("manual unlock and actual ordinary work end callback suspension", async () 
 
 test("restart, shutdown, and history reopen never restore or signal a suspension", async () => {
 	// A fresh lock cycle (session replacement / restart) clears suspension.
-	const restarted = createVerifiedCallbackHarness({ config: CALLBACK_REASONS });
+	const restarted = createGitHubCallbackHarness({ config: CALLBACK_REASONS });
 	await suspendForCallback(restarted);
 	restarted.runtime.restartLockCycle();
 	assert.equal(restarted.controller.snapshot.callbackSuspended, false);
@@ -10559,7 +11497,7 @@ test("restart, shutdown, and history reopen never restore or signal a suspension
 
 	// Shutdown: late lifecycle events publish nothing and dispatch nothing.
 	const hooks: string[] = [];
-	const stopped = createVerifiedCallbackHarness({
+	const stopped = createGitHubCallbackHarness({
 		config: CALLBACK_REASONS,
 		onHook: (name) => hooks.push(name),
 	});
@@ -10708,7 +11646,7 @@ test("callback status publication failures keep the charged suspension without f
 	for (const fault of ["absent", "unreadable", "throws", "busy"] as const) {
 		const hooks: string[] = [];
 		let statusUnreadable = false;
-		const harness = createVerifiedCallbackHarness({
+		const harness = createGitHubCallbackHarness({
 			hasUI: false,
 			config: CALLBACK_REASONS,
 			onHook: (name) => hooks.push(name),
@@ -10788,7 +11726,7 @@ test("aggregate busy after an accepted callback suspension defers only its signa
 	const hooks: string[] = [];
 	let harnessRef: Harness | null = null;
 	let child: HubAttachment | null = null;
-	const harness = createVerifiedCallbackHarness({
+	const harness = createGitHubCallbackHarness({
 		config: CALLBACK_REASONS,
 		onHook: (name) => hooks.push(name),
 		// The quiet status append happens after the guarded commit; a child
@@ -10877,7 +11815,134 @@ test("UI-only status publication resists synchronous same-idle reentry", async (
 	assert.equal(harness.controller.snapshot.locked, false);
 });
 
-test("private file prompt and validation derive effective custom constraints without registration", async () => {
+test("host reason policy preserves family, custom identity and incomplete pauses", async () => {
+	for (const [reasonTypes, expected] of [
+		[["job_DONE", "Job_Blocked"], "JOB_BLOCKED"],
+		[["NeedReview", "shipped"], "NEEDREVIEW"],
+		[["ß"], "SS"],
+		[["JOB_DONE"], "CONFIGURATION"],
+	] as const) {
+		const hooks: string[] = [];
+		const h = createHarness({
+			config: { reasonTypes, continueReasonTypes: ["WAIT_CALLBACK"] },
+			onHook: (name) => hooks.push(name),
+			watchGitHubRun: async () =>
+				assert.fail("disabled callback must not probe"),
+		});
+		h.branch.push(
+			userEntry(
+				"scope",
+				"Verify https://github.com/example/owned/actions/runs/1482",
+			),
+		);
+		await startIdle(h);
+		await h.openDecision();
+		await settleResponse(
+			h,
+			h.answerUnlock("Matrix needs CI.", "WAIT_CALLBACK"),
+		);
+		await settleOnly(h);
+		const stops = h.entries.filter((e) => e.type === AI_UNLOCK_ENTRY_TYPE);
+		assert.equal(stops.length, 1);
+		assert.equal(
+			(stops[0].data as { reasonType: string }).reasonType,
+			expected,
+		);
+		assert.match(JSON.stringify(stops[0].data), /paused-unlocked/);
+		assert.equal(h.controller.snapshot.locked, false);
+		assert.equal(h.controller.snapshot.totalAttempt, 0);
+		assert.equal(h.privateDriver.children[0].prompts.length, 1);
+		assert.equal(h.triggeredTurns, 0);
+		if (expected === "CONFIGURATION") assert.ok(!hooks.includes("user-ready"));
+	}
+	const progress = createHarness({
+		config: { continueReasonTypes: ["CheckAgain"] },
+	});
+	await startIdle(progress);
+	await progress.openDecision();
+	await settleResponse(progress, progress.answerContinue());
+	assert.match(JSON.stringify(progress.sent), /CHECKAGAIN/);
+});
+
+test("verified terminal CI uses the configured progress family in the ordinary hook", async () => {
+	const events = createEventBus();
+	const hooks: unknown[] = [];
+	events.on("pi:semantic-hook:v1", (value) => hooks.push(value));
+	const h = createHarness({
+		events,
+		config: {
+			reasonTypes: ["wait_callback"],
+			continueReasonTypes: ["CheckAgain"],
+		},
+		watchGitHubRun: async (_pi, run) => ({
+			kind: "terminal",
+			run,
+			headSha: "a".repeat(40),
+			conclusion: "success",
+		}),
+	});
+	h.branch.push(
+		userEntry(
+			"scope",
+			"Verify https://github.com/example/owned/actions/runs/1482",
+		),
+	);
+	await startIdle(h);
+	await h.openDecision();
+	await settleResponse(h, h.answerUnlock("Matrix needs CI.", "WAIT_CALLBACK"));
+	assert.equal(h.triggeredTurns, 1);
+	assert.equal(h.controller.snapshot.callbackSuspended, false);
+	assert.match(
+		JSON.stringify(h.sent),
+		/CHECKAGAIN.*does not authorize publication/,
+	);
+	assert.deepEqual(hooks, []);
+	await observeContinuationStart(h);
+	h.streaming = false;
+	await settleOnly(h);
+	assert.match(
+		JSON.stringify(hooks),
+		/watchdog-continued.*REASON_TYPE.*CHECKAGAIN.*REASON.*Verify remaining/,
+	);
+});
+
+test("policy removed during registration cancels the provisional route without charging", async () => {
+	const reasonTypes = ["JOB_DONE", "wait_callback"];
+	let cancelled = 0;
+	const h = createHarness({
+		config: { reasonTypes },
+		watchGitHubRun: async (_pi, run) => {
+			reasonTypes.pop();
+			return {
+				kind: "watching",
+				run,
+				completion: new Promise<GitHubRunTerminal>(() => {}),
+				cancel() {
+					cancelled++;
+				},
+			};
+		},
+	});
+	h.branch.push(
+		userEntry(
+			"scope",
+			"Verify https://github.com/example/owned/actions/runs/1482",
+		),
+	);
+	await startIdle(h);
+	await h.openDecision();
+	await settleResponse(h, h.answerUnlock("Matrix needs CI.", "WAIT_CALLBACK"));
+	assert.equal(cancelled, 1);
+	assert.equal(h.controller.snapshot.totalAttempt, 0);
+	assert.equal(h.controller.snapshot.locked, false);
+	assert.match(
+		JSON.stringify(h.entries),
+		/CONFIGURATION.*configured reason policy changed/,
+	);
+	assert.equal(h.triggeredTurns, 0);
+});
+
+test("private file prompts omit configured reasons and the host maps the result", async () => {
 	const harness = createHarness({
 		config: {
 			reasonTypes: ["NeedReview", "shipped"],
@@ -10887,13 +11952,16 @@ test("private file prompt and validation derive effective custom constraints wit
 	await startIdle(harness);
 	await harness.openDecision();
 	const prompt = harness.privateDriver.children[0]?.prompts[0] ?? "";
-	assert.match(prompt, /NeedReview/);
-	assert.match(prompt, /shipped/);
-	assert.match(prompt, /verifying/);
+	assert.doesNotMatch(prompt, /NeedReview|shipped|verifying/);
+	assert.match(prompt, /BLOCKED/);
 	assert.deepEqual(harness.registeredTools, []);
 	await settleResponse(
 		harness,
-		harness.answerUnlock("Old default not configured.", "JOB_DONE"),
+		harness.answerRaw({
+			action: "unlock",
+			reason_type: "JOB_DONE",
+			reason_content: "Old payload.",
+		}),
 	);
 	assert.equal(harness.controller.snapshot.invalidDecisionAttempts, 1);
 	assert.equal(harness.controller.snapshot.locked, true);
@@ -11131,7 +12199,13 @@ test("compatible mixed-case JSON input keeps preparation and accepted normalizat
 		),
 		{ action: "unlock", reason_type: "JOB_DONE", reason_content: "All done." },
 	);
-	await settleResponse(harness, harness.answerRaw(args));
+	await settleResponse(
+		harness,
+		harness.answerRaw({
+			action: " Done ",
+			reason_content: args.reason_content,
+		}),
+	);
 	assert.equal(harness.controller.snapshot.locked, false);
 	const status = harness.entries.find(
 		(entry) => entry.type === "pi-continue-watchdog:ai-unlock",
@@ -11171,7 +12245,7 @@ test("valid private correction after invalid payload executes once in same child
 	);
 	assert.match(
 		harness.privateDriver.children[0]?.prompts[1] ?? "",
-		/Invalid action\.[\s\S]*action \(continue or unlock\)/,
+		/Invalid action\.[\s\S]*DONE[\s\S]*CONTINUE[\s\S]*BLOCKED/,
 	);
 	await settleResponse(harness, harness.answerUnlock());
 	assert.equal(

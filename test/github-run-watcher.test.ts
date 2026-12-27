@@ -309,6 +309,22 @@ for (const conclusion of ["success", "failure", "cancelled"] as const) {
 	});
 }
 
+test("the first verified head pins a URL-only wait across completion", async () => {
+	const { pi } = fixture(
+		result("in_progress"),
+		result("completed", "success", { headSha: "b".repeat(40) }),
+	);
+	const watcher = await watchGitHubRun(
+		pi,
+		run,
+		cwd,
+		new AbortController().signal,
+		() => ({ started: Promise.resolve(true), closed: Promise.resolve(0) }),
+	);
+	assert.equal(watcher.kind, "watching");
+	assert.equal((await watcher.completion).kind, "unavailable");
+});
+
 test("watch waits for a spawn receipt, then re-reads the bound run's real conclusion", async () => {
 	const { pi, calls } = fixture(
 		result("in_progress"),

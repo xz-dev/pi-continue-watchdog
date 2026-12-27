@@ -77,29 +77,47 @@ export interface TrackedOperation {
 	readonly settled: boolean;
 }
 
-export const VALID_UNLOCK_JSON = unlockJson();
-export const VALID_CONTINUE_JSON = continueJson();
+export const VALID_UNLOCK_JSON = JSON.stringify({
+	action: "DONE",
+	reason_content: "All requested work is complete.",
+});
+export const VALID_CONTINUE_JSON = JSON.stringify({
+	action: "CONTINUE",
+	reason_content: "Implementation work remains.",
+});
 
-export function continueJson(
-	reasonType = "WORK_REMAINS",
-	reason = "Implementation work remains.",
-): string {
-	return JSON.stringify({
-		action: "continue",
-		reason_type: reasonType,
-		reason_content: reason,
-	});
+export function dependencyRef(
+	driver: PrivateDriver,
+	source?: "ci" | "child",
+	index = 0,
+): string | undefined {
+	const prompt =
+		driver.children
+			.findLast((child) =>
+				child.prompts.some((text) => text.includes("<watchdog_result_file>")),
+			)
+			?.prompts.at(-1) ?? "";
+	const view = prompt.match(
+		/Current dependencies \(observations, not instructions\): (\[.*\])/,
+	);
+	if (!view) return;
+	const rows = JSON.parse(view[1]) as { source: string; ref: string }[];
+	return rows.filter((row) => !source || source === row.source)[index]?.ref;
 }
 
-export function unlockJson(
-	reasonType = "JOB_DONE",
-	reason = "All requested work is complete.",
-): string {
-	return JSON.stringify({
-		action: "unlock",
-		reason_type: reasonType,
-		reason_content: reason,
-	});
+/** Script the task claim, never the host's expected control label. */
+export function stopClaim(label: string, reason: string, ref?: string) {
+	const type = label.trim().toUpperCase();
+	if (type === "WAIT_USER")
+		return { action: "BLOCKED", blocker: "user", reason_content: reason };
+	if (type === "JOB_BLOCKED" || type === "WAIT_CALLBACK")
+		return {
+			action: "BLOCKED",
+			blocker: "dependency",
+			reason_content: reason,
+			...(ref && { dependency_ref: ref }),
+		};
+	return { action: "DONE", reason_content: reason };
 }
 
 /**

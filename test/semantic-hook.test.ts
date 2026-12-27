@@ -39,8 +39,10 @@ import {
 	awaitPrivateOperation,
 	awaitPrivatePrompt,
 	createPrivateDriver,
+	dependencyRef,
 	type PrivateDriver,
 	settlePrivateDecision,
+	stopClaim,
 } from "./fixtures/private-decision-driver.js";
 
 interface TimerRecord {
@@ -126,14 +128,9 @@ function assistant(content: unknown[], stopReason = "stop"): unknown {
 }
 
 function continueArgs(
-	reasonType = "WORK_REMAINS",
 	reason = "Implementation work remains.",
 ): Record<string, unknown> {
-	return {
-		action: "continue",
-		reason_type: reasonType,
-		reason_content: reason,
-	};
+	return { action: "CONTINUE", reason_content: reason };
 }
 
 function waitArgs(
@@ -141,13 +138,6 @@ function waitArgs(
 	reason = "Waiting for automation.",
 ): Record<string, unknown> {
 	return { action: "wait", reason_content: reason, wait_seconds: waitSeconds };
-}
-
-function unlockArgs(
-	reasonType = "JOB_DONE",
-	reason = "All requested work is complete.",
-): Record<string, unknown> {
-	return { action: "unlock", reason_type: reasonType, reason_content: reason };
 }
 
 function idleDomainSnapshot(): DomainSnapshot {
@@ -470,7 +460,7 @@ function createSemanticHarness(options?: {
 				? driver.operations.length
 				: Math.max(0, driver.operations.length - 1),
 		});
-		await awaitPrivatePrompt(driver);
+		await awaitPrivatePrompt(driver, { count: driver.operations.length });
 		assert.equal(
 			harness.streaming,
 			false,
@@ -488,7 +478,16 @@ function createSemanticHarness(options?: {
 	harness.answerUnlock = (
 		reason = "All requested work is complete.",
 		reasonType = "JOB_DONE",
-	) => JSON.stringify(unlockArgs(reasonType, reason));
+	) =>
+		JSON.stringify(
+			stopClaim(
+				reasonType,
+				reason,
+				reasonType.toUpperCase() === "WAIT_CALLBACK"
+					? dependencyRef(driver, "ci")
+					: undefined,
+			),
+		);
 	harness.snapshotController = () => ({
 		locked: controller.snapshot.locked,
 		exhausted: controller.snapshot.exhausted,
@@ -1198,14 +1197,14 @@ test("accepted continue publishes its typed reason while unlock-free idle stays 
 	await continued.openDecision();
 	await settleResponse(
 		continued,
-		JSON.stringify(continueArgs("verifying", "Tests still need to run.")),
+		JSON.stringify(continueArgs("Tests still need to run.")),
 	);
 	assert.deepEqual(continued.received, [
 		{
 			version: 1,
 			name: "watchdog-continued",
 			values: {
-				REASON_TYPE: "VERIFYING",
+				REASON_TYPE: "WORK_REMAINS",
 				REASON: "Tests still need to run.",
 			},
 		},

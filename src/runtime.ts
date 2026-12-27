@@ -28,6 +28,11 @@ import {
 import { safeAuditText, taskEvidence } from "./audit-evidence.js";
 import { isPresentationOnlyMessage } from "./auto-lock.js";
 import {
+	type ChildDependency,
+	includesChildNotice,
+	observeChildren,
+} from "./child-dependency.js";
+import {
 	AI_UNLOCK_ENTRY_TYPE,
 	type AiUnlockEntry,
 	HUMAN_UNLOCK_ENTRY_TYPE,
@@ -77,17 +82,17 @@ import {
 	type DecisionProtocolSession,
 	type DecisionValidation,
 	decideWatchdogDisposition,
-	isWaitCallbackReasonType,
 	MALFORMED_DECISION_RESPONSE_ERROR,
 	MISSING_DECISION_CALL_ERROR,
+	matchDecisionReasonType,
 	normalizeAssistantDecisionResponse,
-	type ValidDecision,
-	validateDecisionArguments,
+	type TaskAssessment,
 } from "./decision-protocol.js";
 import type { FatalExitAdapter } from "./fatal-exit.js";
 import {
 	bindObservedGitHubRun,
 	type GitHubRunIdentity,
+	type GitHubRunTerminal,
 	type GitHubWatchRegistration,
 	parseObservedGitHubRun,
 	sameGitHubRun,
@@ -103,7 +108,6 @@ import type {
 import {
 	type AuthorizedWorkEvidence,
 	buildAuthorizedVerificationStep,
-	buildExternalWakeVerificationStep,
 	captureAuthorizedWorkEvidence,
 	explicitVerificationStep,
 	hasExplicitWorkHold,
@@ -225,6 +229,7 @@ type AskRelay = {
 };
 
 interface ActiveDecision {
+	dependencyCheck?: string;
 	askRelay?: AskRelay;
 	readonly decisionId: number;
 	readonly exchangeId: string;
@@ -303,13 +308,14 @@ type WatchdogFailure = {
 		| "review-not-submitted"
 		| "review-no-answer"
 		| "review-insufficient-evidence"
-		| "external-wake-verification";
+		| "dependency-check";
 	/** Conservative next check derived from current user authorization. */
 	readonly nextStep: string;
 };
 
 interface PendingFinalization {
 	readonly failure?: WatchdogFailure;
+	readonly reconcileWait?: () => DecisionProtocolPlan | undefined;
 	readonly active: ActiveDecision;
 	readonly cycleId: number;
 	readonly plan: DecisionProtocolPlan;
@@ -647,12 +653,16 @@ function stagedVerdictArguments(validation: DecisionValidation): unknown {
 	};
 }
 
-type ObservedRunSelection =
-	| { readonly kind: "none" | "ambiguous" }
-	| { readonly kind: "found"; readonly run: GitHubRunIdentity };
+type Dependency =
+	| ChildDependency
+	| { source: "ci"; run: GitHubRunIdentity; status: string };
 
 function runIdentityKey(run: GitHubRunIdentity): string {
 	return `${run.repository.toLowerCase()}/${run.runId}`;
+}
+
+function terminalCheckKey(value: GitHubRunTerminal) {
+	return `${runIdentityKey(value.run)}:${value.headSha.toLowerCase()}:${value.conclusion}:remaining`;
 }
 
 function trustedRunUrls(text: string): GitHubRunIdentity[] {
@@ -690,23 +700,51 @@ function jsonRowsFromToolText(text: string): unknown[] {
 	return rows;
 }
 
-/**
- * Select one exact externally observed GitHub run without consulting a task
- * ledger. Explicit trusted user URLs are authority; structured tool rows can
- * corroborate or supply the revision. Multiple distinct runs stay ambiguous.
- */
-function selectObservedGitHubRun(
+/** Scope the view to the latest task, retaining the launch on an explicit resumption. */
+function dependencyView(
+	ctx: ExtensionContext,
+	children: ReturnType<typeof observeChildren>,
 	evidence: AuthorizedWorkEvidence,
-): ObservedRunSelection {
+) {
+	const branch = ctx.sessionManager.getBranch();
+	const task = evidence.inputs.findLast(
+		(input) => !isExplicitWorkResumption(input.text),
+	);
+	const start = task && branch.findIndex((entry) => entry.id === task.id);
+	const scope =
+		start !== undefined && start >= 0 ? branch.slice(start) : branch;
+	const scoped = captureAuthorizedWorkEvidence(ctx.sessionManager, scope);
+	const candidates = new Map<string, Dependency>();
+	const rows: { ref: string; source: string; label: string; state: string }[] =
+		[];
+	const add = (dependency: Dependency, label: string, state: string) => {
+		if (rows.length >= 8) return;
+		const ref = `D${randomUUID()}`;
+		candidates.set(ref, dependency);
+		rows.push({ ref, source: dependency.source, label, state });
+	};
+	if (children) {
+		const seen = new Set<string>();
+		for (let index = scope.length - 1; index >= 0 && rows.length < 8; index--) {
+			const child = children.identify(scope[index]);
+			if (!child || seen.has(child.runId)) continue;
+			seen.add(child.runId);
+			add(child, `Local launch ${seen.size} (newest first)`, child.state());
+		}
+	}
 	const explicit = new Map<string, GitHubRunIdentity>();
-	for (const text of evidence.trustedUserText)
+	for (const text of scoped.trustedUserText)
 		for (const run of trustedRunUrls(text))
 			explicit.set(runIdentityKey(run), run);
 	const observed = new Map<
 		string,
-		{ readonly run: GitHubRunIdentity; readonly shas: Set<string> }
+		{
+			readonly run: GitHubRunIdentity;
+			readonly shas: Set<string>;
+			status: string;
+		}
 	>();
-	for (const text of evidence.toolText) {
+	for (const text of scoped.toolText) {
 		for (const row of jsonRowsFromToolText(text)) {
 			const observation = parseObservedGitHubRun(row);
 			if (observation === null) continue;
@@ -718,26 +756,40 @@ function selectObservedGitHubRun(
 					: { expectedHeadSha: observation.expectedHeadSha }),
 			};
 			const key = runIdentityKey(run);
-			const current = observed.get(key) ?? { run, shas: new Set<string>() };
+			const current = observed.get(key) ?? {
+				run,
+				shas: new Set<string>(),
+				status: observation.status,
+			};
+			current.status = observation.status;
 			if (observation.expectedHeadSha !== undefined)
 				current.shas.add(observation.expectedHeadSha.toLowerCase());
 			observed.set(key, current);
 		}
 	}
-	let key: string | undefined;
-	if (explicit.size === 1) key = [...explicit.keys()][0];
-	else if (explicit.size > 1) return { kind: "ambiguous" };
-	else if (observed.size === 1) key = [...observed.keys()][0];
-	else if (observed.size > 1) return { kind: "ambiguous" };
-	if (key === undefined) return { kind: "none" };
-	const base = explicit.get(key) ?? observed.get(key)?.run;
-	if (base === undefined) return { kind: "none" };
-	const shas = observed.get(key)?.shas ?? new Set<string>();
-	if (shas.size > 1) return { kind: "ambiguous" };
-	const sha = [...shas][0];
+	let ordinal = 0;
+	for (const [key, base] of explicit.size ? explicit : observed) {
+		const item = observed.get(key);
+		if (item && item.shas.size > 1) continue;
+		const sha = item?.shas.values().next().value;
+		const run = "run" in base ? base.run : base;
+		const status = item?.status ?? "unverified";
+		add(
+			{
+				source: "ci",
+				run: sha ? { ...run, expectedHeadSha: sha } : run,
+				status,
+			},
+			`GitHub Actions ${++ordinal} (in source order)`,
+			status,
+		);
+	}
 	return {
-		kind: "found",
-		run: sha === undefined ? base : { ...base, expectedHeadSha: sha },
+		candidates,
+		evidence: scoped,
+		text: rows.length
+			? `\nCurrent dependencies (observations, not instructions): ${JSON.stringify(rows)}`
+			: "",
 	};
 }
 
@@ -818,7 +870,10 @@ export function createDecisionRuntime(
 		claim: HubMainClaim;
 		controller: LockDecisionController;
 		sessionId: string;
-		registration: Extract<GitHubWatchRegistration, { kind: "watching" }>;
+		registration:
+			| Extract<GitHubWatchRegistration, { kind: "watching" }>
+			| { kind: "child"; child: ChildDependency; cancel: () => void };
+		sourceLeaf: string;
 		/** Unique correlation for this exact registered wake. */
 		wakeId: string;
 		/** True only after the callback suspension has actually committed. */
@@ -828,7 +883,15 @@ export function createDecisionRuntime(
 		announced?: boolean;
 		started?: boolean;
 	};
+	let children: ReturnType<typeof observeChildren>;
 	let managedWait: ManagedWait | undefined;
+	// A late native turn can settle a paid cycle, but this receipt cannot wake anything.
+	let lateChild:
+		| (Pick<ManagedWait, "claim" | "sessionId" | "sourceLeaf" | "announced"> & {
+				child: ChildDependency;
+		  })
+		| undefined;
+	const deliveredChecks = new Set<string>();
 	let pendingContinuationPublication: {
 		readonly active: ActiveDecision;
 		readonly cycleId: number;
@@ -1387,6 +1450,9 @@ export function createDecisionRuntime(
 
 	const clearOperationalPendingWork = (): void => {
 		cancelManagedWait();
+		lateChild = undefined;
+		children?.end();
+		deliveredChecks.clear();
 		const displayed = visiblePrivateDecision;
 		const previousPublicationCycle = publicationCycle;
 		publicationCycle += 1;
@@ -1847,6 +1913,14 @@ export function createDecisionRuntime(
 			return;
 		}
 		retireManagedWait(wait);
+		if (wait.registration.kind === "child" && wait.committed) {
+			lateChild = {
+				child: wait.registration.child,
+				claim: wait.claim,
+				sessionId: wait.sessionId,
+				sourceLeaf: wait.sourceLeaf,
+			};
+		}
 		const transition = wait.controller.unlock();
 		applyTransition(transition, ctx, {
 			claim: wait.claim,
@@ -1891,7 +1965,26 @@ export function createDecisionRuntime(
 		}
 		if (!allIdleForClaim(wait.claim) || !ctx.isIdle() || hasPendingMessages())
 			return;
+		if (
+			!ctx.sessionManager
+				.getBranch()
+				.some((entry) => entry.id === wait.sourceLeaf)
+		) {
+			failManagedWait(
+				ctx,
+				wait,
+				"The dependency no longer belongs to this branch. Check unfinished work before resuming.",
+			);
+			return;
+		}
 		let result = wait.result;
+		if (wait.registration.kind === "child") {
+			// An announcement is only correlation. A host that is idle with no queued
+			// work did not start a parent turn, even if it announced one.
+			if (!wait.started && result.kind === "unavailable")
+				failManagedWait(ctx, wait, result.reason);
+			return;
+		}
 		if (
 			result.kind === "terminal" &&
 			(!sameGitHubRun(result.run, wait.registration.run) ||
@@ -1954,10 +2047,65 @@ export function createDecisionRuntime(
 		}
 	};
 
+	const incompleteChild = (state: string) => ({
+		kind: "unavailable" as const,
+		reason: `Local child: ${state}. Work remains incomplete. Inspect the child outcome before resuming.`,
+	});
+
+	const childDeliveryState = (
+		ctx: ExtensionContext,
+		wait: Pick<ManagedWait, "claim" | "sessionId" | "sourceLeaf">,
+		child: ChildDependency,
+	) => {
+		if (
+			!owns(wait.claim) ||
+			ctx.sessionManager.getSessionId() !== wait.sessionId
+		)
+			return "unverified";
+		const branch = ctx.sessionManager.getBranch();
+		const receipt = branch.find((entry) => entry.id === child.entryId);
+		if (
+			!receipt ||
+			children?.identify(receipt)?.runId !== child.runId ||
+			!branch.some((entry) => entry.id === wait.sourceLeaf)
+		)
+			return "unverified";
+		return child.state();
+	};
+
+	const childChanged = (id: string) => {
+		const wait = managedWait;
+		if (
+			wait?.registration.kind !== "child" ||
+			wait.registration.child.runId !== id ||
+			wait.started
+		)
+			return;
+		// Give an already queued native notification precedence. Never launch a competing turn.
+		setImmediate(() => {
+			if (
+				managedWait !== wait ||
+				wait.registration.kind !== "child" ||
+				wait.started ||
+				!owns(wait.claim)
+			)
+				return;
+			const state = wait.registration.child.state();
+			if (state === "running") return;
+			wait.result = incompleteChild(state);
+			drainManagedWait();
+		});
+	};
+
 	const settleManagedWake = (ctx: ExtensionContext): void => {
 		const wait = managedWait;
 		if (wait === undefined) return;
 		if (!wait.started) {
+			if (wait.registration.kind === "child") {
+				wait.announced = false;
+				drainManagedWait();
+				return;
+			}
 			if (wait.dispatching && ctx.isIdle() && !hasPendingMessages())
 				failManagedWait(
 					ctx,
@@ -2279,6 +2427,7 @@ export function createDecisionRuntime(
 		const sourceSession = ctx.sessionManager.getSessionId();
 		const sourceLeaf = ctx.sessionManager.getLeafId();
 		const evidence = captureAuthorizedWorkEvidence(ctx.sessionManager);
+		const dependencies = dependencyView(ctx, children, evidence);
 		const latestInput =
 			evidence.trustedUserText.findLast((text) => text.trim()) ?? "";
 		const scopeBoundary =
@@ -2289,7 +2438,13 @@ export function createDecisionRuntime(
 					explicitVerificationStep(text) !== undefined,
 			) ?? "";
 		const userHold = hasExplicitWorkHold(scopeBoundary);
-		const requestedVerification = explicitVerificationStep(latestInput);
+		const requestedVerification = explicitVerificationStep(
+			isExplicitWorkResumption(latestInput)
+				? (evidence.inputs.findLast(
+						(input) => !isExplicitWorkResumption(input.text),
+					)?.text ?? "")
+				: latestInput,
+		);
 		// Provenance only identifies the speaker. A new cycle needs a usable
 		// verification request or explicit resumption before recovery can run.
 		// In a live cycle a prior accepted handoff establishes continuity,
@@ -2374,21 +2529,52 @@ export function createDecisionRuntime(
 				}
 			}
 		};
-		const planFor = (decision: ValidDecision): DecisionProtocolPlan =>
-			decision.kind === "continue"
-				? {
-						outcome: "continue",
-						cycleId: active.protocol.currentCycleId,
-						reasonType: decision.reasonType,
-						reason: decision.reason,
-					}
-				: {
-						outcome: "unlock",
-						cycleId: active.protocol.currentCycleId,
-						reasonType: decision.reasonType,
-						reason: decision.reason,
-						callback: isWaitCallbackReasonType(decision.matchedReasonType),
-					};
+		const cycleId = active.protocol.currentCycleId;
+		const progressLabel = (preferred: string) => {
+			const matchedReasonType =
+				matchDecisionReasonType(preferred, config.continueReasonTypes) ??
+				config.continueReasonTypes[0];
+			return { matchedReasonType, reasonType: matchedReasonType.toUpperCase() };
+		};
+		const stopPlan = (
+			preferred: string,
+			reason: string,
+		): Extract<DecisionProtocolPlan, { outcome: "unlock" }> => {
+			const label =
+				matchDecisionReasonType(preferred, config.reasonTypes) ??
+				config.reasonTypes.find(
+					(type) => !matchDecisionReasonType(type, BUILT_IN_CONFIG.reasonTypes),
+				);
+			return {
+				outcome: "unlock",
+				cycleId,
+				callback: false,
+				paused: preferred !== "JOB_DONE",
+				configurationFailure: !label,
+				matchedReasonType: label,
+				reasonType: label?.toUpperCase() ?? "CONFIGURATION",
+				reason: label
+					? reason
+					: `No configured label for ${preferred}. Automatic work paused. ${reason}`,
+			};
+		};
+		const planFor = (decision: TaskAssessment): DecisionProtocolPlan => {
+			if (decision.kind === "continue")
+				return {
+					outcome: "continue",
+					cycleId,
+					...progressLabel("WORK_REMAINS"),
+					reason: decision.reason,
+				};
+			return stopPlan(
+				decision.kind === "done"
+					? "JOB_DONE"
+					: decision.blocker === "user"
+						? "WAIT_USER"
+						: "JOB_BLOCKED",
+				decision.reason,
+			);
+		};
 		const projectReview = () =>
 			buildUnlockReviewProjection(
 				ctx.sessionManager.buildContextEntries(),
@@ -2527,7 +2713,7 @@ export function createDecisionRuntime(
 			if (current()) silentlyAbandonDecision();
 			return;
 		}
-		let pendingStop: ValidDecision | undefined;
+		let pendingStop: TaskAssessment | undefined;
 		let objections = 0;
 		let dispute: string | undefined;
 		let submittedReview: { auditorId: string; round: number } | undefined;
@@ -2576,6 +2762,7 @@ export function createDecisionRuntime(
 						questionnaireAvailable(),
 						privateAudit,
 					) +
+					dependencies.text +
 					(supplement ? `\n\n${supplement}` : "") +
 					askHistory +
 					(feedback ? `\n\n${feedback}` : ""),
@@ -2589,7 +2776,7 @@ export function createDecisionRuntime(
 						rejection,
 						questionnaireAvailable(),
 						privateAudit,
-					),
+					) + dependencies.text,
 				onProgress: (progress) => {
 					if (current()) observePrivateProgress(active, progress);
 				},
@@ -2637,7 +2824,7 @@ export function createDecisionRuntime(
 					}
 					if (privateAudit && observation.outcome.kind === "valid") {
 						const candidate = observation.outcome.decision;
-						pendingStop = candidate.kind === "unlock" ? candidate : undefined;
+						pendingStop = candidate.kind !== "continue" ? candidate : undefined;
 					}
 					if (observation.outcome.kind === "invalid" && observation.attempt < 3)
 						controller.restoreInvalidDecisionAttempts(
@@ -2656,6 +2843,7 @@ export function createDecisionRuntime(
 				audit: privateAudit
 					? {
 							priorRejections,
+							dependencies: dependencies.text,
 							advisoryInput: () =>
 								advisoryInput(macro ?? projectReview(), evidence.inputs),
 							evidence: () =>
@@ -2813,24 +3001,7 @@ export function createDecisionRuntime(
 					error: result.error,
 				};
 			} else {
-				const validation = validateDecisionArguments(
-					{
-						action: result.decision.kind,
-						reason_type: result.decision.matchedReasonType,
-						reason_content: result.decision.reason,
-						...(result.decision.kind === "continue" &&
-							result.decision.askOnly && {
-								ask_only: true,
-							}),
-					},
-					config.reasonTypes,
-					config.continueReasonTypes,
-				);
-				if (!validation.valid)
-					throw new Error(
-						"The private decision no longer satisfies the active reason policy.",
-					);
-				plan = planFor(validation.decision);
+				plan = planFor(result.decision);
 			}
 			if (userHold) {
 				const cancelled = isExplicitWorkCancellation(scopeBoundary);
@@ -2853,26 +3024,14 @@ export function createDecisionRuntime(
 				(initialAsk ||
 					(plan.outcome === "unlock" && reviewDisposition === "ask_only"))
 			) {
-				const pause =
-					plan.outcome === "unlock"
-						? plan
-						: {
-								outcome: "unlock" as const,
-								cycleId: active.protocol.currentCycleId,
-								callback: false,
-								reasonType: "WAIT_USER",
-								reason:
-									"The user decision is still needed; the watchdog could not open the questionnaire.",
-							};
-				const reasonType =
-					plan.outcome === "continue"
-						? plan.reasonType
-						: config.continueReasonTypes[0]?.toUpperCase();
+				const pause = stopPlan(
+					"WAIT_USER",
+					"The user decision is still needed; the watchdog could not open the questionnaire.",
+				);
 				plan = pause;
 				if (
 					typeof askUserId === "string" &&
 					typeof askReplyId === "string" &&
-					reasonType &&
 					canRelayAsk()
 				) {
 					active.askRelay = {
@@ -2880,25 +3039,18 @@ export function createDecisionRuntime(
 						userEntryId: askUserId,
 						replyEntryId: askReplyId,
 						available: canRelayAsk,
-						pause: pause.callback
-							? {
-									...pause,
-									callback: false,
-									reasonType: "WAIT_USER",
-									reason:
-										"The user decision is still needed; the watchdog could not open the questionnaire.",
-								}
-							: pause,
+						pause,
 					};
 					plan = {
 						outcome: "continue",
 						cycleId: active.protocol.currentCycleId,
-						reasonType,
+						...progressLabel("WORK_REMAINS"),
 						reason:
 							"Use ask_user_question to ask the outstanding clarification or approval from your last ordinary reply. Do not perform the action that depends on it before the user answers.",
 					};
 				}
 			}
+			let reconcileWait: PendingFinalization["reconcileWait"];
 			let failure: WatchdogFailure | undefined;
 			if (
 				result.kind === "decision-failed" &&
@@ -2908,18 +3060,100 @@ export function createDecisionRuntime(
 				failure = { stage: "private-format", nextStep: verificationStep };
 			}
 			if (plan.outcome === "unlock") {
-				const permissionBoundary =
-					plan.reasonType === "WAIT_USER" || plan.reasonType === "JOB_BLOCKED";
-				if (!permissionBoundary && plan.callback) {
-					const selection = selectObservedGitHubRun(evidence);
+				const proposal =
+					result.kind === "decision" ? result.decision : pendingStop;
+				const permissionBoundary = userHold || proposal?.kind === "blocked";
+				const callbackLabel = matchDecisionReasonType(
+					"WAIT_CALLBACK",
+					config.reasonTypes,
+				);
+				const blocker =
+					!userHold &&
+					reviewDisposition !== "ask_only" &&
+					proposal?.kind === "blocked" &&
+					proposal.blocker === "dependency"
+						? proposal
+						: undefined;
+				const selection = blocker?.dependencyRef
+					? dependencies.candidates.get(blocker.dependencyRef)
+					: undefined;
+				if (selection?.source === "child") {
+					const childPause = (state: string) =>
+						stopPlan(
+							"JOB_BLOCKED",
+							`Local child: ${state}. Work remains incomplete. Inspect the child outcome before resuming. ${proposal?.reason ?? ""}`,
+						);
+					const state = selection.state();
+					const cancel =
+						state === "running" && callbackLabel && sourceLeaf
+							? selection.register()
+							: undefined;
+					if (cancel && callbackLabel && sourceLeaf) {
+						const wait: ManagedWait = {
+							claim: active.claim,
+							controller,
+							sessionId: sourceSession,
+							sourceLeaf,
+							registration: { kind: "child", child: selection, cancel },
+							wakeId: active.exchangeId,
+							dispatching: false,
+						};
+						managedWait = wait;
+						reconcileWait = () => {
+							const latest = selection.state();
+							return latest === "running" &&
+								managedWait === wait &&
+								!wait.result
+								? undefined
+								: childPause(latest);
+						};
+						plan = {
+							...plan,
+							configurationFailure: false,
+							callback: true,
+							matchedReasonType: callbackLabel,
+							reasonType: "WAIT_CALLBACK",
+							reason: "Waiting for the selected local child to finish.",
+						};
+					} else
+						plan = childPause(
+							state === "running"
+								? "running without a verified return route"
+								: state,
+						);
+				} else if (selection?.source === "ci" && callbackLabel) {
+					const target = selection.run;
+					const check = `${runIdentityKey(target)}:${target.expectedHeadSha ?? "unknown"}:${selection.status}:inspect`;
+					const incomplete = () =>
+						stopPlan(
+							"JOB_BLOCKED",
+							`GitHub Actions ${target.repository} run ${target.runId} could not be verified. Check the run and revision before resuming.`,
+						);
+					const terminalPlan = (
+						value: GitHubRunTerminal,
+					): DecisionProtocolPlan => {
+						const key = terminalCheckKey(value);
+						if (!authorized || deliveredChecks.has(key))
+							return stopPlan(
+								"JOB_BLOCKED",
+								`GitHub Actions run ${target.runId} concluded ${value.conclusion}. Review remaining work before resuming.`,
+							);
+						active.dependencyCheck = key;
+						return {
+							outcome: "continue",
+							cycleId,
+							...progressLabel("VERIFYING"),
+							reason: `Verify remaining authorized work against GitHub Actions ${value.run.repository} run ${value.run.runId} (${value.conclusion}); this does not authorize publication or cleanup.`,
+						};
+					};
 					const run =
-						ctx.isProjectTrusted() && selection.kind === "found"
+						ctx.isProjectTrusted() && !deliveredChecks.has(check)
 							? await bindObservedGitHubRun(
 									options.pi,
-									selection.run,
+									target,
 									{
-										trustedUserText: evidence.trustedUserText,
-										toolText: evidence.toolText
+										trustedUserText: dependencies.evidence.trustedUserText,
+										toolText: dependencies.evidence.toolText
 											.flatMap(jsonRowsFromToolText)
 											.map((row) => JSON.stringify(row)),
 									},
@@ -2957,8 +3191,9 @@ export function createDecisionRuntime(
 									? registration.headSha
 									: registration.run.expectedHeadSha
 								)?.toLowerCase());
-					if (registration?.kind === "watching" && exact) {
+					if (registration?.kind === "watching" && exact && sourceLeaf) {
 						const wait: ManagedWait = {
+							sourceLeaf,
 							claim: active.claim,
 							controller,
 							sessionId: sourceSession,
@@ -2967,6 +3202,21 @@ export function createDecisionRuntime(
 							dispatching: false,
 						};
 						managedWait = wait;
+						reconcileWait = () => {
+							if (managedWait !== wait) return incomplete();
+							const early = wait.result;
+							if (!early) return;
+							if (early.kind === "unavailable")
+								return early.cause === "authentication-required"
+									? stopPlan("WAIT_USER", early.reason)
+									: incomplete();
+							return sameGitHubRun(registration.run, early.run) &&
+								(!registration.run.expectedHeadSha ||
+									registration.run.expectedHeadSha.toLowerCase() ===
+										early.headSha.toLowerCase())
+								? terminalPlan(early)
+								: incomplete();
+						};
 						void registration.completion.then(
 							(value) => {
 								if (managedWait !== wait) return;
@@ -2985,15 +3235,16 @@ export function createDecisionRuntime(
 						);
 						plan = {
 							...plan,
+							configurationFailure: false,
+							callback: true,
+							matchedReasonType: callbackLabel,
+							reasonType: "WAIT_CALLBACK",
 							reason: `Waiting for GitHub Actions ${registration.run.repository} run ${registration.run.runId}.`,
 						};
-					} else if (registration?.kind === "terminal" && exact && authorized) {
-						plan = {
-							outcome: "continue",
-							cycleId: plan.cycleId,
-							reasonType: "VERIFYING",
-							reason: `Verify remaining authorized work against GitHub Actions ${registration.run.repository} run ${registration.run.runId} (${registration.conclusion}); this does not authorize publication or cleanup.`,
-						};
+						// Reconcile a completion already settled when the registration returned.
+						await Promise.resolve();
+					} else if (registration?.kind === "terminal" && exact) {
+						plan = terminalPlan(registration);
 					} else {
 						if (registration?.kind === "watching") registration.cancel();
 						// A credential gate is not something to retry in a recovery turn.
@@ -3001,19 +3252,28 @@ export function createDecisionRuntime(
 							registration?.kind === "unavailable" &&
 							registration.cause === "authentication-required"
 						) {
-							plan = {
-								...plan,
-								callback: false,
-								reasonType: "WAIT_USER",
-								reason: registration.reason,
-							};
+							plan = stopPlan("WAIT_USER", registration.reason);
 						} else {
-							failure = {
-								stage: reviewFailure ?? "external-wake-verification",
-								nextStep: authorized ? buildExternalWakeVerificationStep() : "",
-							};
+							plan = incomplete();
+							if (
+								requestedVerification &&
+								target.expectedHeadSha &&
+								!deliveredChecks.has(check) &&
+								ctx.isProjectTrusted()
+							) {
+								active.dependencyCheck = check;
+								failure = {
+									stage: reviewFailure ?? "dependency-check",
+									nextStep: `Compare the recorded GitHub Actions ${target.repository} run ${target.runId} at ${target.expectedHeadSha} with the revision required by the user. Use retained evidence only. Do not repeat the failed lookup, publish or retry the run.`,
+								};
+							}
 						}
 					}
+				} else if (blocker) {
+					plan = stopPlan(
+						"JOB_BLOCKED",
+						`${blocker.reason} ${selection ? "Automatic waiting is disabled." : "No current dependency could be bound."} Resume when the prerequisite is available.`,
+					);
 				} else if (!permissionBoundary && reviewFailure !== undefined) {
 					failure = {
 						stage: reviewFailure,
@@ -3025,6 +3285,7 @@ export function createDecisionRuntime(
 				active,
 				cycleId: active.protocol.currentCycleId,
 				plan,
+				reconcileWait,
 				failure,
 				reconsidered: result.reconsidered,
 				session: result.session,
@@ -3035,6 +3296,8 @@ export function createDecisionRuntime(
 		} catch {
 			pausePrivateExecution();
 		} finally {
+			if (managedWait?.wakeId === active.exchangeId && !managedWait.committed)
+				cancelManagedWait();
 			operation.drained = true;
 			if (
 				operation.abort.signal.aborted ||
@@ -3691,6 +3954,8 @@ export function createDecisionRuntime(
 	const dropControl = (): void => {
 		// Ownership has already been invalidated by the hub before cleanup starts.
 		// Safe to call again after re-entrant demotion — every step is idempotent.
+		children?.dispose();
+		children = undefined;
 		options.controllerHolder.controller?.unlock();
 		clearOperationalPendingWork();
 		watchdogOwnedRun = null;
@@ -3720,6 +3985,12 @@ export function createDecisionRuntime(
 	const acquireControl = (claim: HubMainClaim): void => {
 		if (stopped || !options.hub.isCurrentMain(claim)) return;
 		ownedClaim = claim;
+		if (sessionContext)
+			children = observeChildren(
+				options.pi.events,
+				sessionContext.sessionManager.getSessionId(),
+				childChanged,
+			);
 		if (options.injectedController) {
 			options.controllerHolder.controller = injectedController;
 			configReady = injectedController !== null;
@@ -4205,6 +4476,8 @@ export function createDecisionRuntime(
 		}
 		if (pendingContinuationPublication === pending) {
 			pendingContinuationPublication = null;
+			if (pending.active.dependencyCheck)
+				deliveredChecks.add(pending.active.dependencyCheck);
 			failureRecoveryStreak = pending.failureRecovery
 				? failureRecoveryStreak + 1
 				: 0;
@@ -4520,9 +4793,42 @@ export function createDecisionRuntime(
 			return false;
 		}
 		if (currentConsumedDecision() !== active) return false;
+		if (plan.outcome === "unlock" && plan.callback && pending.reconcileWait) {
+			const replacement = pending.reconcileWait();
+			if (replacement) {
+				cancelManagedWait();
+				plan = replacement;
+				if (!readyToFinalize()) return false;
+			}
+		}
 		if (active.askRelay !== undefined && !active.askRelay.available()) {
 			plan = active.askRelay.pause;
 			delete active.askRelay;
+		}
+		if (
+			!failure &&
+			(plan.outcome === "continue" || plan.outcome === "unlock")
+		) {
+			// Never revalidate the uppercase display value: e.g. ß and SS are distinct labels.
+			const family =
+				plan.outcome === "continue"
+					? config.continueReasonTypes
+					: config.reasonTypes;
+			if (plan.outcome === "unlock" && plan.configurationFailure) {
+				silentlyAbandonDecision(plan.reason, active, "CONFIGURATION");
+				return false;
+			}
+			if (
+				plan.matchedReasonType &&
+				!matchDecisionReasonType(plan.matchedReasonType, family)
+			) {
+				silentlyAbandonDecision(
+					"The configured reason policy changed. Check the configuration before resuming unfinished work.",
+					active,
+					"CONFIGURATION",
+				);
+				return false;
+			}
 		}
 		const controllerAtCommit = options.controllerHolder.controller;
 		const publicationCycleAtCommit = publicationCycle;
@@ -4843,7 +5149,8 @@ export function createDecisionRuntime(
 					cycleId: finalization.cycleId,
 					...(finalization.outcome === "callback"
 						? { effect: "callback-suspended" as const }
-						: decideWatchdogDisposition("unlock", reasonType) === "pause"
+						: (plan.outcome === "unlock" && plan.paused) ||
+								decideWatchdogDisposition("unlock", reasonType) === "pause"
 							? { effect: "paused-unlocked" as const }
 							: {}),
 				},
@@ -5626,6 +5933,21 @@ export function createDecisionRuntime(
 			if (sessionContext === ctx && !stopped) bindIdleInterrupt(ctx);
 		});
 
+		options.pi.on("tool_execution_start", (event, ctx) => {
+			if (
+				event.toolName === "subagent" &&
+				!event.parentToolCallId &&
+				ownedClaim &&
+				owns(ownedClaim) &&
+				ctx.sessionManager.getSessionId() ===
+					sessionContext?.sessionManager.getSessionId()
+			)
+				children?.begin(event.toolCallId);
+		});
+		options.pi.on("tool_execution_end", (event) => {
+			if (event.toolName === "subagent") children?.end(event.toolCallId);
+		});
+
 		options.pi.on("session_tree", (event, ctx) => {
 			if (event.oldLeafId === event.newLeafId) return;
 			const claim = getMainClaim();
@@ -5649,6 +5971,30 @@ export function createDecisionRuntime(
 		});
 
 		options.pi.on("before_agent_start", (event, ctx) => {
+			const pending = managedWait;
+			if (lateChild) {
+				lateChild.announced =
+					event.messageType === "custom" &&
+					event.message.customType === "subagent-notify" &&
+					owns(lateChild.claim) &&
+					ctx.sessionManager.getSessionId() === lateChild.sessionId &&
+					includesChildNotice(event.message.details, lateChild.child.runId);
+			}
+			if (pending?.registration.kind === "child") pending.announced = false;
+			if (
+				pending?.registration.kind === "child" &&
+				event.messageType === "custom" &&
+				event.message.customType === "subagent-notify" &&
+				owns(pending.claim) &&
+				ctx.sessionManager.getSessionId() === pending.sessionId &&
+				includesChildNotice(
+					event.message.details,
+					pending.registration.child.runId,
+				)
+			) {
+				pending.announced = true;
+				return;
+			}
 			if (
 				event.messageType !== "custom" ||
 				event.message.customType !== "pi-continue-watchdog:managed-ci-ready"
@@ -5656,7 +6002,8 @@ export function createDecisionRuntime(
 				return;
 			const wait = managedWait;
 			if (
-				wait?.dispatching &&
+				wait?.registration.kind === "watching" &&
+				wait.dispatching &&
 				owns(wait.claim) &&
 				isDeepStrictEqual(event.message.details, {
 					wakeId: wait.wakeId,
@@ -5708,14 +6055,41 @@ export function createDecisionRuntime(
 				selfDecisionRun = { kind: "none" };
 			}
 			observeLiveState(ctx, { preserveGeneration: provisionalInternal });
+			const pending = managedWait;
+			const late = !pending && lateChild?.announced ? lateChild : undefined;
+			lateChild = undefined;
+			// A notice correlates a run ID, not the instance or branch at actual start.
+			const child =
+				pending?.announced && pending.registration.kind === "child"
+					? pending.registration.child
+					: late?.child;
+			const binding = pending ?? late;
+			if (child && binding) {
+				const state = childDeliveryState(ctx, binding, child);
+				if (!["result available", "failed", "cancelled"].includes(state)) {
+					if (pending) {
+						pending.announced = false;
+						if (state !== "running") {
+							pending.registration.cancel();
+							pending.result = incompleteChild(state);
+						}
+					}
+					return;
+				}
+			}
 			if (
 				claim !== null &&
 				controller !== null &&
 				!provisionalInternal &&
 				(managedWait === undefined || managedWait.announced === true) &&
-				controller.resumeFromCallback().applied
+				controller.resumeFromCallback(late ? "late-native" : undefined).applied
 			) {
-				if (managedWait !== undefined) managedWait.started = true;
+				if (managedWait !== undefined) {
+					managedWait.started = true;
+					const terminal = managedWait.result;
+					if (terminal?.kind === "terminal")
+						deliveredChecks.add(terminalCheckKey(terminal));
+				}
 				if (controller.snapshot.exhausted && owns(claim))
 					finalBudgetWork = { claim, phase: "callback-running" };
 				// Actual ordinary work ends callback suspension in the same cycle
@@ -5885,6 +6259,7 @@ export function createDecisionRuntime(
 		});
 
 		options.pi.on("agent_settled", async (event, ctx: ExtensionContext) => {
+			children?.end();
 			const settledFinalWork = finalBudgetWork;
 			const settledFinalBudget =
 				settledFinalWork !== null &&

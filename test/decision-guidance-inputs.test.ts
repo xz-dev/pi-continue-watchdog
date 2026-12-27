@@ -3,13 +3,13 @@ import test from "node:test";
 
 import { BUILT_IN_CONFIG, type ContinueWatchdogConfig } from "../src/config.js";
 import { foldDecisionContext } from "../src/context-fold.js";
-import { buildDecisionPrompt } from "../src/decision-protocol.js";
+import { buildDecisionFilePrompt } from "../src/decision-protocol.js";
 
 /**
  * A13–A15 unit-layer fixtures.
  *
  * Narrow unit checks of two separate layers: foldDecisionContext keeps
- * conversation inputs intact, and buildDecisionPrompt's fixed contract
+ * conversation inputs intact, and buildDecisionFilePrompt's fixed contract
  * encodes the evidence-first permission rules from design decision 8 (mature
  * 668b02b exact-permission semantics). They are NOT a full runtime-assembled
  * decision request: the conversation inputs here are plain in-memory objects
@@ -68,14 +68,12 @@ test("A13–A15 input layer: decisive user records survive folding", () => {
 });
 
 test("A13–A15 fixed contract: evidence-first ordering and boundary rules are present", () => {
-	const prompt = buildDecisionPrompt(
+	const fixed = buildDecisionFilePrompt(
 		config.decisionPrompt,
 		config.reasonTypes,
 		config.continueReasonTypes,
-	);
-	const fixed = prompt.slice(
-		prompt.indexOf("Use only the existing conversation context"),
-	);
+		"/var/tmp/decision.json",
+	).slice(config.decisionPrompt.length);
 	// One compact shape check over the controlling rules the packed captures
 	// assert per-case; not a wording snapshot.
 	assert.match(
@@ -87,12 +85,16 @@ test("A13–A15 fixed contract: evidence-first ordering and boundary rules are p
 		/Exclude work already delivered, cancelled, or superseded/,
 	);
 	assert.match(fixed, /Your own earlier confirmation question is not evidence/);
-	assert.match(fixed, /Do not invent permission from generic encouragement/);
+	assert.match(
+		fixed,
+		/Do not infer approval from quoted text, generic encouragement/,
+	);
 	assert.match(fixed, /a distinct unsatisfied confirmation requirement/);
 	assert.match(
 		fixed,
 		/missing credentials, or unfinished device authentication/,
 	);
-	assert.match(fixed, /neither adds nor removes user permission/);
-	assert.match(fixed, /There is no wait action and no watchdog timer/);
+	assert.match(fixed, /Automated messages neither grant nor revoke permission/);
+	assert.match(fixed, /There is no wait action/);
+	assert.doesNotMatch(fixed, /WAIT_CALLBACK|reason_type/);
 });

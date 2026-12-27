@@ -12,8 +12,8 @@ import {
 import type { InquiryRejection } from "pi-extension-utils/private-inquiry-feedback";
 import {
 	DECISION_INVALID_ATTEMPT_LIMIT,
-	type ValidDecision,
-	validateDecisionArguments,
+	type TaskAssessment,
+	validateTaskAssessment,
 } from "./decision-protocol.js";
 import {
 	type AuditOptions,
@@ -32,8 +32,8 @@ import {
  * DECISION_INVALID_ATTEMPT_LIMIT settled responses, with setup, file,
  * provider, cancelled and stale outcomes as typed failures.
  *
- * This adapter supplies only Continue policy: the continue/unlock decision
- * validator, the unlock-only semantic review gate, Continue's published
+ * This adapter supplies only Continue policy: the task assessment validator,
+ * the stop-only semantic review gate, Continue's published
  * <watchdog_result_file> / decision.json naming, and the parent-selected child
  * retry policy. No cw/structured_output instructions are involved; the file is
  * the only result transport.
@@ -50,7 +50,7 @@ export const RESULT_DIR_PREFIX = join(
 
 /** Safe per-response observation handed to the optional audit callback. */
 export type PrivateDecisionObservation =
-	PrivateInquiryObservation<ValidDecision>;
+	PrivateInquiryObservation<TaskAssessment>;
 
 /** Latest streamed output kind of the current private response. */
 export type PrivateDecisionStreamKind = "thinking" | "writing" | "tool call";
@@ -79,7 +79,7 @@ export interface PrivateDecisionProgress {
 }
 
 /** Terminal result of one logical private decision. */
-export type PrivateDecisionCandidate = ValidDecision;
+export type PrivateDecisionCandidate = TaskAssessment;
 export type PrivateDecisionResult =
 	PrivateInquiryResult<PrivateDecisionCandidate>;
 
@@ -126,7 +126,7 @@ export interface PrivateDecisionOptions {
 	) => string;
 	/**
 	 * Optional semantic review, invoked at most once and only for a valid
-	 * initial `unlock` candidate — never continue or a replacement. Receives
+	 * initial blocker or completion claim — never progress or a replacement. Receives
 	 * a copy of the flat candidate so observer mutation cannot alter the
 	 * accepted result. Returning a string is a definite challenge whose
 	 * feedback opens the one reconsideration inquiry; `undefined` releases
@@ -215,23 +215,12 @@ export function runPrivateDecision(
 			fileName: "decision.json",
 			dirPrefix: RESULT_DIR_PREFIX,
 		},
-		validate: (payload) => {
-			const validation = validateDecisionArguments(
-				payload,
-				reasonTypes,
-				continueReasonTypes,
-				true,
-			);
-			return validation.valid
-				? { valid: true, value: validation.decision }
-				: validation;
-		},
-		// Review is unlock-only Continue policy; continue is never reviewed.
+		validate: validateTaskAssessment,
 		...(review === undefined
 			? {}
 			: {
 					review: (decision: PrivateDecisionCandidate) =>
-						decision.kind === "unlock"
+						decision.kind !== "continue"
 							? review(decision)
 							: Promise.resolve(undefined),
 				}),

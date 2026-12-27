@@ -29,8 +29,10 @@ import {
 import {
 	createPrivateDriver,
 	type DriverReply,
+	dependencyRef,
 	type PrivateDriver,
 	settlePrivateDecision,
+	stopClaim,
 } from "./fixtures/private-decision-driver.js";
 import { classified, spyOnAdvice } from "./fixtures/stop-advice.js";
 
@@ -414,11 +416,17 @@ function createHarness(options?: {
 			await drain(harness);
 		},
 		answer: (reason = "Done.", reasonType = "JOB_DONE", action = "unlock") => ({
-			write: JSON.stringify({
-				action,
-				reason_type: reasonType,
-				reason_content: reason,
-			}),
+			write: JSON.stringify(
+				action === "continue"
+					? { action, reason_content: reason }
+					: stopClaim(
+							reasonType,
+							reason,
+							reasonType === "WAIT_CALLBACK"
+								? dependencyRef(driver, "ci")
+								: undefined,
+						),
+			),
 		}),
 		answerInvalid: () => ({ write: "{}" }),
 		unlock: async () => {
@@ -500,7 +508,7 @@ for (const questionnaireAvailable of [false, true]) {
 		let state: unknown;
 		const counts = spyOnAdvice(t, (request) => {
 			state = request.state;
-			return classified("WORK_REMAINS");
+			return classified("YES");
 		});
 		const h = createHarness({
 			questionnaireAvailable,
@@ -547,7 +555,7 @@ for (const questionnaireAvailable of [false, true]) {
 		assert.equal(JSON.parse(proposal).reason, "CI is pending.");
 		assert.match(
 			advisory,
-			/^IMPORTANT: .*significant weight.*WORK_REMAINS.*own verdict/,
+			/^IMPORTANT: .*significant weight.*YES.*own verdict/,
 		);
 		assert.equal(
 			marker,
@@ -559,7 +567,15 @@ for (const questionnaireAvailable of [false, true]) {
 
 test("absent, failed, unsafe and timed out advice leave the ordinary Auditor prompt intact", async (t) => {
 	let original: string | undefined;
-	for (const mode of ["absent", "failure", "unsafe", "timeout"]) {
+	for (const mode of [
+		"absent",
+		"failure",
+		"unsafe",
+		"timeout",
+		"UNKNOWN",
+		"TASK_COMPLETE",
+		"malformed",
+	]) {
 		await t.test(mode, async (sub) => {
 			const h = createHarness({
 				goal: mode === "unsafe" ? "token=secret" : "Check the build.",
@@ -577,13 +593,16 @@ test("absent, failed, unsafe and timed out advice leave the ordinary Auditor pro
 								queueMicrotask(() => deadline.abort());
 								return new Promise(() => {});
 							}
+							if (mode === "UNKNOWN" || mode === "TASK_COMPLETE")
+								return classified(mode);
+							if (mode === "malformed") return { answers: {} };
 							throw new Error("private provider failure");
 						},
 			);
 			await h.settle(h.answer());
 			assert.equal(
 				counts.calls,
-				mode === "failure" || mode === "timeout" ? 1 : 0,
+				mode === "absent" || mode === "unsafe" ? 0 : 1,
 			);
 			const prompt = latestPrivatePrompt(h).replace(
 				JSON.stringify(h.driver.forkInputs[1].resultFile),
@@ -611,7 +630,7 @@ test("takeover while awaiting advice prevents late review and leaves the next au
 	});
 	const counts = spyOnAdvice(t, (_, { signal }) => {
 		start(signal);
-		return counts.calls === 1 ? delayed : classified("WAIT_REQUIRED");
+		return counts.calls === 1 ? delayed : classified("NO");
 	});
 	const h = createHarness({ goal: "Check CI." });
 	await h.openDecision();
@@ -622,12 +641,15 @@ test("takeover while awaiting advice prevents late review and leaves the next au
 	assert.equal(signal.aborted, true);
 	const next = createHarness({ goal: "Wait for approval." });
 	await next.openDecision();
-	resolve(classified("TASK_COMPLETE"));
+	resolve(classified("YES"));
 	await next.settle(next.answer());
 	assert.equal(h.driver.children.length, 1);
 	assert.equal(h.controller.snapshot.attempt, 0);
-	assert.match(latestPrivatePrompt(next), /IMPORTANT: .*WAIT_REQUIRED/);
-	assert.doesNotMatch(latestPrivatePrompt(next), /TASK_COMPLETE/);
+	assert.match(
+		latestPrivatePrompt(next),
+		/IMPORTANT: .*NO.*does not establish completion/,
+	);
+	assert.doesNotMatch(latestPrivatePrompt(next), /IMPORTANT: .*YES/);
 	await next.unlock();
 });
 
@@ -994,7 +1016,8 @@ test("a challenged unlock keeps the same Advocate and never republishes the old 
 	assert.match(reconsiderPrompt, /rejected/i);
 	assert.match(reconsiderPrompt, /"ask_only": true/);
 	assert.doesNotMatch(reconsiderPrompt, /submit exactly one cw call/i);
-	assert.match(reconsiderPrompt, /JOB_DONE/);
+	assert.match(reconsiderPrompt, /DONE[\s\S]*CONTINUE[\s\S]*BLOCKED/);
+	assert.doesNotMatch(reconsiderPrompt, /JOB_DONE|WAIT_CALLBACK|reason_type/);
 	assert.equal(harness.driver.children.length, 2);
 	assert.equal(harness.driver.children[0]?.prompts.length, 2);
 	assert.equal(harness.driver.children[0]?.fileStates.at(-1), "{}");
@@ -1429,7 +1452,7 @@ for (const verdict of ["reject", "insufficient_evidence", "accept"] as const) {
 	});
 }
 
-test("reconsideration keeps fixed file contract and configured reason lists (F9)", async () => {
+test("reconsideration keeps the task contract without exposing configured reasons (F9)", async () => {
 	const reasonTypes = ["CUSTOM_JOB_DONE_X7"];
 	const continueReasonTypes = ["CUSTOM_WORK_REMAINS_X7"];
 	const harness = createHarness({
@@ -1458,8 +1481,8 @@ test("reconsideration keeps fixed file contract and configured reason lists (F9)
 	);
 	for (const pattern of [
 		/rejected/i,
-		/CUSTOM_JOB_DONE_X7/,
-		/CUSTOM_WORK_REMAINS_X7/,
+		/BLOCKED/,
+		/CONTINUE/,
 		/assessment/i,
 		/reason_content/i,
 		/opinion, not authorization/,
@@ -1470,8 +1493,20 @@ test("reconsideration keeps fixed file contract and configured reason lists (F9)
 	await harness.settle(harness.answerInvalid());
 	const correction = latestPrivatePrompt(harness);
 	assert.match(correction, /failed validation/i);
-	assert.match(correction, /CUSTOM_JOB_DONE_X7/);
-	assert.match(correction, /CUSTOM_WORK_REMAINS_X7/);
+	for (const prompt of [child.prompts[0], reconsideration, correction]) {
+		assert.doesNotMatch(
+			prompt,
+			/CUSTOM_JOB_DONE_X7|CUSTOM_WORK_REMAINS_X7|WAIT_CALLBACK|reason_type/,
+		);
+		assert.match(prompt, /DONE: Which requested results/);
+		assert.match(prompt, /CONTINUE: Name one concrete authorized action/);
+		assert.match(prompt, /BLOCKED: What prerequisite prevents progress/);
+		assert.match(
+			prompt,
+			/Only a dependency blocker can include dependency_ref/,
+		);
+		assert.match(prompt, /Only CONTINUE accepts a boolean ask_only/);
+	}
 	assert.ok(correction.includes(JSON.stringify(input.resultFile)));
 	assert.match(child.prompts[1] ?? "", /rejected/i);
 	assert.equal(harness.driver.children.length, 2);
@@ -2001,7 +2036,7 @@ for (const cancel of [
 }
 
 test("ask-only verdict requires visible trusted scope without missing user media", async (t) => {
-	const counts = spyOnAdvice(t, () => classified("WAIT_REQUIRED"));
+	const counts = spyOnAdvice(t, () => classified("NO"));
 	for (const hasImage of [false, true]) {
 		const h = createHarness({ questionnaireAvailable: true });
 		h.branch.length = 0;
@@ -2048,13 +2083,13 @@ test("ask-only verdict requires visible trusted scope without missing user media
 });
 
 test("review history associates both roles and scopes usage to the terminal Auditor response", async (t) => {
-	const counts = spyOnAdvice(t, () => classified("TASK_COMPLETE"));
+	const counts = spyOnAdvice(t, () => classified("NO"));
 	const h = createHarness({
 		goal: "Verify the build locally. Do not publish.",
 	});
 	await h.openDecision();
 	await h.settle(h.answer());
-	assert.match(latestPrivatePrompt(h), /IMPORTANT: .*TASK_COMPLETE/);
+	assert.match(latestPrivatePrompt(h), /IMPORTANT: .*NO.*no authorized action/);
 	await h.settle(h.answerInvalid());
 	assert.match(latestPrivatePrompt(h), /Correct the audit submission/);
 	const [advocate, auditor] = h.driver.children;
@@ -2075,7 +2110,7 @@ test("review history associates both roles and scopes usage to the terminal Audi
 			h.sent,
 			h.entries,
 		]),
-		/IMPORTANT: Give significant weight|TASK_COMPLETE/,
+		/IMPORTANT: Give significant weight|classifier's NO/,
 	);
 	const records = h.entries
 		.filter((e) => e.type === UNLOCK_REVIEW_ENTRY_TYPE)
@@ -2124,7 +2159,12 @@ test("the Auditor forks from the original main anchor without private correction
 		},
 	});
 	await h.openDecision();
-	await h.settle(h.answer("PRIVATE_INVALID_BODY", "UNKNOWN"));
+	await h.settle({
+		write: JSON.stringify({
+			action: "UNKNOWN",
+			reason_content: "PRIVATE_INVALID_BODY",
+		}),
+	});
 	assert.equal(h.driver.children.length, 1);
 	assert.equal(h.controller.snapshot.invalidDecisionAttempts, 1);
 	await h.settle(h.answer("CANDIDATE_CLAIM_ONLY"));

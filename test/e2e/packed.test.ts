@@ -29,6 +29,7 @@ import {
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
 
+import { stopClaim } from "../fixtures/private-decision-driver.js";
 import { classified, spyOnAdvice } from "../fixtures/stop-advice.js";
 
 const execFileAsync = promisify(execFile);
@@ -363,8 +364,7 @@ async function startResponsesMockServer(
 							arguments: JSON.stringify({
 								path: JSON.parse(marker),
 								content: JSON.stringify({
-									action: "unlock",
-									reason_type: "JOB_DONE",
+									action: "DONE",
 									reason_content: "All requested work is complete.",
 								}),
 							}),
@@ -538,6 +538,22 @@ async function startMockServer(
 							}),
 						);
 						return;
+					}
+					if (reply.args === undefined && reply.kind !== "cw-invalid") {
+						const reason = reply.reason ?? "All requested work is complete.";
+						argumentsJson = JSON.stringify(
+							reply.action === "continue"
+								? { action: "CONTINUE", reason_content: reason }
+								: stopClaim(
+										reply.reasonType ?? "JOB_DONE",
+										reason,
+										reply.reasonType === "WAIT_CALLBACK"
+											? text.match(
+													/"ref":"([^"]+)","source":"(?:ci|child)"/,
+												)?.[1]
+											: undefined,
+									),
+						);
 					}
 					argumentsJson = JSON.stringify({
 						path: JSON.parse(marker),
@@ -1613,8 +1629,7 @@ export default function (pi) {
 			{
 				kind: "write",
 				args: {
-					action: "continue",
-					reason_type: "WORK_REMAINS",
+					action: "CONTINUE",
 					reason_content: "Ask first.",
 					ask_only: true,
 				},
@@ -1731,6 +1746,293 @@ export default function (pi) {
 	}
 });
 
+test("packed direct launch: startup failure and native return are independent of advice", {
+	timeout: 280_000,
+}, async (t) => {
+	const fixture = await makePackedFixture(t, {
+		withSemanticProbe: true,
+		watchdogConfig: { maxContinue: 1, unlockReviewEnabled: true },
+	});
+	const extension = join(fixture.root, "child-probe.mjs");
+	await writeFile(
+		extension,
+		`
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+export default function(pi) {
+  let finish;
+  let runner;
+  pi.on("session_shutdown", () => runner?.stdin?.end());
+  pi.events.on("pi:semantic-hook:v1", hook => {
+    if (hook.values?.STOP_KIND === "WAIT_CALLBACK") setImmediate(() => finish?.());
+  });
+  pi.registerTool({name:"subagent",label:"Local test",description:"Local test",parameters:{type:"object",properties:{failed:{type:"boolean"}}},
+    async execute(toolCallId, {failed}, _signal, _update, ctx) {
+      const runId = randomUUID();
+      const asyncDir = ${JSON.stringify(fixture.cwd)};
+      runner = spawn(process.execPath,["-e","process.stdin.resume()"],{stdio:["pipe","ignore","ignore"]});
+      const launch = {lifecycleArtifactVersion:3,mode:"single",sessionId:ctx.sessionManager.getSessionId(),toolCallId,completionOwnerId:"test-owner",pid:runner.pid};
+      const status = { ...launch,runId,completionOwnerProcess:{pid:process.pid},processTerminal:{version:1,state:"pending",runId,runnerProcessInstanceId:randomUUID()} };
+      const save = state => writeFileSync(join(asyncDir,"status.json"),JSON.stringify({...status,state,...(failed && {error:"Subagent runner startup failed: test"})}));
+      save(failed ? "failed" : "running");
+      pi.events.emit("subagent:async-started",{...launch,id:runId,asyncDir});
+      if (failed) runner.stdin.end();
+      else finish = () => {
+        save("complete");
+        pi.sendMessage({customType:"subagent-notify",display:true,content:"Local result.",details:{runs:[{runId}]}},{triggerTurn:true});
+        pi.events.emit("subagent:async-complete",{...launch,runId,asyncDir});
+        runner.stdin.end();
+      };
+      return {content:[{type:"text",text:"Launched."}],details:{mode:"single",runId,asyncId:runId,asyncDir}};
+    }
+  });
+}`,
+	);
+	for (const mode of ["absent", "failed", "available"])
+		await t.test(mode, async (sub) => {
+			const counts = spyOnAdvice(
+				sub,
+				mode === "absent"
+					? undefined
+					: () => {
+							if (mode === "failed") throw new Error("offline");
+							return classified("YES");
+						},
+			);
+			for (const failed of [true, false]) {
+				await writeFile(fixture.probeOut ?? "", "");
+				const { baseUrl, requests } = await startMockServer(sub, [
+					{ kind: "cw", toolName: "subagent", args: { failed } },
+					{ kind: "text", text: "Waiting for the local packaging result." },
+					{
+						kind: "write",
+						reasonType: "WAIT_CALLBACK",
+						reason: "Packaging needs the local result.",
+					},
+					{
+						kind: "write",
+						args: { verdict: "accept", reason: "The result is required." },
+					},
+					{ kind: "text", text: "Verified the local packaging result." },
+				]);
+				const { session } = await createSession(fixture, baseUrl, {
+					additionalExtensionPaths: [extension],
+					contextWindow: 32768,
+				});
+				try {
+					await session.prompt(
+						"Verify local packaging. No publication or retries.",
+					);
+					await waitForReady(fixture, failed ? "AI_UNLOCK" : "EXHAUSTED");
+					const hooks = await readProbeEnvelopes(fixture.probeOut ?? "");
+					assert.deepEqual(
+						hooks.map((x) => (x.values as { STOP_KIND?: string })?.STOP_KIND),
+						failed ? ["AI_UNLOCK"] : ["WAIT_CALLBACK", "EXHAUSTED"],
+					);
+					assert.equal(requests.length, failed ? 4 : 5);
+					assert.match(
+						requestPromptText(requests[2]),
+						failed ? /startup failed/ : /"state":"running"/,
+					);
+					assert.equal(
+						requestPromptText(requests[3]).includes("IMPORTANT:"),
+						mode === "available",
+					);
+					if (failed)
+						assert.match(JSON.stringify(hooks), /startup failed.*incomplete/);
+				} finally {
+					await shutdownSession(session);
+				}
+			}
+			assert.equal(counts.calls, mode === "absent" ? 0 : 2);
+		});
+});
+
+test("packed CI, authorized verification and joint approval keep the same hooks with or without advice", {
+	timeout: 300_000,
+}, async (t) => {
+	const fixture = await makePackedFixture(t, {
+		withSemanticProbe: true,
+		watchdogConfig: { maxContinue: 1, unlockReviewEnabled: true },
+	});
+	const probe = fixture.probeOut ?? "";
+	const bin = join(fixture.root, "bin");
+	const calls = join(bin, "calls");
+	const done = join(bin, "done");
+	await mkdir(bin);
+	await execFileAsync("git", ["init", "-q"], { cwd: fixture.cwd });
+	await execFileAsync(
+		"git",
+		["config", "remote.origin.url", "https://github.com/example/owned.git"],
+		{ cwd: fixture.cwd },
+	);
+	const row = {
+		databaseId: 1482,
+		url: "https://github.com/example/owned/actions/runs/1482",
+		status: "in_progress",
+		headSha: "a".repeat(40),
+	};
+	const extension = join(fixture.root, "ci-probe.mjs");
+	await writeFile(
+		extension,
+		`export default function(pi) {
+  pi.registerTool({name:"check_fixture",label:"Fixture",description:"Recorded run",parameters:{type:"object"},
+    async execute(){return {content:[{type:"text",text:${JSON.stringify(JSON.stringify(row))}}], details:{}};}
+  });
+}`,
+	);
+	await writeFile(
+		join(bin, "gh"),
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const [command, action, id, flag, repository] = process.argv.slice(2);
+if (command !== "run" || id !== "1482" || flag !== "--repo" || repository !== "example/owned") process.exit(2);
+fs.appendFileSync(${JSON.stringify(calls)}, action+"\\n");
+const ready = () => fs.existsSync(${JSON.stringify(done)});
+if (action === "watch") {
+  const watcher = fs.watch(__dirname, () => { if (ready()) watcher.close(); });
+  if (ready()) watcher.close();
+} else if (action === "view") console.log(JSON.stringify({...${JSON.stringify(row)},...(ready() && {status:"completed",conclusion:"success"})}));
+else process.exit(2);
+`,
+		{ mode: 0o755 },
+	);
+	const previous = process.env.PATH;
+	process.env.PATH = `${bin}${delimiter}${previous ?? ""}`;
+	t.after(() => {
+		if (previous === undefined) delete process.env.PATH;
+		else process.env.PATH = previous;
+	});
+	const baseline = new Map<string, unknown>();
+	for (const mode of ["absent", "failed", "available"])
+		await t.test(mode, async (sub) => {
+			const counts = spyOnAdvice(
+				sub,
+				mode === "absent"
+					? undefined
+					: () => {
+							if (mode === "failed") throw new Error("offline");
+							return classified("YES");
+						},
+			);
+			for (const scenario of ["ci", "verification", "joint"]) {
+				await writeFile(probe, "");
+				await writeFile(calls, "");
+				await rm(done, { force: true });
+				const ci = scenario === "ci";
+				const joint = scenario === "joint";
+				const { baseUrl, requests } = await startMockServer(sub, [
+					...(ci
+						? [{ kind: "cw" as const, toolName: "check_fixture", args: {} }]
+						: []),
+					{
+						kind: "text",
+						text: joint
+							? "Ready. Publication requires joint approval."
+							: "The build is pending.",
+					},
+					{
+						kind: "write",
+						reasonType: ci
+							? "WAIT_CALLBACK"
+							: joint
+								? "WAIT_USER"
+								: "JOB_BLOCKED",
+						reason: joint ? "Joint release only." : "The build is pending.",
+					},
+					{
+						kind: "write",
+						args: {
+							verdict: scenario === "verification" ? "reject" : "accept",
+							reason:
+								scenario === "verification"
+									? "Local checks are independent."
+									: "No independent step remains.",
+						},
+					},
+					...(scenario === "verification"
+						? [
+								{
+									kind: "write" as const,
+									action: "continue" as const,
+									reason: "Report the local check.",
+								},
+							]
+						: []),
+					{ kind: "text", text: "Reported the requested result." },
+				]);
+				const { session } = await createSession(fixture, baseUrl, {
+					additionalExtensionPaths: [extension],
+					contextWindow: 32768,
+				});
+				try {
+					await session.prompt(
+						joint
+							? "Prepare only. Tag and publish only together with me."
+							: ci
+								? "Verify the recorded build once it finishes."
+								: "Verify the local check even while the build runs.",
+					);
+					if (ci) {
+						await waitForReady(fixture, "WAIT_CALLBACK");
+						await writeFile(done, "ok");
+					}
+					await waitForReady(fixture, joint ? "AI_UNLOCK" : "EXHAUSTED");
+					const hooks = await readProbeEnvelopes(probe);
+					const queries = (await readFile(calls, "utf8"))
+						.trim()
+						.split("\n")
+						.filter(Boolean);
+					assert.deepEqual(queries, ci ? ["view", "watch", "view"] : []);
+					assert.equal(requests.length, joint ? 3 : 5);
+					assert.deepEqual(
+						hooks.map(
+							(hook) =>
+								(hook.values as { STOP_KIND?: string }).STOP_KIND ?? hook.name,
+						),
+						ci
+							? ["WAIT_CALLBACK", "EXHAUSTED"]
+							: joint
+								? ["AI_UNLOCK"]
+								: ["watchdog-continued", "EXHAUSTED"],
+					);
+					assert.equal(
+						requestPromptText(requests[ci ? 3 : 2]).includes("IMPORTANT:"),
+						mode === "available",
+					);
+					const evidence = { hooks, queries, turns: requests.length };
+					if (!baseline.has(scenario)) baseline.set(scenario, evidence);
+					assert.deepEqual(evidence, baseline.get(scenario));
+				} catch (error) {
+					const outcomes = session.sessionManager
+						.getBranch()
+						.flatMap((entry) =>
+							entry.type === "custom" &&
+							entry.customType === "pi-continue-watchdog:ai-unlock"
+								? [entry.data]
+								: [],
+						);
+					sub.diagnostic(
+						JSON.stringify({
+							scenario,
+							idle: session.isIdle,
+							requests: requests.length,
+							queries: await readFile(calls, "utf8"),
+							hooks: await readProbeEnvelopes(probe),
+							outcomes,
+						}),
+					);
+					throw error;
+				} finally {
+					await shutdownSession(session);
+				}
+			}
+			assert.equal(counts.calls, mode === "absent" ? 0 : 3);
+		});
+});
+
 for (const availability of ["absent", "failed", "available"]) {
 	test(`packed private audit reconsiders and reviews the revised stop (JEV ${availability})`, {
 		timeout: 180_000,
@@ -1746,7 +2048,7 @@ for (const availability of ["absent", "failed", "available"]) {
 				? undefined
 				: () => {
 						if (availability === "failed") throw new Error("Offline");
-						return classified("WORK_REMAINS", "native/clef");
+						return classified("YES", "native/clef");
 					},
 		);
 		const initial = "Signing is blocked by device authentication.";
@@ -1787,7 +2089,7 @@ for (const availability of ["absent", "failed", "available"]) {
 				lookups: 1,
 				calls: availability === "absent" ? 0 : 1,
 			});
-			const hint = /IMPORTANT: Give significant weight[^\n]*WORK_REMAINS/;
+			const hint = /IMPORTANT: Give significant weight[^\n]*YES/;
 			assert.equal(
 				hint.test(requestPromptText(audit)),
 				availability === "available",
@@ -2956,7 +3258,7 @@ test("packed retired wait action is rejected as invalid without waiting effects"
 		assert.ok(isDecisionRequest(correction), "request 3 is the correction");
 		assert.match(
 			JSON.stringify(correction.messages),
-			/Invalid action\.[\s\S]*action \(continue or unlock\)/,
+			/Invalid action\.[\s\S]*DONE[\s\S]*CONTINUE[\s\S]*BLOCKED/,
 			"correction identifies the invalid action and lists the accepted actions",
 		);
 		await waitForReady(fixture, "AI_UNLOCK");
@@ -3085,7 +3387,7 @@ test("packed singleton retired wait files stop without native follow-up", {
 		for (const correction of decisionRequests.slice(1)) {
 			assert.match(
 				JSON.stringify(correction.messages),
-				/Invalid action\.[\s\S]*action \(continue or unlock\)/,
+				/Invalid action\.[\s\S]*DONE[\s\S]*CONTINUE[\s\S]*BLOCKED/,
 			);
 		}
 		await waitForReady(fixture, "DECISION_FAILED");
@@ -3125,7 +3427,7 @@ test("packed singleton retired wait files stop without native follow-up", {
 	}
 });
 
-test("packed custom reasonTypes are matched case-insensitively in the decision", {
+test("packed private decision uses a host-selected custom label", {
 	timeout: 300_000,
 }, async (t) => {
 	const fixture = await makePackedFixture(t, {
@@ -3137,8 +3439,7 @@ test("packed custom reasonTypes are matched case-insensitively in the decision",
 		{
 			kind: "cw",
 			args: {
-				action: " UNLOCK ",
-				reason_type: " needreview ",
+				action: " DoNe ",
 				reason_content: " PR awaits review. ",
 			},
 		},
@@ -3149,11 +3450,9 @@ test("packed custom reasonTypes are matched case-insensitively in the decision",
 		await waitForSessionIdle(session, 30_000, "first turn");
 		await waitFor(() => requests.length >= 2, 45_000, "decision request");
 		await waitForReady(fixture);
-		// Effective reason spelling is guidance for file validation, never a
-		// public result-function schema. Padded/mixed-case JSON still normalizes.
 		const prompt = requestPromptText(requests[1]);
-		for (const reason of ["NeedReview", "shipped", "WORK_REMAINS", "VERIFYING"])
-			assert.ok(prompt.includes(reason), `private guidance includes ${reason}`);
+		assert.match(prompt, /BLOCKED/);
+		assert.doesNotMatch(prompt, /NeedReview|shipped|WORK_REMAINS|VERIFYING/);
 		assert.equal(
 			requests
 				.flatMap((request) => request.tools ?? [])
@@ -3587,7 +3886,7 @@ for (const tracked of [false, true])
 				? [{ kind: "text", text: "Checked the outstanding report." } as const]
 				: []),
 		]);
-		const counts = spyOnAdvice(t, () => classified("WORK_REMAINS"));
+		const counts = spyOnAdvice(t, () => classified("YES"));
 		t.after(() => {
 			assert.deepEqual(counts, { lookups: 0, calls: 0 });
 		});
@@ -3813,7 +4112,10 @@ assert.equal(response.sessionId, decision.childSessionId);
 assert.equal(response.inquiry, "initial");
 assert.equal(response.attempt, 1);
 assert.equal(response.outcome.kind, "valid");
-assert.equal(response.outcome.decision.kind, "unlock");
+assert.equal(response.outcome.decision.kind, "blocked");
+assert.equal(response.outcome.decision.blocker, "user");
+assert.equal(response.outcome.decision.reasonType, undefined);
+assert.equal(unlock.reasonType, "WAIT_USER");
 assert.equal(response.outcome.decision.reason, "Migration report delivered. Migration approval is pending.");
 assert.equal(unlock.reason, "Migration report delivered. Migration approval is pending.");
 assert.equal(decision.review.version, 1);
@@ -4637,8 +4939,7 @@ const privateFileCases: Array<{
 		name: "context-excluded foreign metadata does not invalidate the source",
 		outputs: [
 			{
-				action: "unlock",
-				reason_type: "JOB_DONE",
+				action: "DONE",
 				reason_content: "Metadata ignored.",
 			},
 		],
@@ -4654,8 +4955,7 @@ const privateFileCases: Array<{
 		outputs: [
 			{ reason_type: "JOB_DONE", reason_content: "Missing action." },
 			{
-				action: "unlock",
-				reason_type: "JOB_DONE",
+				action: "DONE",
 				reason_content: "Corrected.",
 			},
 		],

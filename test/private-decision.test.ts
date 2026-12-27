@@ -197,10 +197,8 @@ function baseOptions(
 	};
 }
 
-const VALID_UNLOCK =
-	'{"action":"unlock","reason_type":"JOB_DONE","reason_content":"Done."}';
-const VALID_CONTINUE =
-	'{"action":"continue","reason_type":" verifying ","reason_content":"Run tests."}';
+const VALID_UNLOCK = '{"action":"DONE","reason_content":"Done."}';
+const VALID_CONTINUE = '{"action":"CONTINUE","reason_content":"Run tests."}';
 
 for (const mode of ["direct", "concede", "defend", "malformed"] as const) {
 	test(`private audit: ${mode}`, { timeout: 5000 }, async (t) => {
@@ -248,7 +246,7 @@ for (const mode of ["direct", "concede", "defend", "malformed"] as const) {
 			if (result.kind === "decision")
 				assert.equal(
 					result.decision.kind,
-					mode === "defend" ? "unlock" : "continue",
+					mode === "defend" ? "done" : "continue",
 				);
 			assert.deepEqual(
 				verdicts,
@@ -475,21 +473,8 @@ test("one valid file response returns a terminal decision and cleans up", async 
 	const result = await runPrivateDecision(baseOptions(fixture.runtime));
 	assert.equal(result.kind, "decision");
 	if (result.kind !== "decision") return;
-	assert.deepEqual(result.decision, {
-		kind: "continue",
-		reasonType: "VERIFYING",
-		matchedReasonType: "VERIFYING",
-		reason: "Run tests.",
-	});
 	const { children, forkInput } = fixture;
-	assert.equal(result.kind, "decision");
-	if (result.kind !== "decision") return;
-	assert.deepEqual(result.decision, {
-		kind: "continue",
-		reasonType: "VERIFYING",
-		matchedReasonType: "VERIFYING",
-		reason: "Run tests.",
-	});
+	assert.deepEqual(result.decision, { kind: "continue", reason: "Run tests." });
 	assert.equal(result.reconsidered, false);
 	assert.equal(result.sessionId, children[0].sessionId);
 	assert.equal(children.length, 1, "exactly one child");
@@ -527,18 +512,34 @@ test("invalid then valid corrects in the same child with the file reset", async 
 	);
 	assert.equal(result.kind, "decision");
 	if (result.kind !== "decision") return;
-	assert.equal(result.decision.kind, "unlock");
+	assert.equal(result.decision.kind, "done");
 	assert.equal(children.length, 1);
 	assert.equal(children[0].prompts.length, 2);
 	// The same child saw {} before every authorized attempt.
 	assert.deepEqual(children[0].fileStates, ["{}", "{}"]);
 	// The concrete validator diagnostic reached the correction prompt.
 	assert.equal(corrections.length, 1);
-	assert.match(corrections[0], /action must be one of continue or unlock/);
+	assert.match(corrections[0], /action must be CONTINUE, BLOCKED or DONE/);
 	assert.match(
 		children[0].prompts[1],
-		/action must be one of continue or unlock/,
+		/action must be CONTINUE, BLOCKED or DONE/,
 	);
+});
+
+test("legacy stop controls use the same correction allowance and cannot request a wait", async (t) => {
+	const writes = [
+		'{"action":"unlock","reason_type":"WAIT_CALLBACK","reason_content":"Promise."}',
+		'{"action":"CONTINUE","reason_type":"WORK_REMAINS","reason_content":"Old label."}',
+		VALID_UNLOCK,
+	];
+	const { runtime, children } = createFakeRuntime(t, ({ responseIndex }) => ({
+		write: writes[responseIndex - 1],
+	}));
+	const result = await runPrivateDecision(baseOptions(runtime));
+	assert.equal(result.kind, "decision");
+	assert.equal(result.decision.kind, "done");
+	assert.equal(children.length, 1);
+	assert.deepEqual(children[0].fileStates, ["{}", "{}", "{}"]);
 });
 
 test("three invalid responses fail once with no fourth request", async (t) => {
@@ -803,7 +804,7 @@ test("a definite challenge opens one reconsideration in the same child", async (
 	assert.equal(result.decision.kind, "continue");
 	assert.equal(result.reconsidered, true);
 	assert.equal(children.length, 1, "same child across inquiries");
-	assert.deepEqual(reviews, ["unlock"]);
+	assert.deepEqual(reviews, ["done"]);
 	// Second prompt carried the definite challenge feedback.
 	assert.equal(prompts.length, 2);
 	assert.equal(prompts[1][1], "challenge feedback: stop basis unproven");
@@ -818,7 +819,7 @@ test("unsupported review releases the original unlock candidate", async (t) => {
 	);
 	assert.equal(result.kind, "decision");
 	if (result.kind !== "decision") return;
-	assert.equal(result.decision.kind, "unlock");
+	assert.equal(result.decision.kind, "done");
 	assert.equal(result.reconsidered, false);
 });
 
@@ -833,7 +834,7 @@ test("review throwing releases the original candidate", async (t) => {
 	);
 	assert.equal(result.kind, "decision");
 	if (result.kind !== "decision") return;
-	assert.equal(result.decision.kind, "unlock");
+	assert.equal(result.decision.kind, "done");
 });
 
 test("review is never invoked for continue or the replacement", async (t) => {
@@ -852,9 +853,9 @@ test("review is never invoked for continue or the replacement", async (t) => {
 	);
 	assert.equal(result.kind, "decision");
 	if (result.kind !== "decision") return;
-	assert.equal(result.decision.kind, "unlock");
+	assert.equal(result.decision.kind, "done");
 	assert.equal(result.reconsidered, true);
-	assert.deepEqual(seen, ["unlock"], "no second review of the replacement");
+	assert.deepEqual(seen, ["done"], "no second review of the replacement");
 	assert.equal(children[0].prompts.length, 2);
 });
 
@@ -1150,7 +1151,7 @@ test("review and audit callbacks receive copies that cannot mutate the candidate
 	);
 	assert.equal(result.kind, "decision");
 	if (result.kind !== "decision") return;
-	assert.equal(result.decision.kind, "unlock");
+	assert.equal(result.decision.kind, "done");
 	assert.equal(result.decision.reason, "Done.");
 });
 

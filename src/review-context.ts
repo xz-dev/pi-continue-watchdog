@@ -802,12 +802,21 @@ export function readReviewHistory(manager: ReviewHistorySource): ReviewHistory {
 					if (
 						data.outcome.kind === "valid" &&
 						isObject(data.outcome.decision) &&
-						(data.outcome.decision.kind === "continue" ||
-							data.outcome.decision.kind === "unlock") &&
-						typeof data.outcome.decision.reasonType === "string" &&
 						typeof data.outcome.decision.reason === "string"
-					)
-						outcome = data.outcome.decision.kind;
+					) {
+						// History groups both stop proposals without restoring execution authority.
+						const decision = data.outcome.decision;
+						if (decision.kind === "continue") outcome = "continue";
+						else if (
+							decision.kind === "done" ||
+							(decision.kind === "blocked" &&
+								(decision.blocker === "user" ||
+									decision.blocker === "dependency")) ||
+							(decision.kind === "unlock" &&
+								typeof decision.reasonType === "string")
+						)
+							outcome = "unlock";
+					}
 					if (outcome === undefined) {
 						accum.file.issues.push("private response outcome malformed");
 						continue;

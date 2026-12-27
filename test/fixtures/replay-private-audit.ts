@@ -171,7 +171,7 @@ export default function replay(pi: ExtensionAPI) {
 						(e) =>
 							(
 								e.data as {
-									outcome: { decision?: { kind: string; reasonType: string } };
+									outcome: { decision?: { kind: string } };
 								}
 							).outcome.decision,
 					);
@@ -182,7 +182,7 @@ export default function replay(pi: ExtensionAPI) {
 						adviceService: "absent",
 						calls,
 						state: controller.snapshot,
-						proposals: proposals.map((p) => p?.reasonType),
+						proposals: proposals.map((p) => p?.kind),
 						reviews: reviews.map(
 							(e) => (e.data as { outcome: string }).outcome,
 						),
@@ -199,7 +199,7 @@ export default function replay(pi: ExtensionAPI) {
 					assert.equal(controller.snapshot.locked, false);
 					assert.equal(controller.snapshot.primaryAttempt, 1);
 					assert.equal(controller.snapshot.totalAttempt, 1);
-					assert.equal(proposals.at(-1)?.reasonType, "JOB_DONE");
+					assert.equal(proposals.at(-1)?.kind, "done");
 					assert.equal(
 						(reviews[reviews.length - 1].data as { outcome: string }).outcome,
 						"supported",

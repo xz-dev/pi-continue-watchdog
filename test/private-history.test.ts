@@ -128,6 +128,36 @@ test("private history needs no parent prompt or result file to reconstruct publi
 	assert.equal(record.sourceView, h.view.text);
 });
 
+test("old callback records and new stop claims are history, never live authority", () => {
+	for (const decision of [
+		{
+			kind: "unlock",
+			reasonType: "WAIT_CALLBACK",
+			matchedReasonType: "WAIT_CALLBACK",
+		},
+		{ kind: "blocked", blocker: "dependency", dependencyRef: "expired" },
+		{ kind: "done" },
+	]) {
+		const h = fixture();
+		h.started();
+		h.manager.appendCustomEntry("pi-continue-watchdog:private-response", {
+			version: 1,
+			exchangeId,
+			cycleId: 1,
+			sessionId,
+			inquiry: "initial",
+			attempt: 1,
+			outcome: {
+				kind: "valid",
+				decision: { ...decision, reason: "Recorded claim." },
+			},
+		});
+		const record = readReviewHistory(h.manager).records[0];
+		assert.equal(record?.responseOutcome, "unlock");
+		assert.equal(record?.publishedOutcome, undefined);
+	}
+});
+
 test("private history keeps local response association through correction and reconsideration", () => {
 	const h = fixture();
 	h.started();

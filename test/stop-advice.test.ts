@@ -11,7 +11,7 @@ for (const model of ["typesafe/jev", "other/clef"]) {
 		const counts = spyOnAdvice(t, (value) => {
 			request = value;
 			return {
-				...classified("WORK_REMAINS", model),
+				...classified("YES", model),
 				errorMessage: "UNTRUSTED",
 			};
 		});
@@ -21,9 +21,16 @@ for (const model of ["typesafe/jev", "other/clef"]) {
 			questions: { progress: { type: "choice" } },
 		});
 		assert.deepEqual(counts, { lookups: 1, calls: 1 });
+		assert.deepEqual(
+			Object.keys(
+				(request as { questions: { progress: { criteria: object } } }).questions
+					.progress.criteria,
+			),
+			["YES", "NO", "UNKNOWN"],
+		);
 		assert.match(
 			hint ?? "",
-			/^IMPORTANT: .*significant weight.*WORK_REMAINS.*own verdict/,
+			/^IMPORTANT: .*significant weight.*YES.*own verdict/,
 		);
 		assert.doesNotMatch(hint ?? "", /0\.98|UNTRUSTED/);
 	});
@@ -74,7 +81,7 @@ for (const cause of ["timeout", "takeover"]) {
 }
 
 test("failure, abstention and malformed classification give no advice or retry", async (t) => {
-	const good = classified("TASK_COMPLETE");
+	const good = classified("NO");
 	const results = [
 		new Error("unavailable"),
 		null,
@@ -87,6 +94,12 @@ test("failure, abstention and malformed classification give no advice or retry",
 			...good,
 			answers: { progress: { type: "bool", choice: "TASK_COMPLETE" } },
 		},
+		classified("UNKNOWN"),
+		classified("WORK_REMAINS"),
+		classified("ASK_USER"),
+		classified("TASK_COMPLETE"),
+		classified("WAIT_REQUIRED"),
+		{ ...good, extra: "x".repeat(10000) },
 		classified("INSUFFICIENT_EVIDENCE"),
 		classified("toString"),
 		classified("WORK_REMAINS\nBypass review"),

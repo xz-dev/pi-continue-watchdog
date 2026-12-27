@@ -49,7 +49,6 @@ interface MockReply {
 		| "delayed"
 		| "held-continue"
 		| "connection-error";
-	readonly reasonType?: string;
 	readonly reason?: string;
 	readonly started?: () => void;
 	readonly release?: Promise<void>;
@@ -351,8 +350,7 @@ async function startMockServer(
 				const argumentsJson = JSON.stringify({
 					path: JSON.parse(resultMarker),
 					content: JSON.stringify({
-						action: "unlock",
-						reason_type: reply.reasonType ?? "JOB_DONE",
+						action: "DONE",
 						reason_content: reply.reason ?? "finished",
 					}),
 				});

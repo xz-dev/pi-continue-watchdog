@@ -176,12 +176,3 @@ export function buildAuthorizedVerificationStep(
 		"do not publish, clean up, or expand scope without explicit user approval."
 	);
 }
-
-/** Specific conservative check used when a promised external wake cannot be verified. */
-export function buildExternalWakeVerificationStep(): string {
-	return (
-		"Inspect the exact external callback dependency once from attributable evidence " +
-		"(for GitHub Actions, its repository, run id, revision and current status). " +
-		"Do not assume a wake is registered, retry the unchanged check, publish, clean up, or expand scope."
-	);
-}
