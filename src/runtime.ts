@@ -473,6 +473,7 @@ export interface DecisionRuntimeOptions {
 	readonly createExchangeId?: () => string;
 	readonly loadConfig?: typeof loadRuntimeConfig;
 	readonly agentDir?: string;
+	readonly reportPane?: (working: boolean | null) => void;
 	/** Fired once per control acquisition when the effective config is committed. */
 	readonly onConfigReady?: (config: ContinueWatchdogConfig) => void;
 	/** Lifecycle-test seam; production always uses the private file operation. */
@@ -1082,6 +1083,7 @@ export function createDecisionRuntime(
 	const stateStatusProjection = (): {
 		readonly activity: "idle" | "running";
 		readonly enabled: boolean;
+		readonly cycleRunning: boolean;
 		readonly rootRunning: boolean;
 		readonly busySubagents: number;
 		readonly decision: "asking" | { readonly askInMs: number } | null;
@@ -1123,9 +1125,20 @@ export function createDecisionRuntime(
 				decision = { askInMs: Math.max(0, grace.deadlineMs - now()) };
 			}
 		}
+		const { locked, callbackSuspended, decisionFailed, exhausted } =
+			controller.snapshot;
 		return {
 			activity: rootRunning || busySubagents > 0 ? "running" : "idle",
-			enabled: controller.snapshot.locked,
+			enabled: locked,
+			// The last allowance is spent before its ordinary turn starts.
+			cycleRunning:
+				locked &&
+				!callbackSuspended &&
+				!decisionFailed &&
+				(!exhausted ||
+					activeDecision !== null ||
+					pendingContinuationPublication !== null ||
+					finalBudgetWork !== null),
 			rootRunning,
 			busySubagents,
 			decision,
@@ -1233,6 +1246,7 @@ export function createDecisionRuntime(
 	};
 
 	const clearStateStatus = (): void => {
+		options.reportPane?.(null);
 		publishActivity(null);
 		const ctx = sessionContext;
 		stateStatusWidgetOwner = null;
@@ -1287,6 +1301,9 @@ export function createDecisionRuntime(
 				clearStateStatus();
 				return;
 			}
+			options.reportPane?.(
+				status.activity === "running" || status.cycleRunning,
+			);
 			publishActivity({
 				sessionId: ctx.sessionManager.getSessionId(),
 				activity: status.activity,
@@ -6296,8 +6313,10 @@ export function createDecisionRuntime(
 				privateContinuation;
 			settlementPending = false;
 			if (stopped || !observeLiveState(ctx, { preserveGeneration })) return;
-			if (settledFinalBudget && finalBudgetWork === settledFinalWork)
+			if (settledFinalBudget && finalBudgetWork === settledFinalWork) {
 				finalBudgetWork = null;
+				refreshStateStatus();
+			}
 
 			if (quarantinedDecision !== null) {
 				quarantinedDecision = null;

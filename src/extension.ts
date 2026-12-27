@@ -20,6 +20,7 @@ import type {
 import { registerDecisionContextFolding } from "./context-fold.js";
 import type { LockDecisionController } from "./controller.js";
 import { createFatalExitAdapter, type FatalExitAdapter } from "./fatal-exit.js";
+import { registerHerdr } from "./herdr.js";
 import {
 	createHubAttachmentInstance,
 	getProcessObservableAgentHub,
@@ -78,6 +79,9 @@ export function createContinueWatchdogExtension(
 		let commandRuntime: MainCommandRuntime | null = null;
 		const runtime = createDecisionRuntime({
 			pi,
+			reportPane: process.stdin.isTTY
+				? registerHerdr(pi, process.env)
+				: undefined,
 			hub,
 			processDomain,
 			fatalExit,

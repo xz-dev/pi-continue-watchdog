@@ -4,6 +4,7 @@ import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -57,6 +58,7 @@ import {
 	type GitHubRunTerminal,
 	watchGitHubRun,
 } from "../src/github-run-watcher.js";
+import { registerHerdr } from "../src/herdr.js";
 import {
 	createHubAttachmentInstance,
 	createObservableAgentHub,
@@ -415,6 +417,8 @@ function createHarness(options?: {
 	readonly branchThrows?: boolean;
 	readonly onReadBranch?: () => void;
 	readonly onActivity?: (snapshot: unknown) => void;
+	readonly reportPane?: (working: boolean | null) => void;
+	readonly herdrEnv?: NodeJS.ProcessEnv;
 	readonly onHook?: (name: string) => void;
 	readonly appendUnrelatedAssistantBeforeFold?: boolean;
 	readonly hasUI?: boolean;
@@ -685,6 +689,9 @@ function createHarness(options?: {
 		controllerHolder: holder,
 		injectedController: true,
 		initialConfig: config,
+		reportPane: options?.herdrEnv
+			? registerHerdr(pi, options.herdrEnv)
+			: options?.reportPane,
 		agentDir: options?.agentDir,
 		clock,
 		createExchangeId: () => "exchange-1",
@@ -2375,8 +2382,9 @@ test("a managed task cannot suspend on a promised but unregistered wake", async 
 async function enterManagedCIWait(
 	early = false,
 	host?: {
-		readonly isIdle: () => boolean;
-		readonly dispatchManagedWake: (
+		readonly isIdle?: () => boolean;
+		readonly reportPane?: (working: boolean | null) => void;
+		readonly dispatchManagedWake?: (
 			message: Parameters<ExtensionAPI["sendMessage"]>[0],
 		) => void;
 	},
@@ -5083,6 +5091,160 @@ test("cache-sensitive models keep the main thinking level", async () => {
 			`${model.provider}/${model.id}:${child}`,
 		);
 	}
+});
+
+test("Herdr reports one uninterrupted cycle and a session resume command over the pane socket", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "cw-herdr-"));
+	const path =
+		process.platform === "win32" ? `cw-${process.pid}` : join(dir, "pane.sock");
+	const reports: {
+		method: string;
+		params: {
+			source: string;
+			agent: string;
+			seq: number;
+			state?: string;
+			resume_argv?: string[];
+			message?: string;
+		};
+	}[] = [];
+	const server = createServer((socket) => {
+		let line = "";
+		socket.on("error", () => {});
+		socket.on("data", (chunk) => {
+			line += chunk;
+			if (!line.includes("\n")) return;
+			const request = JSON.parse(line);
+			reports.push(request);
+			socket.end(
+				`${JSON.stringify({ id: request.id, result: { type: "ok" } })}\n`,
+			);
+		});
+	});
+	server.listen(process.platform === "win32" ? `\\\\.\\pipe\\${path}` : path);
+	await once(server, "listening");
+	t.after(async () => {
+		server.close();
+		await rm(dir, { recursive: true, force: true });
+	});
+	const events = createEventBus();
+	const herdrEnv = {
+		HERDR_ENV: "1",
+		HERDR_SOCKET_PATH: path,
+		HERDR_PANE_ID: "w1:p1",
+	};
+	const h = createHarness({
+		events,
+		herdrEnv,
+		config: { maxContinue: 1, unlockReviewEnabled: true },
+	});
+	const states = () => reports.flatMap((r) => r.params.state ?? []);
+	const expectState = (state: string) =>
+		waitFor(
+			() => states().at(-1) === state,
+			`missing ${state}: ${JSON.stringify(reports)}`,
+		);
+	events.emit("herdr:blocked", { active: true, label: "Question" });
+	await h.fire("session_start", { type: "session_start", reason: "resume" });
+	await expectState("blocked");
+	assert.equal(reports[0].method, "pane.report_agent");
+	assert.equal(reports[0].params.message, "Question");
+	events.emit("herdr:blocked", { active: false });
+	await expectState("idle");
+	h.streaming = true;
+	await h.fire("agent_start", { type: "agent_start" });
+	await expectState("working");
+	h.streaming = false;
+	await settleOnly(h);
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	h.runtime.restartLockCycle(h.ctx);
+	h.clock.fire(h.clock.records.length - 1);
+	await h.startDecision();
+	await settleResponse(h, h.answerUnlock("Ready.", "JOB_DONE"));
+	await h.respondPrivate(auditReply("reject", "The requested check remains."));
+	await h.respondPrivate(h.answerContinue());
+	await observeContinuationStart(h);
+	events.emit("herdr:blocked", { active: true });
+	await expectState("blocked");
+	await h.fire("tool_result", {
+		type: "tool_result",
+		toolName: "ask_user_question",
+	});
+	await expectState("working");
+	h.streaming = false;
+	await settleOnly(h);
+	await expectState("idle");
+	assert.deepEqual(states(), [
+		"blocked",
+		"idle",
+		"working",
+		"blocked",
+		"working",
+		"idle",
+	]);
+	for (const [i, r] of reports.entries()) {
+		assert.deepEqual(r.params.resume_argv, ["pi", "--session", "main"]);
+		assert.equal(r.params.source, "pi-continue-watchdog");
+		assert.equal(r.params.agent, "pi");
+		assert.ok(r.params.seq > (reports[i - 1]?.params.seq ?? 0));
+	}
+	await h.fire("session_shutdown", {
+		type: "session_shutdown",
+		reason: "quit",
+	});
+	assert.equal(reports.at(-1)?.method, "pane.release_agent");
+});
+
+test("Herdr treats a committed callback as paused until actual work returns", async () => {
+	const states: (boolean | null)[] = [];
+	const { harness: h } = await enterManagedCIWait(false, {
+		reportPane: (working) => states.push(working),
+	});
+	assert.ok(states.includes(true));
+	assert.equal(states.at(-1), false);
+	h.streaming = true;
+	await h.fire("agent_start", { type: "agent_start" });
+	assert.equal(states.at(-1), true);
+	h.streaming = false;
+	await settleOnly(h);
+	assert.equal(states.at(-1), false);
+});
+
+test("Herdr reports idle after a failed decision even when the lock remains", async () => {
+	const states: (boolean | null)[] = [];
+	const h = createHarness({ reportPane: (working) => states.push(working) });
+	await startIdle(h);
+	await h.openDecision();
+	for (let attempt = 0; attempt < 3; attempt++) {
+		assert.equal(states.at(-1), true);
+		await settleResponse(h, h.answerInvalid());
+	}
+	assert.equal(h.controller.snapshot.decisionFailed, true);
+	assert.equal(h.controller.snapshot.locked, true);
+	assert.equal(states.at(-1), false);
+});
+
+test("Herdr stops on manual unlock, not ordinary settlement, and ignores non-TUI sessions", async () => {
+	const states: boolean[] = [];
+	const reportPane = (working: boolean | null) => {
+		if (working !== null) states.push(working);
+	};
+	await startIdle(createHarness({ mode: "rpc", reportPane }));
+	assert.equal(states.length, 0);
+	const h = createHarness({ reportPane });
+	const activity = installSessionActivity(h);
+	await startIdle(h);
+	assert.equal(states.at(-1), false);
+	activity.set({ state: "working", longTurnTasks: 1 });
+	assert.equal(states.at(-1), true);
+	activity.set({ state: "idle", longTurnTasks: 0 });
+	await Promise.resolve();
+	assert.equal(states.at(-1), false);
+	h.runtime.restartLockCycle(h.ctx);
+	await settleOnly(h);
+	assert.equal(states.at(-1), true);
+	await h.unlock();
+	assert.equal(states.at(-1), false);
 });
 
 test("trigger status reports real grace and active private state without mutation", async () => {
