@@ -71,8 +71,8 @@ export function registerHerdr(pi: ExtensionAPI, env: NodeJS.ProcessEnv) {
 	};
 	let manager: ExtensionContext["sessionManager"] | undefined;
 	let working: boolean | null = null;
-	let blocked = 0;
-	let message: string | undefined;
+	const blockers: (string | undefined)[] = [];
+	const questionDepths = new Map<string, number>();
 	let last: string | undefined;
 	let flight: AbortController | undefined;
 
@@ -93,11 +93,15 @@ export function registerHerdr(pi: ExtensionAPI, env: NodeJS.ProcessEnv) {
 			let previous: string | undefined;
 			let attempts = 0;
 			while (!owner.signal.aborted) {
-				const state = blocked ? "blocked" : working ? "working" : "idle";
+				const state = blockers.length
+					? "blocked"
+					: working
+						? "working"
+						: "idle";
 				const report = {
 					...identity,
 					state,
-					message,
+					message: blockers.at(-1),
 					resume_argv: resumeArgs(manager),
 				};
 				const key = JSON.stringify(report);
@@ -129,19 +133,28 @@ export function registerHerdr(pi: ExtensionAPI, env: NodeJS.ProcessEnv) {
 			typeof data.active !== "boolean"
 		)
 			return;
-		blocked = Math.max(0, blocked + (data.active ? 1 : -1));
-		if (data.active)
-			message =
+		if (data.active) {
+			blockers.push(
 				"label" in data && typeof data.label === "string"
 					? data.label
-					: undefined;
-		if (!blocked) message = undefined;
+					: undefined,
+			);
+		} else {
+			blockers.pop();
+		}
 		void flush();
 	});
+	pi.on("tool_call", (event) => {
+		if (event.toolName === "ask_user_question")
+			questionDepths.set(event.toolCallId, blockers.length);
+	});
 	pi.on("tool_result", (event) => {
-		if (event.toolName === "ask_user_question" && blocked === 1) {
-			blocked = 0;
-			message = undefined;
+		if (event.toolName !== "ask_user_question") return;
+		const depth = questionDepths.get(event.toolCallId);
+		questionDepths.delete(event.toolCallId);
+		// Only compensate for a missing close, never dismiss the outer prompt.
+		if (depth !== undefined && blockers.length === depth + 1) {
+			blockers.pop();
 			void flush();
 		}
 	});
@@ -153,8 +166,8 @@ export function registerHerdr(pi: ExtensionAPI, env: NodeJS.ProcessEnv) {
 		const release = working !== null && event.reason === "quit";
 		withdraw();
 		manager = undefined;
-		blocked = 0;
-		message = undefined;
+		blockers.length = 0;
+		questionDepths.clear();
 		off();
 		if (release) await send(endpoint, "pane.release_agent", identity);
 	});

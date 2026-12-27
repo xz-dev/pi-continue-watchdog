@@ -5149,6 +5149,25 @@ test("Herdr reports one uninterrupted cycle and a session resume command over th
 	await expectState("blocked");
 	assert.equal(reports[0].method, "pane.report_agent");
 	assert.equal(reports[0].params.message, "Question");
+	const ask = async (toolCallId: string, sendsClose: boolean) => {
+		const call = { toolCallId, toolName: "ask_user_question" };
+		await h.fire("tool_call", { type: "tool_call", ...call, input: {} });
+		events.emit("herdr:blocked", { active: true, label: toolCallId });
+		await waitFor(
+			() => reports.at(-1)?.params.message === toolCallId,
+			"missing prompt",
+		);
+		if (sendsClose) events.emit("herdr:blocked", { active: false });
+		await h.fire("tool_result", { type: "tool_result", ...call });
+	};
+	for (const sendsClose of [true, false]) {
+		await ask(`Nested ${sendsClose}`, sendsClose);
+		await waitFor(
+			() => reports.at(-1)?.params.message === "Question",
+			"missing outer prompt",
+		);
+		assert.equal(states().at(-1), "blocked");
+	}
 	events.emit("herdr:blocked", { active: false });
 	await expectState("idle");
 	h.streaming = true;
@@ -5164,17 +5183,16 @@ test("Herdr reports one uninterrupted cycle and a session resume command over th
 	await h.respondPrivate(auditReply("reject", "The requested check remains."));
 	await h.respondPrivate(h.answerContinue());
 	await observeContinuationStart(h);
-	events.emit("herdr:blocked", { active: true });
-	await expectState("blocked");
-	await h.fire("tool_result", {
-		type: "tool_result",
-		toolName: "ask_user_question",
-	});
+	await ask("Final question", false);
 	await expectState("working");
 	h.streaming = false;
 	await settleOnly(h);
 	await expectState("idle");
 	assert.deepEqual(states(), [
+		"blocked",
+		"blocked",
+		"blocked",
+		"blocked",
 		"blocked",
 		"idle",
 		"working",
