@@ -6,7 +6,7 @@
 
 ## Goal and scope
 
-Keep the agent working until requested work is complete or a genuine boundary requires stopping. Successful ordinary settlement alone must not unlock a locked cycle. After qualified aggregate idle, ask the current model privately whether to continue or unlock; apply only a current terminal outcome without a main-model rewrite.
+Keep the agent working until requested work is complete or a genuine boundary requires stopping. Successful ordinary settlement alone must not unlock a locked cycle. After qualified aggregate idle, ask the current model privately for `CONTINUE`, `BLOCKED` or `DONE`. The host chooses the effect without a main-model rewrite.
 
 Preserve observable behavior, not obsolete mechanisms. The current transport must:
 
@@ -70,12 +70,29 @@ Unlock assigns `locked=false` before cleanup and preserves attempt/exhaustion ac
 
 For exact watchdog-owned main continuation aborts, keep aborted state while suppressing finalized internal abort residue as supported; ordinary user abort presentation remains unchanged. That quieting is separate from manual unlock: unlock does not abort the run or consume a later real abort. Earlier streaming notices may briefly appear. Quiet display is not successful completion and must not alter unrelated host queues/dispatch. Arbitrary private-child cancellation is not evidence of main abort.
 
+### Settlement and acceptance examples
+
+| Observation | Required result |
+| --- | --- |
+| Successful main settlement and ten seconds of qualified idle | One private assessment if locked, eligible and not suspended. No recursive assessment of the decision itself. |
+| Main abort or terminal main error after provider retries | Immediate unlock under the existing abort or error rules. No inquiry. |
+| `CONTINUE` with a concrete authorized step | Publish once through the ordinary handoff. No stop review. |
+| `DONE` with delivered results | Review when enabled, then unlock if the claim and host checks hold. |
+| User `BLOCKED` on credentials or permission | Preserve the user boundary. A permitted unresolved question alone can use the ask-only path. |
+| Dependency `BLOCKED` on a live task with an exact verified route | After applicable review, the host can suspend once if the callback policy permits it. |
+| Worker launch succeeded but the runner failed before starting work | No CI lookup, suspension or generic retry. Identify the failure and unfinished work. Only a specific authorized alternative can proceed. |
+| Unverified or lost route, unknown reference or unchanged failed check | Without a new safe action, report an incomplete pause and resume condition. Never promise a wake. |
+| Result arrives before commitment or while a native parent turn starts | Cancel the obsolete proposal and do not charge a wait. Never race native delivery with another turn. |
+| A notice names the same run but the instance or branch receipt changes before parent start | Do not resume the old wait or reset either counter. Report unverified delivery once when idle. |
+
+A child result, an observed process exit and an ordinary parent start are distinct. Producer delivery and current ownership are environmental assumptions, not facts proved by a model verdict. A held or display-only notice does not count as parent work. A terminal prerequisite does not establish overall delivery or confer authority.
+
 ### Continuation ledgers
 
 | Final accepted effect | Primary (`maxContinue`) charge | Hard total charge | Next state |
 | --- | --- | --- | --- |
 | Durably published non-recovery `continue` | One unit | One unit | Ordinary work runs in main |
-| Built-in `unlock` / `WAIT_CALLBACK` suspension | One unit | One unit | Locked, callback-suspended |
+| Host-verified `WAIT_CALLBACK` suspension | One unit | One unit | Locked, callback-suspended |
 | Durably published `WATCHDOG_RECOVERY` continuation | None | One unit | Ordinary recovery work runs in main |
 | Any other `unlock` | None | None | Unlocked |
 | Third invalid response in an inquiry | None | None | Locked, decision-failed; no automatic requests |
@@ -117,10 +134,11 @@ The [settled-attempt model](programming-thinking/official-pi-idle-inquiry.idea.l
 
 ### Payload validation
 
-Retain existing pure validation and normalization:
+Validate one private task assessment independently of the host's final effect:
 
-- `action`: string `continue` or `unlock`, case-insensitive after trimming. Retired `wait` is invalid regardless of fields; `wait_seconds` creates no timing behavior.
-- `reason_type`: string matched case-insensitively against the **action-specific** configured list (`continueReasonTypes` or `reasonTypes`). Preserve the matched configured identity for revalidation; outcome representation is uppercase. Uppercase output does not create extra input aliases: configured `ß` admits `ß`, not `SS`.
+- `action`: `CONTINUE`, `BLOCKED` or `DONE`, case-insensitive after trimming. Reject `unlock`, `wait` and model-supplied `reason_type`. Ignore unrelated extra fields; `wait_seconds` cannot schedule a wake.
+- `blocker`: required only for `BLOCKED`. Use `user` or `dependency`. Only a dependency blocker can include a nonblank `dependency_ref`. A missing or unresolved reference cannot select a run. Only a continuation can request `ask_only: true`; reject contradictory controls and non-boolean flags.
+- The host chooses a configured label from the appropriate list (`continueReasonTypes` or `reasonTypes`). Preserve the matched configured identity for revalidation; outcome representation is uppercase. Uppercase output does not create extra input aliases: configured `ß` admits `ß`, not `SS`.
 - `reason_content`: string, trimmed, nonblank, at most **1000 Unicode code points**. The prompt's 500-code-point guidance is not a stricter acceptance limit.
 - Accept either property order and existing extra fields. Do not coerce missing/non-string fields, truncate invalid reasons, impose new object policy, or parse XML/prose as a result. Membership in the other action's type list grants no authority.
 
@@ -140,6 +158,8 @@ The outer private operation remains pending through corrections and optional rev
 
 Only the first eligible stop in a negotiation can request advice from the loaded `pi-llm-as-jev` v2 service. Share only bounded, filtered task instructions and recent main replies. Skip unsafe or incomplete goals. Watchdog makes at most one `judge()` call; backend selection and any provider failover belong to the plugin. Missing, failed, timed-out, dropped, malformed, overflowing or inconclusive advice leaves the prompt unchanged and consumes no review or recovery allowance.
 
+Ask only whether authorized progress is possible now. `YES` suggests an action is available. `NO` means none appears available, not that the request is complete. `UNKNOWN` and retired classifications abstain. Exclude dependency observations and references, raw tool results and all private exchanges.
+
 Place a usable label in one `IMPORTANT` sentence after the serialized proposal, immediately before the runtime result-file marker. Ask the Auditor to give it significant weight and decide independently from evidence and user instructions. Never repeat the sentence on corrections or revised stops. Do not inject it into the Advocate or main conversation. It cannot authorize work, cause a rejection or replace a missing Auditor verdict.
 
 Both forks inherit the same effective branch and retain their own history. The Auditor may use at most ten read-only lookups per negotiation. Only host-approved text snapshots are readable. Keep credentials, raw lookup content and private paths out of feedback and notices. The Auditor submits a verdict and a nonempty reason of at most 1000 Unicode code points. Missing evidence is not proof.
@@ -153,7 +173,7 @@ Both forks inherit the same effective branch and retain their own history. The A
 
 Only a new genuine user message replenishes the rejection allowance. Different disputes, concessions, progress, retries, publication rollback and callback wakes do not replenish it. Rejections do not consume continuation units. This bounds rejected stops, not all possible work.
 
-Manual unlock, takeover, abort, branch/session replacement, shutdown and currentness loss cancel review immediately; late answers cannot publish, relock or charge. Append versioned review outcome, role IDs, local round, cumulative rejections and known terminal-response usage to native JSONL best-effort; optional append failure is bounded diagnostic-only and never changes accepted effects. Reopen reads history and resumes no review. Review is a second opinion, not proof of completion or a fix for false continuations. For a proposed callback wait, the reviewer judges whether the available context supports completion waking this Pi session; external completion alone is not a wake, and the host's wake checks still apply.
+Manual unlock, takeover, abort, branch/session replacement, shutdown and currentness loss cancel review immediately; late answers cannot publish, relock or charge. Append versioned review outcome, role IDs, local round, cumulative rejections and known terminal-response usage to native JSONL best-effort; optional append failure is bounded diagnostic-only and never changes accepted effects. Reopen reads history and resumes no review. Review is a second opinion, not proof of completion or a fix for false continuations. The Auditor checks whether the prerequisite blocks the requested work, not whether a callback is registered. Only the host verifies the route.
 
 An initial private continue can carry the optional `ask_only: true` intent when the main reply already expressed a still-needed clarification or approval in prose. Unlock review can select the same intent instead of accepting a proposed stop. A statement requesting permission counts even without a question mark. Neither result grants permission or invokes a tool directly. The host checks live main-session questionnaire availability, current authority and source evidence before spending one ordinary continuation unit on an attributed handoff. It does not re-ask an existing or resolved question under unchanged user inputs. Real external actions and user stops keep their existing paths.
 
@@ -165,7 +185,9 @@ Release lifts only the questionnaire filter for the rest of that main run, befor
 
 A settled private execution or format failure, or a required review with no usable stopping basis, can hand off current unfinished authorized work to the main session. No model-authored task snapshot or inferred obligation is a precondition. A trusted message identifies the speaker, not a next action. Initial failure recovery requires a current explicit verification or resume instruction; a prior accepted handoff may carry an uninterrupted live cycle forward. An explicit hold survives a neutral follow-up. When no safe next step can be established, show an incomplete pause instead of treating review failure as permission to start work. This is an extension-attributed ordinary continuation, not an invented child verdict or another request in the failed child. Its durable receipt spends one hard-total unit and no primary `maxContinue` unit. Three consecutive confirmed recovery turns are the independent ceiling and can stop recovery before the hard total ceiling; the hard total is a cap, not a guarantee. A non-fallback outcome resets the streak only when that outcome becomes effective; for a continuation, that boundary is durable publication. It never resets either ledger. Native retries, duplicate settlement and task-record revision do not reset it. User stop, permission boundaries and independently verified waits still take priority.
 
-For a pending GitHub Actions dependency, bind the exact run and any known revision from attributable CLI or REST JSON before verifying or registering a managed watch. A matching terminal result prompts verification of remaining work; a matching live watch can suspend. A typed authentication-required result is a user prerequisite. A timeout, malformed result or revision mismatch is not evidence of missing credentials and uses only eligible bounded recovery.
+Bind the selected GitHub Actions run from a trusted user URL or attributable CLI/REST JSON in a trusted project. Check the origin when the user did not identify the run. Pin the known head, including the first verified pending revision. Never infer delivery from a terminal result. Authentication is a user boundary, not a request to retry.
+
+A failed lookup is not a technical decision failure. A current verification request and a recorded revision can justify one comparison against retained evidence. Count it at durable publication, not on send. The same source, revision, state and check cannot generate a second recovery because of a paraphrase, resumption message or fresh decision ID. Changed evidence or a distinct authorized action remains eligible. An unbound blocker cannot generate a generic verification turn.
 
 ## Cancellation and foreground responsiveness
 
@@ -179,13 +201,17 @@ Ordinary continuation cancellation remains separate and main-run-correlated. Man
 
 ## Callback suspension
 
-A valid final `unlock` with built-in `WAIT_CALLBACK`, matched case-insensitively when present in effective `reasonTypes`, means another agent/program is expected to wake main and no independent authorized work remains. It must:
+Only the host may commit `WAIT_CALLBACK`. It requires the configured built-in label, no independent authorized work, an attributable active dependency and a verified live delivery route for the owning parent, including failure. A launch receipt, a model's prediction or a subscription to general activity cannot establish that route. A committed suspension must:
 
 - retain lock, close decision, spend one primary unit and one hard-total unit, and set callback suspension;
 - arm no timer, poll or fabricated wake;
 - ignore elapsed time, later idle observations, notice-only messages, status updates and unrelated child activity for resumption;
 - persist one quiet human-only `Continue watchdog waiting for callback (lock retained) · WAIT_CALLBACK · <reason>` status;
 - publish idle/owner-gated `user-ready` with `STOP_KIND=WAIT_CALLBACK`, normalized `REASON_TYPE`, trimmed `REASON` and no duration.
+
+Both private roles receive at most eight local references for the current decision. Each is stable across corrections and revisions. The host selects only the cited reference. An unknown or expired reference never falls back to another job. On a local v3 single-run launch, require a matching session, owner, tool call, branch receipt, runner instance and direct child handle. Read only the fixed status sidecar. If no exact exit route is available, pause unlocked without a wake promise. On failure state what is missing and how to resume.
+
+A pre-commit result costs no suspension unit. A queued parent notification has precedence, but an announcement or display-only message is not a start. If delivery remains unverified at idle, retire the route and pause. A matching late native parent start in the same live scope keeps the paid counters. Takeover, manual unlock and source replacement clear this association.
 
 Actual ordinary main work resumes the **same cycle** without spending/replenishing units; after settlement, the ordinary fence applies. Private control/review/publication traffic cannot resume it. A callback starting before commit retires the stale verdict; starting before signal publication retires the signal. Manual unlock, abort/error unlock, new genuine user work and lifecycle replacement retain precedence. Custom types and all other unlock types still unlock.
 
@@ -283,7 +309,7 @@ Exact default `decisionPrompt`:
 This is an automated continuation check from the pi-continue-watchdog extension, not a message or request from the user. It does not represent any decision by the user. Decide whether work should continue. Before deciding, check whether every task the user requested in this session is complete, including earlier requests and not only the latest one.
 ```
 
-Reason-list entries are trimmed and nonblank without identifier regexes or artificial entry length/count caps. `JOB_DONE` means all work complete; `WAIT_USER` needs user input/approval/action; `JOB_BLOCKED` means another concrete blocker; built-in `WAIT_CALLBACK` means expected external callback with lock retained. Custom reason types retain ordinary action-specific semantics.
+Reason-list entries are trimmed and nonblank without identifier regexes or artificial entry length/count caps. Map delivery to `JOB_DONE`, a human prerequisite to `WAIT_USER`, and a dependency to `JOB_BLOCKED`. Only a verified, configured suspension can use `WAIT_CALLBACK`. Prefer `WORK_REMAINS` for progress and `VERIFYING` for a host check. If absent, use the first allowed progress label or first opaque custom stop label in the corresponding family. Without a truthful label, unlock with an incomplete configuration diagnostic and spend nothing. Restore the previous package only after retiring live registrations. History never replays a stop.
 
 `maxRetries` is removed, **not an alias**: report `maxRetries was removed and has no effect; use maxContinue instead`; never apply its value. `jevWaitCheck` reports a removed-key error without nested values/credentials and has no effect; other valid fields still load. The watchdog resolves no TypeSafe/OpenRouter credentials or shared environment changes; the private Auditor uses the parent provider registration.
 
@@ -291,9 +317,9 @@ Reason-list entries are trimmed and nonblank without identifier regexes or artif
 
 Consume the exact private runtime `private-inquiry-subagents-runtime` at pi-subagents `0.83.1` / `312082429bda07714fe0fe7729fe8d4935de4c5a` and its reviewed patch through the pinned shared `pi-extension-utils/private-inquiry` entry, declaring the same runtime spec directly so `allow-git=root` installs remain possible. Verify version and expected source hashes before patching. Refuse linked/shared runtime targets; atomically replace individual package-local files on new inodes, never patch a global public plugin or shared hardlink in place. Export only the unregistered instance-local runner; do not initialize public extension state. Packed artifacts must not require a developer checkout or a latest-network patch. Rollback is deliberate package-version rollback, never resumption of old private files or a runtime mode switch.
 
-**Measured evidence remains separate from this contract.** Frozen-source `npm run check` passed lint, typecheck, **569 unit tests** and build. Full `npm run test:e2e` passed **62 cases** (43 packed, one cross-process, 18 native-summary), with no skips or cancellations and no change to the final source/test/package snapshot during the complete E2E gate. Real co-installation with public pi-subagents and foreign `cw` ownership passed. Four affected Lean files typechecked and ran on Lean `4.35.0`, with only accepted standard foundations. Four green controls became red under isolated violations of response bounds, same-child correction, stale-file rejection and registration isolation.
+**Historical verification of the private-fork migration.** These results predate runtime-owned waits. Frozen-source `npm run check` passed lint, typecheck, **569 unit tests** and build. Full `npm run test:e2e` passed **62 cases** (43 packed, one cross-process, 18 native-summary), with no skips or cancellations and no change to the final source/test/package snapshot during the complete E2E gate. Real co-installation with public pi-subagents and foreign `cw` ownership passed. Four affected Lean files typechecked and ran on Lean `4.35.0`, with only accepted standard foundations. Four green controls became red under isolated violations of response bounds, same-child correction, stale-file rejection and registration isolation.
 
-Strict independent semantic round trips are confirmed for the four Lean files, with the cancellation model's host-routing annotation and the merged presentation-only ownership laws rechecked and reread. Provider-only fresh readers performed only named-file reads and exact hash commands; transcripts, inputs, hashes and declared scope were independently checked. This confirms document meaning, not production refinement. Historical stock-Pi `1.3.0` PTY probes with exact `openai-api-extension/gpt-6-luna` passed the retired private-Escape listener, slash unlock, Alt+U and ordinary parent Escape after private cancellation. Those probes predate `onIdleInterrupt`. Current idle cancellation uses that hook when the host provides it, follows the user's `app.interrupt` binding, and records `user cancel`. Stock Pi without the method leaves the decision running until manual unlock (default Alt+U) or a settlement abort. Native abort of an owned continuation remains host-owned. Post-publication user feedback accepted the live behavior and requested archive, without claiming an exhaustive human scenario matrix. Task 3.1's original historical chronology is not claimed; retrospective correction-disabled red/current green proves current behavior. This live Git package updates `master` without tag/Release creation.
+The earlier revision received independent semantic checks for the four Lean files, with the cancellation model's host-routing annotation and the merged presentation-only ownership laws rechecked and reread. Provider-only fresh readers performed only named-file reads and exact hash commands; transcripts, inputs, hashes and declared scope were independently checked. This confirms document meaning, not production refinement. Historical stock-Pi `1.3.0` PTY probes with exact `openai-api-extension/gpt-6-luna` passed the retired private-Escape listener, slash unlock, Alt+U and ordinary parent Escape after private cancellation. Those probes predate `onIdleInterrupt`. Current idle cancellation uses that hook when the host provides it, follows the user's `app.interrupt` binding, and records `user cancel`. Stock Pi without the method leaves the decision running until manual unlock (default Alt+U) or a settlement abort. Native abort of an owned continuation remains host-owned. Post-publication user feedback accepted the live behavior and requested archive, without claiming an exhaustive human scenario matrix. Task 3.1's original historical chronology is not claimed; retrospective correction-disabled red/current green proves current behavior. This live Git package updates `master` without tag/Release creation.
 
 Automated gates cover real fork/context/provider inheritance, child/main identities and unchanged selection, registration isolation and public co-installation, the response/write boundary, same-child correction/reconsideration, guarded cancellation, stale-source/file rejection, callback/budget effects, receipts and legacy resume/summary isolation. They use deterministic local test providers. Human acceptance comes from the subsequent user feedback, not automated passes; the historical chronology gap remains an acknowledged archive exception.
 

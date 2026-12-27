@@ -20,7 +20,7 @@ A locked watchdog observing authoritative settlement with the tracked final `sto
 
 ### Requirement: Successful settlement keeps the decision stage
 A successful eligible ordinary settlement SHALL retain the fixed idle fence and guarded internal inquiry.
-Its two wire actions SHALL remain `continue` and `unlock`; the validated `unlock`/`WAIT_CALLBACK` pair SHALL have a distinct callback-suspension effect.
+The private inquiry SHALL assess `CONTINUE`, `BLOCKED` or `DONE`. Only the host SHALL choose between ordinary continuation, actual unlock and verified callback suspension. Dependency failure MUST NOT count as terminal failure of a successful main-agent settlement.
 A decision's own settlement SHALL NOT recursively open another inquiry.
 
 #### Scenario: Normal completion while locked
@@ -90,11 +90,11 @@ Final error settlement of the **ordinary main run** SHALL retain its existing im
 - **THEN** Existing cancellation, busy and ownership checks SHALL still apply.
 
 ### Requirement: Contract updated before implementation
-The implementation's behavior documentation and affected executable process models SHALL describe the settlement matrix before or together with their corresponding runtime slice: successful eligible work enters a guarded two-action inquiry; actual unlock releases the lock; the compatible callback pair suspends while retaining it; terminal error auto-unlocks; abort immediately unlocks.
+The implementation's behavior documentation and affected executable process models SHALL describe the settlement matrix before or together with their corresponding runtime slice: successful eligible work enters a guarded three-class assessment; actual unlock releases the lock; the host suspends only on a verified dependency while retaining the lock; terminal main error auto-unlocks; abort immediately unlocks.
 
 #### Scenario: Rule 8 reflects the matrix
 - **WHEN** the corresponding implementation slice is ready for review
-- **THEN** rule 8, acceptance examples, and affected process-model claims agree with the two-action, three-effect lifecycle and shared plugin budget
+- **THEN** rule 8, acceptance examples, and affected process-model claims agree on private assessments, host-owned effects, dependency ownership and the shared plugin budget
 - **AND** their verification reports distinguish actual source behavior, formal assumptions, and observed host-request evidence
 
 #### Scenario: They SHALL describe the plugin-specific maxContinue default of ten,...
@@ -109,7 +109,7 @@ The implementation's behavior documentation and affected executable process mode
 
 ### Requirement: Bounded ordinary recovery from watchdog failure
 When a current logical watchdog decision or required stop review fails to produce a usable stopping basis, the host SHALL prefer an ordinary, already authorized main-agent continuation to an automatic stop.
-Eligibility SHALL come from the current live work, user authorization, continuation budget state and host fences, not the presence of an inferred goal, a list of remaining items or a previous task disposition.
+Eligibility SHALL come from the current live work, user authorization, continuation budget state and host fences, not the presence of an inferred goal, a list of remaining items or a previous task disposition. A failed, missing or unverifiable dependency is an observation, not by itself a technical decision failure. An already attempted dependency check without changed evidence is not an eligible next step. A generic request to continue does not prove that the dependency changed.
 
 #### Scenario: Three recovery turns, then stop
 - **GIVEN** sufficient hard total allowance and a safe already authorized next step
@@ -139,8 +139,8 @@ Eligibility SHALL come from the current live work, user authorization, continuat
 - **THEN** evaluate the current proposal, not the cached disposition; finish with a real handoff, a verified pause, or a visible reason for stopping, never a silent unlock
 
 #### Scenario: Distinguish a failure to establish a proposed wait with a safe auth...
-- **WHEN** this requirement applies
-- **THEN** Distinguish a failure to establish a proposed wait with a safe authorized next step from a genuine permission barrier or lack of any safe next step.
+- **WHEN** the host cannot establish an exact registration but a specific authorized check can resolve an outstanding uncertainty
+- **THEN** only that check is eligible, once for the same dependency evidence; a real permission barrier or lack of a safe action causes a truthful incomplete pause instead
 #### Scenario: Each eligible failure SHALL publish at most one ordinary handoff wi...
 - **WHEN** this requirement applies
 - **THEN** Each eligible failure SHALL publish at most one ordinary handoff with its cause and next step; a failed decision and failed wake verification in the same logical attempt are one failure.
@@ -174,3 +174,27 @@ Eligibility SHALL come from the current live work, user authorization, continuat
 #### Scenario: Independent host boundaries take effect without waiting for model r...
 - **WHEN** this requirement applies
 - **THEN** Independent host boundaries take effect without waiting for model review.
+
+### Requirement: An unchanged dependency cannot drive repeated recovery
+The host MUST distinguish the relevant dependency, actual lifecycle state or result revision, and the specific authorized verification step. It SHALL deliver at most one recovery handoff for the same check and evidence in the current user cycle. Only durable publication counts as delivery. Reworded explanations, new decision IDs, repeated notifications, elapsed time, generic resumption wording and technical-stage changes MUST NOT by themselves count as changed dependency evidence. An independent authorized action remains eligible. A new user cycle retains the ordinary authorization and budget rules.
+
+#### Scenario: Procward runner failed before any worker started
+- **GIVEN** a successful launch receipt promised a wake, the runner then failed before starting its worker, no completion reached the parent and no CI run was started
+- **WHEN** the parent reports waiting and the review supports the block, including after an explicit request to continue
+- **THEN** the host identifies the failed child and the unfinished work, not a pending GitHub run or a model disagreement
+- **AND** it performs no GitHub lookup, spends no suspension unit, issues no generic wake-verification turn and grants no permission to publish or relaunch
+- **AND** if no concrete authorized alternative exists it pauses visibly with the failure and resume condition instead of exhausting recovery
+
+#### Scenario: One verification cannot become three retries
+- **GIVEN** an authorized one-time verification of a specific dependency was delivered
+- **WHEN** the main agent reports the same prerequisite and the host observes no changed evidence or independent action
+- **THEN** it sends no further recovery check, preserves remaining budget and reports a single incomplete pause for that decision
+
+#### Scenario: New evidence permits a different response
+- **WHEN** the exact dependency supplies a new terminal outcome or a different authorized action can advance the work
+- **THEN** the host can act on that evidence or action once under normal fences without retrying the unchanged verification
+- **AND** a failed child can justify an authorized alternative but cannot authorize duplicate execution, publication or an expansion of scope
+
+#### Scenario: Technical recovery remains independent
+- **WHEN** an unrelated private inquiry fails and an eligible safe check remains
+- **THEN** the existing bounded recovery policy applies; suppression of one dependency check does not disable recovery globally

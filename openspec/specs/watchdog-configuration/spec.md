@@ -18,8 +18,8 @@ The watchdog SHALL honor these configuration keys with existing per-field valida
 
 #### Scenario: Custom reason types
 - **WHEN** a valid `reasonTypes` list is configured
-- **THEN** authorized `unlock`-action calls accept exactly those types and the inquiry explains the configured built-in callback exception when present
-- **AND** the public schema includes their configured spellings together with the effective continuation types
+- **THEN** the host uses exactly that effective list to validate stop output labels, including whether the built-in callback effect is enabled
+- **AND** private guidance presents task outcomes, not a list of lock controls; no public result function is introduced
 
 #### Scenario: Continuation-only retry accounting
 - **WHEN** `maxContinue` is two and a cycle accepts one published non-recovery continuation and then callback suspension
@@ -32,19 +32,19 @@ The watchdog SHALL honor these configuration keys with existing per-field valida
 - **THEN** one hard total unit is consumed and zero primary units are consumed
 
 #### Scenario: Obsolete instructions in a custom prompt
-- **WHEN** custom decision guidance still suggests `action: "wait"`
-- **THEN** the public action enum, fixed contract, and runtime validation retain only continue and unlock
+- **WHEN** custom decision guidance still suggests `action: "wait"` or `unlock` with `WAIT_CALLBACK`
+- **THEN** the fixed private contract and runtime validation retain only `CONTINUE`, `BLOCKED` and `DONE`
 - **AND** the plugin does not edit the user's configuration to migrate it
 
 #### Scenario: Restored decision configuration
 - **WHEN** valid `decisionPrompt` and `continueReasonTypes` values are loaded
-- **THEN** decision prompts include that guidance and the effective continuation types
-- **AND** the public reason-type enum reflects the effective types without either key producing a removed-key diagnostic
+- **THEN** the decision prompt includes the configured guidance before the fixed contract, and the host uses the effective continuation types for output
+- **AND** neither key produces a removed-key diagnostic
 
 #### Scenario: Invalid higher-precedence reason configuration
 - **WHEN** a higher-precedence configuration supplies an invalid reason list
-- **THEN** schema generation and runtime validation use the same existing valid fallback
-- **AND** no empty enum or contradictory declaration is published
+- **THEN** mapping and runtime validation use the same existing valid fallback
+- **AND** no empty list or contradictory declaration is published
 
 #### Scenario: Invalid higher-precedence allowance
 - **GIVEN** a global `maxContinue` value of four
@@ -81,22 +81,24 @@ The watchdog SHALL honor these configuration keys with existing per-field valida
 
 #### Scenario: decisionPrompt, internal guidance before the fixed two-action decis...
 - **WHEN** this requirement applies
-- **THEN** - `decisionPrompt`, internal guidance before the fixed two-action decision contract;
+- **THEN** `decisionPrompt` supplies internal guidance before the fixed three-class assessment contract
 #### Scenario: continuePrompt, configured continuation guidance retained alongside...
 - **WHEN** this requirement applies
 - **THEN** - `continuePrompt`, configured continuation guidance retained alongside the accepted next-action reason;
 #### Scenario: reasonTypes, allowed types for the unlock wire action, including th...
-- **WHEN** this requirement applies
-- **THEN** - `reasonTypes`, allowed types for the `unlock` wire action, including the configured built-in callback-suspension exception, used by runtime validation, public structural constraints, and authorized decision guidance;
+- **WHEN** the host validates a stop reason for an AI decision
+- **THEN** `reasonTypes` constrains stop labels including the built-in callback policy, not the private action vocabulary
+
 #### Scenario: continueReasonTypes, allowed continue types defaulting to WORK_REMA...
-- **WHEN** this requirement applies
-- **THEN** - `continueReasonTypes`, allowed continue types defaulting to `WORK_REMAINS` and `VERIFYING`, used by the same three surfaces;
+- **WHEN** the host validates a continuation label
+- **THEN** `continueReasonTypes` constrains continuation labels, defaulting to `WORK_REMAINS` and `VERIFYING`
+- **AND** a configured value in one family cannot bypass validation in the other
 #### Scenario: unlockShortcut
 - **WHEN** this requirement applies
 - **THEN** - `unlockShortcut`;
 #### Scenario: unlockReviewEnabled, governed by the unlock-review capability, whos...
 - **WHEN** this requirement applies
-- **THEN** - `unlockReviewEnabled`, governed by the unlock-review capability, whose existing eligibility includes the callback wire pair;
+- **THEN** `unlockReviewEnabled` governs review of `BLOCKED` and `DONE` before the host decides an effect, including a potential callback suspension
 #### Scenario: decisionThinkingCap, the highest thinking level of the private deci...
 - **WHEN** this requirement applies
 - **THEN** - `decisionThinkingCap`, the highest thinking level of the private decision child, governed by the private-fork-decisions capability, defaulting to `medium`;
@@ -143,11 +145,13 @@ The watchdog SHALL honor these configuration keys with existing per-field valida
 - **WHEN** this requirement applies
 - **THEN** Configured prompt text SHALL NOT bypass runtime authorization or restore acceptance of the wait action.
 #### Scenario: Effective reason types SHALL appear using their configured spelling...
-- **WHEN** this requirement applies
-- **THEN** Effective reason types SHALL appear using their configured spellings as enum values in the public `cw` schema without explanatory field descriptions.
+- **WHEN** an effective label is matched for output
+- **THEN** the host retains its configured identity before applying existing display normalization; no model-facing enum or public `cw` schema is needed
+- **AND** a `ß` label displayed as `SS` does not make `SS` an input alias
+
 #### Scenario: Schema generation, argument preparation, and runtime validation SHA...
-- **WHEN** this requirement applies
-- **THEN** Schema generation, argument preparation, and runtime validation SHALL use the same effective reason configuration; the schema SHALL NOT freeze built-in types while validation accepts a different loaded configuration.
+- **WHEN** the effective policy changes before commitment
+- **THEN** the host cannot use a stale list to commit a newly disallowed effect
 
 ### Requirement: Removed keys produce an error diagnostic
 A configuration layer containing `maxRetries` or `jevWaitCheck` SHALL produce an error-level diagnostic naming that key as removed and without effect.
@@ -205,3 +209,24 @@ This callback/configuration change SHALL NOT expand that service integration or 
 #### Scenario: The watchdog SHALL NOT remove or modify credentials or integrations...
 - **WHEN** this requirement applies
 - **THEN** The watchdog SHALL NOT remove or modify credentials or integrations used by other providers or extensions.
+
+### Requirement: Runtime labels describe effects without creating them
+The runtime SHALL select reasons from the effective family after determining the applicable effect. With defaults it SHALL use `WORK_REMAINS` for ordinary progress, `VERIFYING` for host-directed verification, `JOB_DONE` for delivery, `WAIT_USER` for a user prerequisite, `JOB_BLOCKED` for an external blocker and `WAIT_CALLBACK` only for verified suspension. Host failure, cancellation and exhaustion notices SHALL retain their separate existing policies.
+
+If a preferred label is unavailable, the host SHALL use the first permitted continuation label for progress or the first opaque custom stop label for an actual unlock, in configured order. It MUST NOT assign new control semantics to a custom label, substitute a misleading built-in, or restore a removed default. If no truthful output exists, the host SHALL visibly pause and unlock with a configuration diagnostic, not manufacture an accepted AI verdict, start work or charge a suspension.
+
+#### Scenario: Callback explicitly excluded
+- **WHEN** `reasonTypes` contains `JOB_DONE` and `JOB_BLOCKED` but not `WAIT_CALLBACK`, a live child blocks all work and no safe action remains
+- **THEN** the host reports `JOB_BLOCKED` without holding the lock or promising a wake
+
+#### Scenario: Custom-only stop labels
+- **WHEN** `reasonTypes` contains only `NeedReview` and an external blocker has no verified wake
+- **THEN** the actual pause uses normalized `NEEDREVIEW` with a truthful explanation and no callback behavior
+
+#### Scenario: Only a completion label is available
+- **WHEN** `reasonTypes` contains only `JOB_DONE` and the task is blocked
+- **THEN** a configuration diagnostic reports the incomplete pause without reporting successful delivery or generating a correction loop
+
+#### Scenario: Configured continuation order
+- **WHEN** the host can perform verification but the effective continuation list contains only `CheckAgain`
+- **THEN** the ordinary authorized handoff uses `CHECKAGAIN` without reintroducing `VERIFYING`

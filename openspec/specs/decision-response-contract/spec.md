@@ -21,7 +21,7 @@ The inquiry SHALL execute in a separately identified full-fork child, not as a t
 - **THEN** its file result cannot commit an outcome
 
 #### Scenario: One challenge-triggered inquiry
-- **WHEN** unlock review definitely challenges a current valid initial `unlock`-action candidate
+- **WHEN** unlock review definitely challenges a current valid initial `BLOCKED` or `DONE` candidate
 - **THEN** one Advocate inquiry is allowed in that same child only if the cumulative rejection count after charging remains below three and the live owner still qualifies
 - **AND** duplicate rejection delivery has no effect; each revised stop gets a new review
 
@@ -60,8 +60,8 @@ The inquiry SHALL execute in a separately identified full-fork child, not as a t
 - **WHEN** this requirement applies
 - **THEN** Context inheritance SHALL not be described as certification of arbitrary later provider transformations.
 #### Scenario: An enabled unlock review SHALL be allowed to request at most one se...
-- **WHEN** this requirement applies
-- **THEN** Each of the first two definite rejections in the genuine user-message cycle SHALL request one reconsideration of the current `unlock` candidate, including `WAIT_CALLBACK`. The third SHALL NOT open another inquiry.
+- **WHEN** the Auditor rejects a blocker or delivery claim
+- **THEN** each of the first two definite rejections in the genuine user-message cycle requests one reconsideration in the same Advocate session; the third opens no inquiry
 #### Scenario: That inquiry SHALL run in the same private child, retain live quali...
 - **WHEN** this requirement applies
 - **THEN** That inquiry SHALL run in the same private child, retain live qualification and exact-attempt requirements, and SHALL NOT start a new lock cycle, replenish the plugin budget, or introduce a timed-wait scheduler.
@@ -70,7 +70,7 @@ The inquiry SHALL execute in a separately identified full-fork child, not as a t
 - **THEN** The initial inquiry and its optional reconsiderations SHALL form one bounded logical decision.
 #### Scenario: Callback suspension SHALL begin only when the final current callbac...
 - **WHEN** this requirement applies
-- **THEN** Callback suspension SHALL begin only when the final current callback result is accepted, not when an initial candidate is awaiting review.
+- **THEN** Callback suspension SHALL begin only when the host commits a verified registration for the final current dependency blocker, never while the candidate is awaiting review.
 #### Scenario: On a host with the session activity interface, each observed attach...
 - **WHEN** this requirement applies
 - **THEN** On a host with the session activity interface, each observed attachment SHALL require `state=idle` and zero active managed tasks in addition to its existing Pi idle checks.
@@ -92,81 +92,6 @@ The inquiry SHALL execute in a separately identified full-fork child, not as a t
 #### Scenario: The watchdog SHALL NOT infer activity from rendered text, tools in...
 - **WHEN** this requirement applies
 - **THEN** The watchdog SHALL NOT infer activity from rendered text, tools in the loadout, past tool calls or elapsed time.
-
-### Requirement: Decision-only two-outcome payload
-The private task and correction guidance SHALL describe exactly `continue` and `unlock` as accepted JSON actions, case-insensitive after trimming.
-The designated file SHALL contain one complete JSON object.
-Both actions SHALL require nonblank string `reason_content` and an effective configured `reason_type`: `continueReasonTypes` for continue, `reasonTypes` for unlock.
-
-#### Scenario: Actionable continuation
-- **WHEN** a current private attempt writes `{"action":"continue","reason_type":" verifying ","reason_content":"Run the requested tests."}` to its result file with `VERIFYING` allowed
-- **THEN** it accepts continue with normalized type `VERIFYING` and the trimmed next-action reason
-
-#### Scenario: Old wait payload
-- **WHEN** a current private attempt writes `{"action":"wait","reason_content":"Wait for CI.","wait_seconds":60}`
-- **THEN** it is one invalid response under the existing correction bound
-- **AND** no delay, budget charge, waiting event, or waiting hook is created
-
-#### Scenario: Reason limit
-- **WHEN** the trimmed reason is longer than 500 but no longer than 1000 Unicode code points
-- **THEN** it remains valid
-- **AND** a longer or blank reason is rejected rather than truncated, including 1001 non-BMP code points
-
-#### Scenario: Old callback call shape has the new effect
-- **WHEN** a current valid `unlock`/`WAIT_CALLBACK` file result is finally accepted
-- **THEN** it suspends the current locked cycle without requiring a new action or field
-- **AND** an extra `wait_seconds` field cannot schedule a wake-up
-
-#### Scenario: Existing mixed-case values remain valid
-- **WHEN** a current attempt writes `{"action":" UNLOCK ","reason_type":" needreview ","reason_content":" Review requested. "}` and `NeedReview` is configured for unlock
-- **THEN** validation retains the matched configured identity `NeedReview` and the trimmed content
-- **AND** the accepted outcome records `NEEDREVIEW` and `Review requested.`
-
-#### Scenario: Uppercase output is not a new input alias
-- **WHEN** the effective unlock reason list is `["ß"]`
-- **THEN** the existing matcher accepts input `ß` but rejects input `SS`
-- **AND** the uppercase outcome representation `SS` does not create an accepted alias or bypass revalidation
-
-#### Scenario: Validation does not repair invalid decisions
-- **WHEN** a file omits `action`, provides numeric `reason_content`, contains a non-object JSON value, or exceeds the trimmed reason bound
-- **THEN** no valid replacement is manufactured, stringified, or truncated
-- **AND** the attempt remains invalid
-
-#### Scenario: Reason membership is action-specific
-- **WHEN** `VERIFYING` is configured only for continue but a current file result selects `unlock` with that type
-- **THEN** validation rejects the response
-- **AND** membership in another action's configured list does not authorize an unlock
-
-#### Scenario: Accepted types SHALL be normalized to uppercase; accepted reasons S...
-- **WHEN** this requirement applies
-- **THEN** Accepted types SHALL be normalized to uppercase; accepted reasons SHALL be trimmed and limited to 1000 Unicode code points without coercion or truncation.
-#### Scenario: Prompt guidance SHALL retain its 500-code-point target
-- **WHEN** this requirement applies
-- **THEN** Prompt guidance SHALL retain its 500-code-point target.
-#### Scenario: These two actions SHALL have three execution effects: continue, act...
-- **WHEN** this requirement applies
-- **THEN** These two actions SHALL have three execution effects: continue, actual unlock, or callback suspension for the validated built-in `unlock`/`WAIT_CALLBACK` pair.
-#### Scenario: Authorized guidance SHALL state this compatibility exception rather...
-- **WHEN** this requirement applies
-- **THEN** Authorized guidance SHALL state this compatibility exception rather than falsely promise that the callback pair releases the lock.
-#### Scenario: Matching SHALL retain the configured type's validated identity; an...
-- **WHEN** this requirement applies
-- **THEN** Matching SHALL retain the configured type's validated identity; an unrelated custom label or reason text SHALL NOT acquire callback semantics merely from an uppercase display representation.
-#### Scenario: The retired wait action SHALL be invalid regardless of its fields;...
-- **WHEN** this requirement applies
-- **THEN** The retired `wait` action SHALL be invalid regardless of its fields; `wait_seconds` SHALL NOT create timing behavior under any action.
-#### Scenario: XML, prose, function arguments, and JSON outside the designated fil...
-- **WHEN** this requirement applies
-- **THEN** XML, prose, function arguments, and JSON outside the designated file SHALL NOT be result transports.
-#### Scenario: Existing treatment of unrelated extra fields in otherwise valid obj...
-- **WHEN** this requirement applies
-- **THEN** Existing treatment of unrelated extra fields in otherwise valid objects is unchanged; no new general strict-object policy is introduced.
-#### Scenario: Validation SHALL NOT fill missing fields, stringify non-strings, tr...
-- **WHEN** this requirement applies
-- **THEN** Validation SHALL NOT fill missing fields, stringify non-strings, truncate reasons, or replace a reason not allowed for the selected action.
-#### Scenario: Property order SHALL not determine validity
-- **WHEN** this requirement applies
-- **THEN** Property order SHALL not determine validity.
 
 ### Requirement: Decision responses cannot perform ordinary work
 An Advocate inquiry SHALL allow only its designated result-file write and SHALL NOT perform ordinary work.
@@ -234,7 +159,7 @@ Ordinary response prose SHALL supply no result and SHALL not substitute for a fi
 
 ### Requirement: Delivery and authorization determine the outcome
 Decision guidance SHALL first establish the current user-authorized scope, including later restrictions, cancellations, and mode changes, then reconcile every outstanding request with the latest ordinary answers and relevant earlier deliveries and results.
-It SHALL ask for a concise assessment of the explicit requested deliverable components in `reason_content` before selecting the verdict.
+It SHALL ask for a concise assessment of the explicit requested deliverable components in `reason_content` before selecting the verdict. Guidance SHALL ask which requested results were delivered (`DONE`), which authorized action can advance unfinished work now (`CONTINUE`), or which unmet prerequisite prevents progress (`BLOCKED`). It MUST NOT ask the model to predict notification, select a watcher or choose a lock state.
 
 #### Scenario: Answer already delivered
 - **WHEN** the latest ordinary answer satisfies the requested analysis and no other authorized work remains
@@ -271,9 +196,9 @@ It SHALL ask for a concise assessment of the explicit requested deliverable comp
 - **AND** once the requested exploration has been delivered, it does not invent a new confirmation or implementation task
 
 #### Scenario: Callback rather than elapsed time
-- **WHEN** a running external task is expected to call back and no independent authorized work is available
-- **THEN** the decision selects callback suspension through `unlock`/`WAIT_CALLBACK` if that category is configured
-- **AND** the lock is retained and no watchdog wait timer is scheduled
+- **WHEN** the next authorized step requires a known child result and no independent action is available
+- **THEN** the Advocate reports `BLOCKED` with that dependency reference, not a request to suspend or a claim of registration
+- **AND** only the host can retain the lock after verifying a live wake, without scheduling a wait timer
 
 #### Scenario: No callback exists
 - **WHEN** an unfinished external task has no wake-up callback
@@ -331,8 +256,9 @@ It SHALL ask for a concise assessment of the explicit requested deliverable comp
 - **WHEN** this requirement applies
 - **THEN** When user action is still required and no authorized next action is available, guidance SHALL select the effective user-wait reason.
 #### Scenario: Genuine expected external wake-ups with no independent authorized a...
-- **WHEN** this requirement applies
-- **THEN** Genuine expected external wake-ups with no independent authorized action SHALL use the configured built-in callback pair to suspend while retaining the lock; other blockers SHALL use an effective blocker reason.
+- **WHEN** no authorized action remains and the prerequisite is absent from the current dependency view
+- **THEN** the Advocate describes it as a dependency blocker without a reference; the host cannot promise automatic resumption
+- **AND** only an attributable dependency with a verified route and enabled callback policy can lead to a retained lock
 #### Scenario: An automated watchdog message SHALL neither supply new user authori...
 - **WHEN** this requirement applies
 - **THEN** An automated watchdog message SHALL neither supply new user authorization nor invalidate existing user authorization.
@@ -533,8 +459,7 @@ The internal child's own execution SHALL not be classified as external-work inva
 - **THEN** Existing main-run abort and terminal-error unlock behavior SHALL remain independent from model-selected outcomes; private child cancellation SHALL not be mistaken for an ordinary main abort.
 
 ### Requirement: Assessment-first guidance preserves the existing result protocol
-The fixed private inquiry guidance SHALL request a concise delivery assessment in the existing `reason_content` before `reason_type` and `action`, using only the designated JSON file.
-That assessment-first guidance by itself SHALL NOT add result properties, ordinary work permissions, a different decision model, or visible reasoning messages.
+The fixed private inquiry guidance SHALL request a concise delivery assessment in `reason_content` before `action`, using only the designated JSON file. The guidance SHALL give the same three choices for initial, revised and corrected results. No separate assessment turn, visible reasoning, new ordinary work permission or different decision model is required.
 The AI-unlock review SHALL be governed by the unlock-review capability and its own setting, not by the assessment wording.
 
 #### Scenario: New guidance with an existing client
@@ -568,12 +493,12 @@ The AI-unlock review SHALL be governed by the unlock-review capability and its o
 - **THEN** Accepted fields SHALL not undergo a main-model confirmation or rewrite.
 
 ### Requirement: Unlock review retains callback candidates
-When review is enabled, each current valid callback pause SHALL be reviewed before commit like any other proposed pause or final stop.
+When review is enabled, each current valid dependency blocker SHALL receive the same pre-commit review as other `BLOCKED` and `DONE` proposals. The Auditor assesses the blocker, not whether the runtime has a live registration.
 Neither a supported verdict, an agent's promise, a past goal nor a background handle establishes wake registration, spends budget or creates permission.
 Accept a callback wait only after verifying an exact current registration; otherwise use an eligible authorized continuation or a truthful manual pause if no authorized step remains.
 
 #### Scenario: Review supports callback waiting
-- **WHEN** review accepts a current callback candidate and its exact live wake is registered
+- **WHEN** review accepts a current dependency blocker and the host verifies its exact live wake
 - **THEN** the committed callback suspension spends one shared unit; it does not unlock or trigger another turn
 
 #### Scenario: Review is unavailable
@@ -581,11 +506,11 @@ Accept a callback wait only after verifying an exact current registration; other
 - **THEN** do not suspend on the candidate; apply bounded ordinary recovery
 
 #### Scenario: Main model changes its verdict
-- **WHEN** the permitted reconsideration replaces the callback claim with `JOB_DONE`
+- **WHEN** the permitted reconsideration replaces a dependency blocker with `DONE`
 - **THEN** review the new proposal before normal final-stop checks, without a callback charge
 
 #### Scenario: Reconsidered callback remains bounded
-- **WHEN** reconsideration proposes callback waiting again
+- **WHEN** reconsideration cites the same dependency again
 - **THEN** review it again, require the same verified registration and charge only the committed suspension once
 
 #### Scenario: Cancelled review cannot suspend new work
@@ -601,7 +526,7 @@ Accept a callback wait only after verifying an exact current registration; other
 
 ### Requirement: Private file correction identifies the actual rejection
 A current normally completed invalid file decision SHALL use the common inquiry rejection reason to identify the failed submission rule or safe field when known.
-The re-ask SHALL request one complete designated-file write using Continue's existing action/reason schema.
+The re-ask SHALL request one complete designated-file write using the three private actions and their applicable blocker or question fields. It SHALL NOT offer host reason types, a wait instruction or a means to register a callback.
 It SHALL NOT echo raw payloads, arbitrary arguments or unintended paths, or alter result-only admission.
 
 #### Scenario: Mixed response and wrong destination are distinguishable
@@ -642,8 +567,8 @@ Final stop means end this automatic cycle with no scheduled wake; it SHALL NOT i
 - **WHEN** this requirement applies
 - **THEN** Real user stop/cancel, abort, terminal host fault, permission and ownership fences take precedence over any model verdict.
 #### Scenario: The three outcomes SHALL NOT require a new public tool or a third p...
-- **WHEN** this requirement applies
-- **THEN** The three outcomes SHALL NOT require a new public tool or a third private wire action.
+- **WHEN** a `BLOCKED` result identifies an external dependency
+- **THEN** the host maps it to an existing effect after verification, without a new public tool, model-selected callback or public action
 #### Scenario: Reconsideration is an internal decision step, not an operational ou...
 - **WHEN** this requirement applies
 - **THEN** Reconsideration is an internal decision step, not an operational outcome.
@@ -740,7 +665,7 @@ Guidance SHALL require the main agent to interpret the answer under the current 
 - **THEN** the agent can process the reply normally but cannot substitute it for that invocation
 
 ### Requirement: Faithfully represent an explicit stop
-The Advocate SHALL first submit the main agent's explicit stopping grounds as an `unlock` proposal, including any disputed action and uncertainty about the blocker's scope. It SHALL NOT invent supporting facts, treat the claim as authority or silently replace the claim with an alternative task. After rejection it SHALL address the specific objection in a revised proposal or supply its own authorized continuation instruction.
+The Advocate SHALL first submit the main agent's explicit stopping grounds as `BLOCKED` or `DONE`, including any disputed action and uncertainty about the blocker's scope. It SHALL report any contradiction from attributable current evidence. It SHALL NOT invent supporting facts, treat the claim as authority or silently replace the claim with an alternative task. After rejection it SHALL address the specific objection in a revised proposal or supply its own authorized continuation instruction.
 
 #### Scenario: Waiting for GPG after a Shell suggestion
 - **WHEN** the main reply still waits for signing and does not explain why Shell 3.1 must wait
@@ -749,4 +674,40 @@ The Advocate SHALL first submit the main agent's explicit stopping grounds as an
 
 #### Scenario: Unexplained unfinished work
 - **WHEN** no stopping basis was given and requested authorized work remains actionable
-- **THEN** the Advocate can submit `continue` immediately without review
+- **THEN** the Advocate can submit `CONTINUE` immediately without review
+
+#### Scenario: A launch receipt contradicts current status
+- **WHEN** the main reply expects a child callback but current evidence shows startup failure
+- **THEN** the Advocate describes the failed prerequisite and the discrepancy, not a live wait
+- **AND** a concrete authorized alternative can be raised in review without granting permission to relaunch or publish
+
+### Requirement: Private responses describe task progress only
+The designated file SHALL contain one complete JSON object. A current Advocate result MUST contain `action` (`CONTINUE`, `BLOCKED` or `DONE`, case-insensitive after trimming) and a nonblank string `reason_content`. Guidance SHALL target 500 Unicode code points. Validation SHALL trim and accept up to 1000 code points without truncation or coercion. Property order and unrelated extra fields SHALL NOT affect validity. The host SHALL NOT supply missing fields. XML, prose, tool arguments or JSON outside the designated file are not result transports.
+
+`BLOCKED` SHALL require `blocker` equal to `user` or `dependency`. Only a dependency blocker may carry one nonblank string `dependency_ref` from the current view. Absent references represent unrecognized dependencies. A syntactically valid but unresolved reference SHALL be unbound, never interpreted as a path, command, run ID or permission. Only `CONTINUE` may request `ask_only: true` under the existing questionnaire rules. Other combinations of control fields, non-boolean `ask_only`, or explicit legacy `reason_type` SHALL be rejected. Nothing in a private result SHALL schedule a duration, grant permission, or spend a budget before the host commits the outcome.
+
+#### Scenario: Immediate progress
+- **WHEN** the current file contains `{"reason_content":"Run the requested tests.","action":" continue "}`
+- **THEN** the host recognizes a continuation, not a stop proposal, and applies the normal authorization and delivery gates
+
+#### Scenario: Delivery and user block are different claims
+- **WHEN** the model reports `DONE` with delivery evidence or `BLOCKED` with `blocker` equal to `user` and a missing approval
+- **THEN** both are reviewable, but only the first claims delivery and neither can request a callback
+
+#### Scenario: Valid dependency reference
+- **WHEN** the file contains `{"action":"BLOCKED","blocker":"dependency","dependency_ref":"D1","reason_content":"The full matrix needs the Android changes."}`
+- **THEN** only the host can resolve `D1` for this decision; the answer itself does not register anything
+
+#### Scenario: Retired and contradictory controls
+- **WHEN** the response uses `wait`, `unlock`, `WAIT_CALLBACK`, a legacy `reason_type`, a missing blocker kind, a reference on a user blocker, or an ask-only request on `DONE`
+- **THEN** it consumes one invalid attempt in the same child, never an audit rejection or suspension
+- **AND** a `wait_seconds` field on any payload never schedules work
+
+#### Scenario: Invalid fields and large Unicode reasons
+- **WHEN** the reason is blank, numeric or 1001 non-BMP characters, or the file is a non-object or omits `action`
+- **THEN** validation rejects it rather than repairing it; a valid reason of 501 through 1000 Unicode code points remains acceptable
+
+#### Scenario: Configured reasons stay host-side
+- **WHEN** the host maps a valid result to an ordinary or stop plan
+- **THEN** it validates the matched configured spelling against the correct output family before display normalization
+- **AND** an uppercase display spelling, custom reason text or a label from the other family never selects a callback, bypasses membership or creates an input alias

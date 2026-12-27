@@ -47,7 +47,8 @@ structure EntryObservations where
   privateFactoryWithoutPublicRegistration : Bool
   guardedWriterOnly : Bool
   oneResponseIncludingSettledWrite : Bool
-  sameChildThreeResponsesPerInquiryAndOneReconsideration : Bool
+  sameChildThreeResponsesPerSubmission : Bool
+  cycleRejectionCeiling : Nat
   uniqueOwnerOnlyDirectory : Bool
   hostDeliversOriginalInput : Bool
   resultFileResetToEmptyObject : Bool
@@ -59,7 +60,7 @@ def admitted (entry : EntryObservations) : Prop :=
     entry.decisionOpen = false ∧ entry.fullEffectiveFork = true ∧
     entry.privateFactoryWithoutPublicRegistration = true ∧ entry.guardedWriterOnly = true ∧
     entry.oneResponseIncludingSettledWrite = true ∧
-    entry.sameChildThreeResponsesPerInquiryAndOneReconsideration = true ∧
+    entry.sameChildThreeResponsesPerSubmission = true ∧ entry.cycleRejectionCeiling = 3 ∧
     entry.uniqueOwnerOnlyDirectory = true ∧ entry.hostDeliversOriginalInput = true ∧
     entry.resultFileResetToEmptyObject = true
 
@@ -509,9 +510,15 @@ structure Publication where
   terminal : Bool
   normalized : Bool
   confirmedReceipt : Bool
+  exactLiveRoute : Bool
   charged : Bool
   applied : Bool
   deriving DecidableEq, Repr
+
+-- The host attests active work, policy and delivery to the exact parent even on failure.
+-- For suspension the receipt is the commitment, not an earlier proposal or subscription.
+def routeReady (p : Publication) : Bool :=
+  p.outcome != .waitCallback || (p.exactLiveRoute && p.confirmedReceipt)
 
 def costsUnit (outcome : Outcome) : Bool := outcome != .unlock
 
@@ -527,7 +534,7 @@ def reserve (transaction : Transaction) : Transaction :=
   let state := transaction.state
   if publication.scope == state.scope && canAccept state &&
       publication.terminal && publication.normalized && !publication.charged &&
-      costsUnit publication.outcome then
+      routeReady publication && costsUnit publication.outcome then
     { publication := { publication with charged := true }
       state := { state with parent := { state.parent with primarySpent := state.parent.primarySpent + 1 } } }
   else transaction
@@ -546,7 +553,7 @@ def applyPublished (transaction : Transaction) : Transaction :=
   let publication := transaction.publication
   let state := transaction.state
   if publication.scope == state.scope && canAccept state &&
-      publication.terminal && publication.normalized && publication.confirmedReceipt &&
+      publication.terminal && publication.normalized && publication.confirmedReceipt && routeReady publication &&
       !publication.applied && (!costsUnit publication.outcome || publication.charged) then
     let parent := match publication.outcome with
       | .continueWork => { state.parent with run := .ownedContinuation state.scope }
@@ -591,7 +598,13 @@ theorem callback_not_refunded (transaction : Transaction)
     rollback transaction = transaction := by
   simp [rollback, callbackOutcome]
 
+theorem missing_route_cannot_charge_or_suspend (t : Transaction)
+    (callback : t.publication.outcome = .waitCallback) (missing : t.publication.exactLiveRoute = false) :
+    reserve t = t ∧ applyPublished t = t := by
+  simp [reserve, applyPublished, routeReady, callback, missing]
+
 theorem primary_budget_unit (transaction : Transaction)
+    (ready : routeReady transaction.publication = true)
     (same : transaction.publication.scope = transaction.state.scope)
     (current : canAccept transaction.state = true)
     (terminal : transaction.publication.terminal = true)
@@ -600,7 +613,7 @@ theorem primary_budget_unit (transaction : Transaction)
     (reserve transaction).state.parent.primarySpent =
       transaction.state.parent.primarySpent + if costsUnit transaction.publication.outcome then 1 else 0 := by
   cases cost : costsUnit transaction.publication.outcome <;>
-    simp [reserve, same, current, terminal, normalized, notCharged, cost]
+    simp [reserve, ready, same, current, terminal, normalized, notCharged, cost]
 
 theorem unsent_continuation_rollback (transaction : Transaction)
     (same : transaction.publication.scope = transaction.state.scope)
@@ -846,7 +859,8 @@ structure BoundaryGuarantees : Prop where
     rollback transaction = transaction
   callbackNotRefunded : ∀ transaction, transaction.publication.outcome = .waitCallback →
     rollback transaction = transaction
-  primaryBudget : ∀ transaction, transaction.publication.scope = transaction.state.scope →
+  primaryBudget : ∀ transaction, routeReady transaction.publication = true →
+    transaction.publication.scope = transaction.state.scope →
     canAccept transaction.state = true → transaction.publication.terminal = true →
     transaction.publication.normalized = true → transaction.publication.charged = false →
     (reserve transaction).state.parent.primarySpent = transaction.state.parent.primarySpent +
@@ -989,13 +1003,16 @@ theorem no_evidence_keeps_all_deliverables (accepted : List String) :
     openDeliverables accepted [] [] = accepted := by
   simp [openDeliverables]
 
--- A typed matching observation and native process start are distinct requirements for a live wait.
-def managedWaitCanRegister (verifiedPendingIdentity processStarted ownerLive : Bool) : Bool :=
-  verifiedPendingIdentity && processStarted && ownerLive
+-- The host must observe a matched direct process and an independent termination route.
+-- These are inputs, not guarantees about Node instrumentation or producer event delivery.
+def managedWaitCanRegister (verifiedPendingIdentity processStarted ownerLive exitRoute : Bool) : Bool :=
+  verifiedPendingIdentity && processStarted && ownerLive && exitRoute
 
-theorem no_managed_wait_without_process_start (verified owner : Bool) :
-    managedWaitCanRegister verified false owner = false := by
+theorem no_managed_wait_without_process_start (verified owner route : Bool) :
+    managedWaitCanRegister verified false owner route = false := by
   simp [managedWaitCanRegister]
+
+theorem process_alone_cannot_register : managedWaitCanRegister true true true false = false := rfl
 
 -- A persisted CI conclusion can make a wake recoverable but does not prove that Pi resumed.
 def managedWakeActive (terminalReceipt launchMatched ordinaryRunSettled : Bool) : Bool :=
@@ -1032,6 +1049,7 @@ theorem first_assessment_without_review_is_incomplete (evidence : Bool) :
 end WatchdogUserTakeover
 
 -- Inspect the combined theorem: accepted Lean foundations are propext, Classical.choice and Quot.sound, with no custom axioms.
+#print axioms WatchdogUserTakeover.missing_route_cannot_charge_or_suspend
 #print axioms WatchdogUserTakeover.process_is_correct
 
 -- Executable examples illustrate revoked child authority, unchanged foreign main state, complete input pass-through and observed cleanup completion.

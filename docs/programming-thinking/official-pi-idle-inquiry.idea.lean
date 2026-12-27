@@ -5,32 +5,30 @@ set_option autoImplicit false
 
 namespace OfficialPiIdleInquiry
 
--- Normalized file claims retain action-specific policy; host validation supplies trimming and configured identity.
+-- File claims describe tasks only. The host supplies normalized fields after transport checks.
 abbrev SessionId := Nat
 abbrev ResultPath := Nat
 
+inductive Blocker where
+  | user
+  | dependency (reference : Option Nat)
+  deriving DecidableEq, Repr
+
 inductive Action where
-  | cont
-  | unlock
+  | cont | blocked (byWhom : Blocker) | done
   deriving DecidableEq, Repr
 
 structure Verdict where
   action : Action
-  reasonType : String
   reason : String
   deriving DecidableEq, Repr
 
 structure Policy where
-  continueTypes : List String
-  unlockTypes : List String
+  reasonLimit : Nat
   deriving DecidableEq, Repr
 
 def validVerdict (policy : Policy) (v : Verdict) : Bool :=
-  let allowed := if v.action == .cont then policy.continueTypes else policy.unlockTypes
-  allowed.contains v.reasonType && 0 < v.reason.length && v.reason.length ≤ 1000
-
-def isCallback (v : Verdict) : Bool :=
-  v.action == .unlock && v.reasonType.toUpper == "WAIT_CALLBACK"
+  0 < v.reason.length && v.reason.length ≤ policy.reasonLimit
 
 -- Normative decision guidance. The model assesses the report and its evidence;
 -- the host does not parse the reason or enforce this classification.
@@ -656,7 +654,7 @@ def negotiate (source : Source) (policy : Policy) (fork : Fork) (inputs : Decisi
     let r := runInquiry source policy fork (inputs.advocate feedback) 3 0
     match r.outcome with
     | .valid v =>
-      if v.action == .unlock && inputs.reviewEnabled then
+      if v.action != .cont && inputs.reviewEnabled then
         match auditorFork source fork inputs.auditor with
         | none => conclude r .reviewIncomplete
         | some auditor =>
@@ -951,6 +949,47 @@ def freshLockCycle (s : RuntimeState) : RuntimeState :=
 def resumeFromCallback (s : RuntimeState) : RuntimeState :=
   if s.locked && s.callbackSuspended then { s with callbackSuspended := false } else s
 
+-- A notice is not a start. The host rechecks the live scope, receipt and instance at parent start.
+-- A late receipt is a retained paid association after an incomplete pause, never recovered history.
+structure ChildDelivery where
+  ownerSessionCycleCurrent : Bool
+  branchAndReceiptCurrent : Bool
+  sameRunInstance : Bool
+  outcomeVerified : Bool
+  announced : Bool
+  parentStarted : Bool
+  lateReceipt : Bool
+
+def matchesChildStart (d : ChildDelivery) : Bool :=
+  d.ownerSessionCycleCurrent && d.branchAndReceiptCurrent && d.sameRunInstance &&
+    d.outcomeVerified && d.announced && d.parentStarted
+
+def resumeManagedChild (s : RuntimeState) (d : ChildDelivery) : RuntimeState :=
+  if matchesChildStart d && ((s.locked && s.callbackSuspended) ||
+      (d.lateReceipt && !s.locked && 0 < s.primaryAttempt)) then
+    { s with locked := true, callbackSuspended := false }
+  else s
+
+-- Unmatched observations have no resumption effect. Replaying a matched start cannot change the paid budget.
+def ChildDeliverySafety : Prop :=
+  (∀ s d, matchesChildStart d = false → resumeManagedChild s d = s) ∧
+  (∀ s d, (resumeManagedChild s d).primaryAttempt = s.primaryAttempt) ∧
+  (∀ s d, matchesChildStart d = true → d.lateReceipt = true → s.locked = false →
+    0 < s.primaryAttempt → (resumeManagedChild s d).locked = true ∧
+    (resumeManagedChild s d).callbackSuspended = false) ∧
+  (∀ s d, resumeManagedChild (resumeManagedChild s d) d = resumeManagedChild s d)
+
+theorem child_delivery_is_safe : ChildDeliverySafety := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro s d stale; simp [resumeManagedChild, stale]
+  · intro s d; unfold resumeManagedChild; split <;> rfl
+  · intro s d current late unlocked paid
+    simp [resumeManagedChild, current, late, unlocked, paid]
+  · intro s d
+    unfold resumeManagedChild
+    split <;> simp_all
+
+-- This separate compatibility path classifies ordinary user-role wakes, not managed child notices.
 def callbackWakeTexts : List String :=
   ["Inspect subagent updates above. Answer pending supervisor requests within your authority. For completed work, read saved results and resume the already-authorized parent task, or report completion. If approval is required, explicitly ask the user. Do not silently yield, rerun completed work, or infer new authorization.",
    "New intercom message above."]
@@ -982,13 +1021,28 @@ inductive Receipt where
   | unreadable
   deriving DecidableEq, Repr
 
+-- Registration attests active work and exact owner delivery including failure, not just a launch.
 structure Publication where
   source : Source
   terminal : Terminal
+  reasonType : String
+  callbackEnabled : Bool
+  verifiedReference : Option Nat
+  noIndependentAction : Bool
   charged : Bool
   acknowledged : Bool
   receipt : Receipt
   deriving DecidableEq, Repr
+
+def isCallback (p : Publication) (v : Verdict) : Bool :=
+  match v.action with
+  | .blocked (.dependency (some ref)) =>
+    p.callbackEnabled && p.noIndependentAction && p.verifiedReference == some ref
+  | _ => false
+
+theorem no_registration_no_wait (p : Publication) (v : Verdict) (missing : p.verifiedReference = none) :
+    isCallback p v = false := by
+  unfold isCallback; split <;> simp [missing]
 
 inductive MainEntry where
   | ordinary (text : String)
@@ -1038,17 +1092,17 @@ def commitTerminal (o : Observation) (s : RuntimeState) (p : Publication) : Comm
           else
             ⟨{ s with decisionOpen := false, primaryAttempt := s.primaryAttempt + 1 },
               { p with charged := true, acknowledged := true },
-              [.continuation v.reasonType v.reason], p.receipt == .confirmed⟩
-        else if isCallback v then
+              [.continuation p.reasonType v.reason], p.receipt == .confirmed⟩
+        else if isCallback p v then
           if s.maxContinue ≤ s.primaryAttempt then unchanged
           else
             ⟨{ s with
               decisionOpen := false, primaryAttempt := s.primaryAttempt + 1,
               callbackSuspended := true }, { p with charged := true, acknowledged := true },
-              [.quietCallback v.reasonType v.reason], false⟩
+              [.quietCallback "WAIT_CALLBACK" v.reason], false⟩
         else
           ⟨{ s with locked := false, decisionOpen := false },
-            { p with acknowledged := true }, [.quietUnlock v.reasonType v.reason], false⟩
+            { p with acknowledged := true }, [.quietUnlock p.reasonType v.reason], false⟩
 
 def isContinuationTerminal : Terminal → Bool
   | .decision v => v.action == .cont
@@ -1257,7 +1311,7 @@ theorem accepted_continuation_spends_one (o : Observation) (s : RuntimeState) (p
     (terminal : p.terminal = .decision v) (action : v.action = .cont)
     (capacity : s.primaryAttempt < s.maxContinue) (receipt : p.receipt = .confirmed) :
     (commitTerminal o s p).state.primaryAttempt = s.primaryAttempt + 1 ∧
-    (commitTerminal o s p).entries = [.continuation v.reasonType v.reason] ∧
+    (commitTerminal o s p).entries = [.continuation p.reasonType v.reason] ∧
     (commitTerminal o s p).mainWorkRequested = true := by
   simp [commitTerminal, current, locked, openWindow, fresh, terminal, action,
     Nat.not_le_of_gt capacity, receipt]
@@ -1266,24 +1320,24 @@ theorem accepted_callback_spends_one_without_main_work (o : Observation)
     (s : RuntimeState) (p : Publication) (v : Verdict)
     (current : qualified p.source o = true) (locked : s.locked = true)
     (openWindow : s.decisionOpen = true) (fresh : p.acknowledged = false)
-    (terminal : p.terminal = .decision v) (action : v.action = .unlock)
-    (callback : isCallback v = true) (capacity : s.primaryAttempt < s.maxContinue) :
+    (terminal : p.terminal = .decision v) (action : v.action ≠ .cont)
+    (callback : isCallback p v = true) (capacity : s.primaryAttempt < s.maxContinue) :
     (commitTerminal o s p).state.primaryAttempt = s.primaryAttempt + 1 ∧
     (commitTerminal o s p).state.locked = true ∧
     (commitTerminal o s p).state.callbackSuspended = true ∧
     (commitTerminal o s p).mainWorkRequested = false ∧
-    (commitTerminal o s p).entries = [.quietCallback v.reasonType v.reason] := by
+    (commitTerminal o s p).entries = [.quietCallback "WAIT_CALLBACK" v.reason] := by
   simp [commitTerminal, current, locked, openWindow, fresh, terminal, action, callback,
     Nat.not_le_of_gt capacity]
 
 theorem accepted_unlock_spends_nothing (o : Observation) (s : RuntimeState) (p : Publication)
     (v : Verdict) (current : qualified p.source o = true) (locked : s.locked = true)
     (openWindow : s.decisionOpen = true) (fresh : p.acknowledged = false)
-    (terminal : p.terminal = .decision v) (action : v.action = .unlock)
-    (notCallback : isCallback v = false) :
+    (terminal : p.terminal = .decision v) (action : v.action ≠ .cont)
+    (notCallback : isCallback p v = false) :
     (commitTerminal o s p).state.primaryAttempt = s.primaryAttempt ∧
     (commitTerminal o s p).state.locked = false ∧
-    (commitTerminal o s p).entries = [.quietUnlock v.reasonType v.reason] := by
+    (commitTerminal o s p).entries = [.quietUnlock p.reasonType v.reason] := by
   simp [commitTerminal, current, locked, openWindow, fresh, terminal, action, notCallback]
 
 theorem failures_spend_no_continuation_unit (o : Observation) (s : RuntimeState)
@@ -1369,7 +1423,7 @@ def demoSource : Source :=
   ⟨1, 1, 10, 1, 1, 0, "parent/model", "parent-thinking", ["Retained effective parent history"],
     ["Parent system state"], ["write", "read", "shell"]⟩
 
-def demoPolicy : Policy := ⟨["WORK_REMAINS"], ["JOB_DONE", "WAIT_CALLBACK"]⟩
+def demoPolicy : Policy := ⟨1000⟩
 
 def demoFork : Fork := fullFork demoSource "medium" 2 99 100
 
@@ -1448,6 +1502,7 @@ def ProcessSafety : Prop :=
   (∀ s, s.callbackSuspended = true → eligible s = false ∧ exhaustionEligible s = false) ∧
   (∀ o s p, p.receipt ≠ .confirmed → (commitTerminal o s p).mainWorkRequested = false) ∧
   ExhaustionPublicationSafety ∧
+  ChildDeliverySafety ∧
   PresentationSafety ∧
   ActivitySafety ∧
   (∀ entries, (recoverHistory entries).activeChild = none ∧
@@ -1458,12 +1513,13 @@ theorem process_is_correct : ProcessSafety := by
     stale_terminal_has_no_effect, duplicate_terminal_has_no_effect, commit_budget_is_bounded,
     confirmed_or_unknown_receipt_never_refunds, callback_suspension_blocks_inquiry_and_exhaustion,
     unconfirmed_receipt_cannot_start_main_work, exhaustion_publication_is_safe,
-    presentation_is_correct, activity_is_safe,
+    child_delivery_is_safe, presentation_is_correct, activity_is_safe,
     fun _ => ⟨rfl, rfl, rfl⟩⟩
 
 end OfficialPiIdleInquiry
 
 -- Report standard foundations (propext, Classical.choice, Quot.sound) and deterministic outcomes only.
+#print axioms OfficialPiIdleInquiry.no_registration_no_wait
 #print axioms OfficialPiIdleInquiry.process_is_correct
 
 def main : IO Unit := do
@@ -1477,4 +1533,4 @@ def main : IO Unit := do
   IO.println s!"Presentation-only row keeps both ownership handlers inert: {decide (blank = parent)}"
   IO.println "Activity: managed work blocks idle; a new idle interval rejects the former timer."
   IO.println s!"Reported prerequisite guidance: {repr (OfficialPiIdleInquiry.repeatedActionGuidance (.unresolved "fresh user apply invocation"))}"
-  IO.println "process_is_correct: modeled one-response/write join, three responses per Advocate submission, at most nine per decision, up to two same-child rebuttals within the remaining cycle allowance, separate private Auditor, terminal-only handoff, one bounded human-only failure notice naming the exact fork's session file, source guards, primary continuation accounting, receipt uncertainty, callback suspension, presentation-only ownership, history-only recovery. Host/provider boundary observations and eventual return are assumptions; no overall task termination, LLM-quality, hardware, or final-wire claim."
+  IO.println "process_is_correct: modeled one-response/write join, three responses per Advocate submission, at most nine per decision, up to two same-child rebuttals within the remaining cycle allowance, separate private Auditor, terminal-only handoff, one bounded human-only failure notice naming the exact fork's session file, source guards, primary continuation accounting, receipt uncertainty, callback suspension, matched native starts including late paid resumption, presentation-only ownership, history-only recovery. Host/provider boundary observations and eventual return are assumptions; no overall task termination, LLM-quality, hardware, or final-wire claim."

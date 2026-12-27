@@ -185,7 +185,8 @@ structure HumanDisagreement where
 
 inductive Opinion where
   | continueWork
-  | unlock
+  | blocked | done
+  | unlock -- legacy response only
   | invalid
   deriving DecidableEq, BEq, Repr
 
@@ -261,7 +262,7 @@ def lastOutcome (responses : List PrivateResponse) : Option Outcome :=
   match responses.getLast? with
   | some response => match response.opinion with
     | .continueWork => some .continueWork
-    | .unlock => some .unlock
+    | .blocked | .done | .unlock => some .unlock
     | .invalid => none
   | none => none
 

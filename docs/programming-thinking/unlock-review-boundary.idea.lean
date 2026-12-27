@@ -14,12 +14,11 @@ structure Fact where
   deriving DecidableEq, Repr
 
 inductive Action where
-  | continueWork | unlock | waitCallback
+  | continueWork | blockedUser | blockedDependency | done
   deriving DecidableEq, Repr
 
 structure Candidate where
   action : Action
-  reasonType : String
   reasonContent : String
   deriving DecidableEq, Repr
 
@@ -242,8 +241,9 @@ structure ReviewRequest where
 
 -- One optional, validated opinion per negotiation. Absence includes abstention, failure and timeout.
 -- This models the prompt input, not plugin discovery, transport attempts or a deadline implementation.
+-- YES or NO concerns authorized progress now. UNKNOWN and retired labels are absence.
 inductive StopAdvice where
-  | workRemains | askUser | waitRequired | taskComplete
+  | yes | no
   deriving DecidableEq, Repr
 
 -- Count only newly appended advice. Corrections and revisions retain the Auditor's private history.
@@ -330,7 +330,7 @@ structure PrivateRun where
 def unlockCandidate (candidate : Candidate) : Bool :=
   match candidate.action with
   | .continueWork => false
-  | .unlock | .waitCallback => true
+  | .blockedUser | .blockedDependency | .done => true
 
 def reviewedOutcome (candidate : Candidate) : Option Disposition → Option TerminalOutcome
   | none => none
@@ -454,6 +454,8 @@ theorem run_conditional_termination (op : Operation) (obs : Observations) (histo
 -- Parent accounting models the net state after the existing publication/rollback protocol, assuming truthful correlated receipts and currentness. This slice covers only non-recovery continuation and callback suspension, whose primary and hard-total charges move in lockstep; the counter below is therefore the primary `maxContinue` counter. Callback suspension is charged but is not continuation publication. The asymmetric WATCHDOG_RECOVERY charge is modeled in watchdog-failure-recovery.idea.lean.
 inductive ReceiptObservation where
   | confirmed | absent | unknown | busyBeforeStart
+  -- Exact current dependency, policy enabled, no alternative, live route including failure.
+  | verifiedRoute
   deriving DecidableEq, Repr
 
 inductive Effect where
@@ -483,30 +485,30 @@ def accept (state : ParentState) (terminal : Option TerminalOutcome)
             primaryUsed := state.primaryUsed + 1
             effect := some .continueMain }
         else state
-      | .waitCallback =>
-        if state.primaryUsed < state.primaryLimit then
+      | .blockedDependency =>
+        if receipt != .verifiedRoute then
+          { state with terminalApplied := true, locked := false, effect := some .unlock }
+        else if state.primaryUsed < state.primaryLimit then
           { state with
             terminalApplied := true
             primaryUsed := state.primaryUsed + 1
             callbackSuspended := true
             effect := some .suspendCallback }
         else state
-      | .unlock =>
+      | .done | .blockedUser =>
         { state with terminalApplied := true, locked := false, effect := some .unlock }
     | _ => state
 
 -- Wake registration and eligibility for a question-only turn are independent host checks.
 -- Incomplete review is not approval; bounded recovery is separate from this ordinary acceptance path.
 def applyTerminal (state : ParentState) (terminal : Option TerminalOutcome)
-    (receipt : ReceiptObservation) (eligibleQuestion : Option String) (verifiedWake : Bool) : ParentState :=
+    (receipt : ReceiptObservation) (eligibleQuestion : Option String) : ParentState :=
   match terminal with
   | some .askOnly =>
     match eligibleQuestion with
-    | some reason => accept state (some (.decision ⟨.continueWork, "ASK_ONLY", reason⟩)) receipt
+    | some reason => accept state (some (.decision ⟨.continueWork, reason⟩)) receipt
     | none => state
-  | some (.decision candidate) =>
-    if candidate.action == .waitCallback && !verifiedWake then state
-    else accept state terminal receipt
+  | some (.decision _) => accept state terminal receipt
   | _ => state
 
 -- Historical review data cannot recreate a pending call, unlock, or grant execution authority.
@@ -571,12 +573,19 @@ theorem no_authority_from_audit_or_recovery (state : ParentState) (persisted : B
 theorem callback_final_effect (state : ParentState) (candidate : Candidate) (receipt : ReceiptObservation)
     (live : state.current = true) (locked : state.locked = true)
     (fresh : state.terminalApplied = false) (budget : state.primaryUsed < state.primaryLimit)
-    (callback : candidate.action = .waitCallback) :
+    (callback : candidate.action = .blockedDependency) (route : receipt = .verifiedRoute) :
     (accept state (some (.decision candidate)) receipt).primaryUsed = state.primaryUsed + 1 ∧
     (accept state (some (.decision candidate)) receipt).callbackSuspended = true ∧
     (accept state (some (.decision candidate)) receipt).locked = true ∧
     (accept state (some (.decision candidate)) receipt).terminalApplied = true := by
-  simp [accept, live, locked, fresh, budget, callback]
+  simp [accept, live, locked, fresh, budget, callback, route]
+
+theorem unsupported_dependency_pauses (state : ParentState) (reason : String) (receipt : ReceiptObservation)
+    (live : state.current = true) (locked : state.locked = true)
+    (fresh : state.terminalApplied = false) (noRoute : receipt ≠ .verifiedRoute) :
+    let next := accept state (some (.decision ⟨.blockedDependency, reason⟩)) receipt
+    next.locked = false ∧ next.primaryUsed = state.primaryUsed := by
+  simp [accept, live, locked, fresh, noRoute]
 
 theorem cancelled_parent_stays_inert (state : ParentState) (terminal : Option TerminalOutcome)
     (receipt : ReceiptObservation) : accept (cancel state) terminal receipt = cancel state := by
@@ -636,7 +645,6 @@ structure Settlement where
   obs : Observations
   receipt : ReceiptObservation
   eligibleQuestion : Option String
-  verifiedWake : Bool
 
 def canRespond (s : Cycle) : Bool :=
   !s.closed && s.parent.current && s.parent.locked && s.rejections < 3
@@ -660,7 +668,7 @@ def resolve (s : Cycle) (input : Settlement) (r : PrivateRun) : Cycle :=
   | _ =>
     { s with
       closed := true, parent := applyTerminal s.parent (terminalHandoff r input.obs.afterCleanupCurrent)
-        input.receipt input.eligibleQuestion input.verifiedWake }
+        input.receipt input.eligibleQuestion }
 
 def deliver (s : Cycle) (key : Ticket) (input : Settlement) : Cycle :=
   if key = pending s ∧ canRespond s = true then
@@ -996,7 +1004,7 @@ def demoOperation (id : Nat) : Operation :=
 def demoInitial := genuineUserEntry 0 10 (demoOperation 0)
 
 def demoSettlement (action : Action) (grounds := "waiting for GPG") : Settlement :=
-  let candidate : Candidate := ⟨action, "configured-reason", grounds⟩
+  let candidate : Candidate := ⟨action, grounds⟩
   let rejected : AuditResult := ⟨.stop, true, false, "Independent work remains", true, some .challenged⟩
   { obs := {
       advocate := fun _ _ => ⟨demoLive, demoLive, .valid candidate⟩
@@ -1005,13 +1013,12 @@ def demoSettlement (action : Action) (grounds := "waiting for GPG") : Settlement
       afterReviewCurrent := demoLive
       afterCleanupCurrent := demoLive }
     receipt := .confirmed
-    eligibleQuestion := none
-    verifiedWake := false }
+    eligibleQuestion := none }
 
--- A completion label cannot substitute for an Auditor verdict. Ordinary acceptance has no effect.
+-- NO says nothing about completion and cannot substitute for an Auditor verdict.
 def demoMissingVerdict : Cycle :=
-  let input := demoSettlement .unlock
-  let obs := { input.obs with advice := some .taskComplete, auditor := fun _ _ _ =>
+  let input := demoSettlement .done
+  let obs := { input.obs with advice := some .no, auditor := fun _ _ _ =>
     ⟨demoLive, demoLive, .executionError⟩ }
   deliver demoInitial (pending demoInitial) { input with obs }
 
@@ -1023,11 +1030,11 @@ def demoRound (s : Cycle) (action : Action) (grounds := "waiting for GPG") : Cyc
 
 def demoNext (s : Cycle) : Cycle := nextDecision s (demoOperation (s.op.owner.claim + 1)) false
 
-def demoConcession (s : Cycle) : Cycle := demoNext (demoRound (demoRound s .unlock) .continueWork)
+def demoConcession (s : Cycle) : Cycle := demoNext (demoRound (demoRound s .blockedUser) .continueWork)
 
-def repeatedWait := demoRound (demoConcession (demoConcession demoInitial)) .unlock
+def repeatedWait := demoRound (demoConcession (demoConcession demoInitial)) .blockedUser
 
-def sustained := (finishNegotiation (fun _ => demoSettlement .unlock) 3 demoInitial).final
+def sustained := (finishNegotiation (fun _ => demoSettlement .blockedUser) 3 demoInitial).final
 
 def ordinaryProgress := (List.range 10).foldl (fun s _ => demoNext (demoRound s .continueWork)) demoInitial
 
@@ -1041,32 +1048,32 @@ example : sustained.rejections = 3 ∧ sustained.parent.primaryUsed = 0 ∧ sust
 
 example : ordinaryProgress.rejections = 0 ∧ ordinaryProgress.parent.primaryUsed = 10 := by decide
 
-example : let mixed := demoRound (demoRound (demoConcession demoInitial) .unlock "pause") .waitCallback "CI"
+example : let mixed := demoRound (demoRound (demoConcession demoInitial) .blockedUser "pause") .blockedDependency "CI"
           mixed.rejections = 3 ∧ mixed.parent.primaryUsed = 1 ∧ mixed.parent.callbackSuspended = false ∧
           mixed.humanOnlyThreeOfThree = some ⟨"CI", "Independent work remains"⟩ := by decide
 
 -- Check rollback, malformed results, revised acceptance, cancellation, callback wake and fresh user input.
-example : let challenged := demoRound demoInitial .unlock
+example : let challenged := demoRound demoInitial .blockedUser
           let rolledBack := deliver challenged (pending challenged)
             { demoSettlement .continueWork with receipt := .absent }
           rolledBack.rejections = 1 ∧ rolledBack.parent.primaryUsed = 0 ∧
           (demoNext rolledBack).rejections = 1 := by decide
 
-example : let input := demoSettlement .unlock
+example : let input := demoSettlement .blockedUser
           let malformed := { input.obs with auditor := fun _ _ _ =>
             ⟨demoLive, demoLive, .valid ⟨.stop, true, false, " ", false, some .challenged⟩⟩ }
           let result := run demoInitial.op malformed [] 0
           (result.review.map fun r => r.attempts.length) = some 3 ∧ result.outcome = some .reviewIncomplete ∧
           (deliver demoInitial (pending demoInitial) { input with obs := malformed }).rejections = 0 := by decide
 
-example : let input := demoSettlement .unlock
-          let revised := demoRound demoInitial .unlock
+example : let input := demoSettlement .blockedUser
+          let revised := demoRound demoInitial .blockedUser
           let accepted := { input.obs with auditor := fun _ _ _ =>
             ⟨demoLive, demoLive, .valid ⟨.stop, true, false, "Scope verified", false, some .supported⟩⟩ }
           let final := deliver revised (pending revised) { input with obs := accepted }
           final.rejections = 1 ∧ final.parent.locked = false ∧ final.humanOnlyThreeOfThree = none := by decide
 
-example : let input := demoSettlement .unlock
+example : let input := demoSettlement .blockedUser
           let pendingReview := { input.obs with auditor := fun _ _ _ => ⟨demoLive, demoLive, .waiting⟩ }
           let stale := { input.obs with afterReviewCurrent := { demoLive with notCancelled := false } }
           (run demoInitial.op pendingReview [] 0).outcome = none ∧
@@ -1074,19 +1081,19 @@ example : let input := demoSettlement .unlock
           (run { demoInitial.op with frozenParent := none } input.obs [] 0).outcome = some .reviewIncomplete ∧
           (run { demoInitial.op with reviewEnabled := false } input.obs [] 0).review = none := by decide
 
-example : let challenged := demoRound demoInitial .unlock
-          let input := demoSettlement .waitCallback
+example : let challenged := demoRound demoInitial .blockedUser
+          let input := demoSettlement .blockedDependency
           let accepted := { input.obs with auditor := fun _ _ _ =>
-            ⟨demoLive, demoLive, .valid ⟨.stop, true, false, "Verified wake", false, some .supported⟩⟩ }
-          let suspended := deliver challenged (pending challenged) { input with obs := accepted, verifiedWake := true }
+            ⟨demoLive, demoLive, .valid ⟨.stop, true, false, "Dependency blocks all work", false, some .supported⟩⟩ }
+          let suspended := deliver challenged (pending challenged) { input with obs := accepted, receipt := .verifiedRoute }
           let resumed := nextDecision suspended (demoOperation 1) true
           suspended.parent.callbackSuspended = true ∧ resumed.parent.callbackSuspended = false ∧
           resumed.parent.primaryUsed = 1 ∧ resumed.rejections = 1 ∧ (pending resumed).round = 1 := by decide
 
 example : let previous := demoConcession (demoConcession demoInitial)
           let fresh := genuineUserEntry previous.op.owner.cycle 10 (demoOperation 2)
-          previous.rejections = 2 ∧ (deliver fresh (pending previous) (demoSettlement .unlock)).rejections = 0 ∧
-          (demoRound fresh .unlock).rejections = 1 := by decide
+          previous.rejections = 2 ∧ (deliver fresh (pending previous) (demoSettlement .blockedUser)).rejections = 0 ∧
+          (demoRound fresh .blockedUser).rejections = 1 := by decide
 
 /-- Tool admission under an ask-only handoff. Before an answer only the questionnaire may run;
 after a matching answer the handoff imposes nothing and ordinary Pi rules decide. -/
@@ -1241,7 +1248,7 @@ end UnlockReviewBoundary
 -- Deterministic computation and stdout illustrate the bounded workflow and net receipt accounting, without filesystem or provider effects.
 def main : IO Unit := do
   let missing := UnlockReviewBoundary.demoMissingVerdict
-  IO.println s!"TASK_COMPLETE advice with a failed Auditor: effect={repr missing.parent.effect}, rejections={missing.rejections}, units={missing.parent.primaryUsed}"
+  IO.println s!"NO advice with a failed Auditor: effect={repr missing.parent.effect}, rejections={missing.rejections}, units={missing.parent.primaryUsed}"
   let repeated := UnlockReviewBoundary.repeatedWait
   IO.println s!"GPG waits: rejections={repeated.rejections}/3; continuations={repeated.parent.primaryUsed}/10; locked={repeated.parent.locked}; human notice={repr repeated.humanOnlyThreeOfThree}"
   IO.println s!"One sustained dispute: continuations={UnlockReviewBoundary.sustained.parent.primaryUsed}. No rejections: ordinary continuations={UnlockReviewBoundary.ordinaryProgress.parent.primaryUsed}."
