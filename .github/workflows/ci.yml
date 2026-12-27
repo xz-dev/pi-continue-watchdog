@@ -58,7 +58,7 @@ jobs:
           # package-owned allowScripts policy and a clean cache. A
           # preparation-free Git dependency must not turn that project policy
           # into a forbidden child-install CLI policy.
-          NPM_CONFIG_CACHE="$install_root/npm-cache" npx --yes npm@12.0.2 install --omit=dev --no-audit --no-fund
+          NPM_CONFIG_CACHE="$install_root/npm-cache" npx --yes npm@12.2.3 install --omit=dev --no-audit --no-fund
           node --input-type=module -e 'import("pi-extension-utils/process-domain").then((module) => { if (typeof module.openProcessDomain !== "function") process.exit(1); })'
           # The private runtime must be prepared by the utils postinstall.
           node -e 'const p=require("./node_modules/private-inquiry-subagents-runtime/package.json"); if (!p.exports?.["./watchdog-runtime"]) process.exit(1)'

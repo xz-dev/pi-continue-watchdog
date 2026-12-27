@@ -2386,7 +2386,7 @@ test("packed independent public pi-subagents keeps its surface and cannot select
 		withSemanticProbe: true,
 		watchdogConfig: { unlockReviewEnabled: false },
 	});
-	const publicVersion = "0.90.0";
+	const publicVersion = "0.91.0";
 	await execFileAsync(
 		"npm",
 		[
