@@ -92,6 +92,14 @@ Pi public events cannot distinguish typed user-role messages from extension-inje
 
 Matching performs no trimming, case folding, prefix or fuzzy comparison. Extra content, including images, makes the message genuine user work. Dynamic producer prompts and changed wake texts remain a known gap until this list is updated. Recognizing optional producers does not make their extensions required dependencies.
 
+## Herdr
+
+In an interactive Herdr pane, the elected Watchdog reports Pi state directly over the local Herdr socket. It uses the custom source `pi-continue-watchdog` so a process wrapper does not prevent detection. It supplies `pi --session` with the session path or ID for Herdr's restore feature. Quit releases the pane; reload and session switches do not.
+
+**Remove the standalone `pi-herdr-extension` package and Herdr's managed Pi integration before starting Pi with this version.** Only one reporter should own the pane. Outside Herdr, nothing needs configuring.
+
+The pane stays `working` across ordinary work, observed child work, the idle countdown, private review and continuation handoff, including the last paid turn. An interactive `herdr:blocked` prompt takes priority. When it clears, the pane reflects current work. A stopped cycle or passive callback wait with no other work reports `idle`, even if the lock remains. The ordinary Watchdog activity row still describes ordinary work only. Herdr delivery is best-effort and does not control execution.
+
 ## Configuration
 
 Merge built-ins, global `$PI_CODING_AGENT_DIR/pi-continue-watchdog.json` (normally `~/.pi/agent/pi-continue-watchdog.json`), then trusted project `.pi/pi-continue-watchdog.json`, field by field. Invalid values keep the lower-precedence value with bounded diagnostics; missing files are silent. Untrusted project config is ignored.

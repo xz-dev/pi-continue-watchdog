@@ -1202,6 +1202,35 @@ theorem published_activity_matches_row (s : RuntimeState) :
     (publishedRunning true s = some false ↔ s.mainIdle = true ∧ s.busyChildren.isEmpty = true) := by
   simp [publishedRunning]
 
+-- Herdr follows the whole automatic cycle. The host supplies prompt state and any final paid handoff still in flight.
+inductive PaneState where
+  | blocked | working | idle
+  deriving DecidableEq, Repr
+
+def paneState (ownsTui blocked finalHandoff : Bool) (s : RuntimeState) : Option PaneState :=
+  if !ownsTui then none
+  else if blocked then some .blocked
+  else if !s.mainIdle || !s.busyChildren.isEmpty ||
+      (s.locked && !s.callbackSuspended && !s.decisionFailed &&
+        (s.primaryAttempt < s.maxContinue || finalHandoff)) then some .working
+  else some .idle
+
+-- Only an owner can report. A prompt outranks work, and a quiet callback suspension is not execution.
+def PaneSafety : Prop :=
+  (∀ s b h, paneState false b h s = none) ∧
+  (∀ s h, paneState true true h s = some .blocked) ∧
+  (∀ s h, s.locked = true → s.callbackSuspended = false → s.decisionFailed = false →
+    (s.primaryAttempt < s.maxContinue ∨ h = true) → paneState true false h s = some .working) ∧
+  (∀ s h, s.mainIdle = true → s.busyChildren.isEmpty = true → s.callbackSuspended = true →
+    paneState true false h s = some .idle)
+
+theorem pane_is_safe : PaneSafety := by
+  refine ⟨fun _ _ _ => rfl, fun _ _ => rfl, ?_, ?_⟩
+  · intro s h locked active valid remaining
+    rcases remaining with budget | handoff <;> simp_all [paneState]
+  · intro s h idle quiet suspended
+    simp [paneState, idle, quiet, suspended]
+
 -- An observed busy edge retires the old generation even if the next observation is idle.
 def ActivitySafety : Prop :=
   (∀ s, publishedRunning false s = none ∧
@@ -1504,6 +1533,7 @@ def ProcessSafety : Prop :=
   ExhaustionPublicationSafety ∧
   ChildDeliverySafety ∧
   PresentationSafety ∧
+  PaneSafety ∧
   ActivitySafety ∧
   (∀ entries, (recoverHistory entries).activeChild = none ∧
     (recoverHistory entries).resultAuthority = none ∧ (recoverHistory entries).locked = false)
@@ -1513,7 +1543,7 @@ theorem process_is_correct : ProcessSafety := by
     stale_terminal_has_no_effect, duplicate_terminal_has_no_effect, commit_budget_is_bounded,
     confirmed_or_unknown_receipt_never_refunds, callback_suspension_blocks_inquiry_and_exhaustion,
     unconfirmed_receipt_cannot_start_main_work, exhaustion_publication_is_safe,
-    child_delivery_is_safe, presentation_is_correct, activity_is_safe,
+    child_delivery_is_safe, presentation_is_correct, pane_is_safe, activity_is_safe,
     fun _ => ⟨rfl, rfl, rfl⟩⟩
 
 end OfficialPiIdleInquiry
@@ -1531,6 +1561,6 @@ def main : IO Unit := do
     (OfficialPiIdleInquiry.preemptOnMessageStart
       (OfficialPiIdleInquiry.classifyMessageStart true true true true) parent)
   IO.println s!"Presentation-only row keeps both ownership handlers inert: {decide (blank = parent)}"
-  IO.println "Activity: managed work blocks idle; a new idle interval rejects the former timer."
+  IO.println "Activity: managed work blocks idle; a new idle interval rejects the former timer. Herdr tracks the automatic cycle, not just ordinary work."
   IO.println s!"Reported prerequisite guidance: {repr (OfficialPiIdleInquiry.repeatedActionGuidance (.unresolved "fresh user apply invocation"))}"
   IO.println "process_is_correct: modeled one-response/write join, three responses per Advocate submission, at most nine per decision, up to two same-child rebuttals within the remaining cycle allowance, separate private Auditor, terminal-only handoff, one bounded human-only failure notice naming the exact fork's session file, source guards, primary continuation accounting, receipt uncertainty, callback suspension, matched native starts including late paid resumption, presentation-only ownership, history-only recovery. Host/provider boundary observations and eventual return are assumptions; no overall task termination, LLM-quality, hardware, or final-wire claim."
