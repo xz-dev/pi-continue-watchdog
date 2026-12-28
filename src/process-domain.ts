@@ -30,8 +30,7 @@ export interface DomainSnapshot {
 }
 
 export type ProcessDomainFatalCode =
-	| ProcessDomainOpenErrorCode
-	| "DOMAIN_UNRECOVERABLE";
+	ProcessDomainOpenErrorCode | "DOMAIN_UNRECOVERABLE";
 
 export class ProcessDomainFatalError extends Error {
 	readonly isProcessDomainFatalError = true as const;

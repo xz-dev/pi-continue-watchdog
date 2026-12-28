@@ -53,21 +53,21 @@
     "typebox": "*"
   },
   "dependencies": {
-    "pi-extension-utils": "git+https://github.com/xz-dev/pi-extension-utils.git#64d1b3cd1447fcb54865da5d3f6a93e682ffea14",
+    "pi-extension-utils": "git+https://github.com/xz-dev/pi-extension-utils.git#d279d85d8c8282723a0f9f9cbab6b8c94320f7b6",
     "private-inquiry-subagents-runtime": "git+https://github.com/nicobailon/pi-subagents.git#ada4dc147625ea31552940842c69357b9e1c5483"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.10",
+    "@biomejs/biome": "2.6.12",
     "@earendil-works/pi-ai": "1.12.0",
     "@earendil-works/pi-coding-agent": "1.12.0",
     "@earendil-works/pi-tui": "1.12.0",
     "@types/node": "^26.6.12",
     "tsx": "^4.23.16",
-    "typebox": "1.4.12",
+    "typebox": "1.4.13",
     "typescript": "^7.1.2"
   },
   "allowScripts": {
-    "github:xz-dev/pi-extension-utils#64d1b3cd1447fcb54865da5d3f6a93e682ffea14": true
+    "github:xz-dev/pi-extension-utils#d279d85d8c8282723a0f9f9cbab6b8c94320f7b6": true
   },
   "trustedDependencies": [
     "pi-extension-utils"
