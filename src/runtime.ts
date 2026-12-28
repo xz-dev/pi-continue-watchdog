@@ -655,8 +655,7 @@ function stagedVerdictArguments(validation: DecisionValidation): unknown {
 }
 
 type Dependency =
-	| ChildDependency
-	| { source: "ci"; run: GitHubRunIdentity; status: string };
+	ChildDependency | { source: "ci"; run: GitHubRunIdentity; status: string };
 
 function runIdentityKey(run: GitHubRunIdentity): string {
 	return `${run.repository.toLowerCase()}/${run.runId}`;

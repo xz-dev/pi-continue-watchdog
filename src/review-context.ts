@@ -539,17 +539,10 @@ function reviewField(
 }
 
 export type ReviewOutcomeKind =
-	| "continue"
-	| "unlock"
-	| "decision-failed"
-	| "invalidated"
-	| "preempted";
+	"continue" | "unlock" | "decision-failed" | "invalidated" | "preempted";
 
 export type ReviewRecordStatus =
-	| "pending"
-	| "responded"
-	| "published"
-	| "invalid-response";
+	"pending" | "responded" | "published" | "invalid-response";
 
 export interface ReviewHistoryRecord {
 	/** Correlation shared by all records of this attempt. */

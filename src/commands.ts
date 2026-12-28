@@ -66,10 +66,7 @@ export interface WaitEntry {
 export const WATCHDOG_STATUS_ENTRY_TYPE = "pi-continue-watchdog:status";
 
 export type WatchdogStatusKind =
-	| "checking"
-	| "validation-error"
-	| "other-error"
-	| "decision-failed";
+	"checking" | "validation-error" | "other-error" | "decision-failed";
 
 export interface WatchdogStatusEntry {
 	readonly kind: WatchdogStatusKind;

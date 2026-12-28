@@ -62,8 +62,7 @@ type StartWatchProcess = (
 ) => WatchProcess;
 
 type RunObservation =
-	| GitHubRunTerminal
-	| { readonly kind: "pending"; readonly headSha: string };
+	GitHubRunTerminal | { readonly kind: "pending"; readonly headSha: string };
 
 function unavailable(reason: string): WatchUnavailable {
 	return { kind: "unavailable", reason };

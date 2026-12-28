@@ -46,8 +46,7 @@ function usage() {
 }
 
 type FixtureReply =
-	| AssistantMessage["content"]
-	| { readonly providerError: string };
+	AssistantMessage["content"] | { readonly providerError: string };
 
 async function createFixture(
 	t: TestContext,

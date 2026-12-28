@@ -21,11 +21,7 @@ import type { HubMainClaim } from "./hub.js";
  */
 
 export type TerminalAssistantOutcome =
-	| "aborted"
-	| "error"
-	| "non-aborted"
-	| "none"
-	| "boundary-missing";
+	"aborted" | "error" | "non-aborted" | "none" | "boundary-missing";
 
 export type AbortUnlockRuntimeEffect = Exclude<
 	ControllerEffect,
