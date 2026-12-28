@@ -58,7 +58,7 @@ test("built-in defaults match acceptance and reject the stale direct reminder", 
 	assert.equal(BUILT_IN_CONFIG.decisionPrompt, ACCEPTED_DECISION_PROMPT);
 	assert.equal(
 		BUILT_IN_CONFIG.continuePrompt,
-		"Continue until user assistance is required.",
+		"Continue until you deliver all requested results or no authorized work can proceed.",
 	);
 	assert.deepEqual(BUILT_IN_CONFIG.reasonTypes, [
 		"JOB_DONE",

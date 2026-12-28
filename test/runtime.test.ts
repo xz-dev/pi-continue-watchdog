@@ -2234,6 +2234,7 @@ test("both ask-only entry paths emit the same answer-scoped guidance", async () 
 		assert.match(prompt, /separate approval or workflow invocation/);
 		assert.match(prompt, /Do not re-ask an answered question/);
 		assert.match(prompt, /This is not user approval/);
+		assert.doesNotMatch(prompt, /Resume all unfinished work|in parallel/);
 	}
 });
 

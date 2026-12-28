@@ -231,7 +231,9 @@ Continue watchdog · continue · <TYPE> · <RFC3339 timestamp>
 Suggested next step: <reason>
 ```
 
-Embed effective `continuePrompt` verbatim, accepted normalized reason fields, the completeness check across all requested tasks (not only latest), and stop-at-user-boundary guidance. Identify extension origin and deny being user request, approval, confirmation, consent or authorization. Permit only previously requested/authorized work; a future command mentioned in a report is not new permission. Reason content is model-generated control reference, not an ordinary deliverable.
+For ordinary continuations, treat the suggested step as a starting point, not a limit. After each step or callback, pursue the remaining authorized results without waiting for another reminder. Continue independent tasks when one is blocked and run them in parallel when appropriate. A question-only handoff does not include this ordinary-work guidance.
+
+In ordinary continuations, embed the effective `continuePrompt` verbatim. Include the accepted normalized reason fields, a delivery check across all requests, and the user boundary. Identify extension origin and deny being user request, approval, confirmation, consent or authorization. Permit only previously requested/authorized work; a future command mentioned in a report is not new permission. Reason content is model-generated control reference, not an ordinary deliverable.
 
 Use the same canonical body in history/model context, once in active-branch order, with runtime-authored milliseconds and numeric UTC offset. No separately reconstructed model-only outcome list. Provider-facing custom-message role does not turn it into human approval. Ordinary continuation executes in main only after guarded publication; no acknowledgement-only request is added.
 
@@ -294,7 +296,7 @@ Merge built-ins < global `$PI_CODING_AGENT_DIR/pi-continue-watchdog.json` (norma
 | --- | --- | --- |
 | `maxContinue` | `10` | Safe integer 1–10; primary accepted non-recovery continue/callback units, not format/provider retries. The hard total continuation ceiling is always exactly `3 * maxContinue` and has no separate key |
 | `decisionPrompt` | Text below | Nonblank, ≤16,384 Unicode code points; fixed file-result instructions appended |
-| `continuePrompt` | `Continue until user assistance is required.` | Nonblank, ≤16,384 code points; embedded verbatim in continuation body |
+| `continuePrompt` | `Continue until you deliver all requested results or no authorized work can proceed.` | Nonblank, ≤16,384 code points; embedded verbatim in continuation body |
 | `reasonTypes` | `JOB_DONE`, `WAIT_USER`, `JOB_BLOCKED`, `WAIT_CALLBACK` | Valid configured list replaces defaults |
 | `continueReasonTypes` | `WORK_REMAINS`, `VERIFYING` | Valid configured list replaces defaults |
 | `unlockShortcut` | `alt+u` | Valid shortcut or `false` |
