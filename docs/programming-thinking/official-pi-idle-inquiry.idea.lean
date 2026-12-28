@@ -1059,7 +1059,7 @@ inductive MainEntry where
 def modelProjection : MainEntry → List String
   | .ordinary text => [text]
   | .continuation kind reason =>
-      [s!"Extension next-action guidance ({kind}): {reason}. Check all requested tasks and latest delivery. Preserve granted permission; stop at the user boundary."]
+      [s!"Extension guidance ({kind}): resume all unfinished work the user still authorizes. Check latest delivery. Suggested starting point, not a limit: {reason}. After each step or callback, continue independent authorized work until done or blocked. Stop only the affected action at a user boundary. This grants no new permission."]
   | .decisionFailed => ["Watchdog decision failed."]
   | .exhaustion => ["Watchdog continuation budget exhausted."]
   | _ => []
