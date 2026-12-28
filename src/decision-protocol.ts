@@ -563,10 +563,10 @@ function questionnaireGuidance(available: boolean | undefined): string {
 }
 
 function privateResultGuidance(questionnaireAvailable?: boolean): string {
-	return `Write one complete JSON object using the write tool and no other tool. Use only the designated file. First assess each requested result in a nonblank reason_content string. Aim for ${REASON_GUIDANCE_CHARACTERS} Unicode code points. The limit is ${MAX_REASON_CHARACTERS}. Then set action:
+	return `Write one complete JSON object using the write tool and no other tool. Use only the designated file. First assess each requested result. In a nonblank reason_content string, summarize only the evidence relevant to the decision. Aim for ${REASON_GUIDANCE_CHARACTERS} Unicode code points or fewer. The limit is ${MAX_REASON_CHARACTERS}. Then set action:
 Choose the outcome from the delivery assessment:
 - DONE: Which requested results did the user receive? A launch, plan or completed prerequisite is not delivery of subsequent work.
-- CONTINUE: Name one concrete authorized action that can advance a missing result now. What cleared any earlier blocker? Do not repeat an already-delivered answer.${questionnaireGuidance(questionnaireAvailable)}
+- CONTINUE: Identify actionable unfinished work. Suggest a concrete authorized starting point. For ordinary work, do not limit the main agent to that step. Explain what cleared any earlier blocker for that action. Do not repeat an already-delivered answer.${questionnaireGuidance(questionnaireAvailable)}
 - BLOCKED: What prerequisite prevents progress? Identify the missing result and explain why no independent authorized action remains. Set blocker to "user" for required human action or "dependency" for other prerequisites. Only a dependency blocker can include dependency_ref. Copy one exact reference from the current view, or omit it for an unknown dependency. Do not predict a wake.
 Omit blocker for other actions. Only CONTINUE accepts a boolean ask_only. There is no wait action. Do not select a reason label, timer or lock effect. Only the host may request a further correction.`;
 }

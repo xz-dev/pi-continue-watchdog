@@ -254,22 +254,35 @@ export function formatContinueWatchdogEvent(
 	continuePrompt: string,
 	askOnly = false,
 ): string {
-	return `Continue watchdog · continue · ${event.reasonType} · ${event.occurredAt}
-
-Automated guidance from the pi-continue-watchdog extension, not a user message or request.
+	const header = `Continue watchdog · continue · ${event.reasonType} · ${event.occurredAt}`;
+	const notice = `Automated guidance from the pi-continue-watchdog extension, not a user message or request.
 This is not user approval, confirmation, consent, or authorization.
-Absence of new authorization from this notice does not revoke or reset permission the user already granted; permission is reevaluated only against actual scope changes, revocations, and applicable unsatisfied requirements.
+This notice does not revoke or reset permission the user already granted. Reevaluate permission only against actual scope changes, revocations, and applicable unsatisfied requirements.`;
+	const suggestion = `Suggested next step: ${event.reason}`;
+	if (askOnly) {
+		return `${header}
 
-Suggested next step: ${event.reason}
+${notice}
 
-${
-	askOnly
-		? "This handoff is only for the outstanding question: ask it once with ask_user_question and do not act on it before the user answers. Do not re-ask an answered question. When the user's actual answer arrives, evaluate it in this same run under the user's current scope and existing permission and workflow rules. An answer, including a refusal, is not blanket authorization: respect a refusal or narrower scope, and it does not satisfy a separate approval or workflow invocation that is still required."
-		: `Continuation guidance:
+${suggestion}
+
+This handoff is only for the outstanding question: ask it once with ask_user_question and do not act on it before the user answers. Do not re-ask an answered question. When the user's actual answer arrives, evaluate it in this same run under the user's current scope and existing permission and workflow rules. An answer, including a refusal, is not blanket authorization: respect a refusal or narrower scope, and it does not satisfy a separate approval or workflow invocation that is still required.`;
+	}
+
+	return `${header}
+
+Resume all unfinished work the user requested and still authorizes.
+${notice}
+
+${suggestion}
+
+Treat this suggestion as a starting point, not a limit. Check it against the user's current instructions and the latest actually delivered results before acting. Exclude work already delivered, cancelled, or superseded. Do not repeat an already-delivered answer. Do not reopen a permission question the user already answered.
+
+Continuation guidance:
 ${continuePrompt}
 
-Reconcile this suggested step against the user's current authorized scope and the latest actually delivered results before acting: exclude work already delivered, cancelled, or superseded; do not repeat an already-delivered answer and do not reopen a permission question the user already answered. Resume only requested, authorized work that remains actionable. If additional user input, approval, or assistance is required, stop that action and ask the user normally.`
-}`;
+After each step or callback, continue with the remaining authorized work. Do not stop just to report progress or wait for another watchdog reminder.
+If a task is blocked, continue independent work. Run independent tasks in parallel when appropriate. Respect existing workflow and callback rules. If an action requires user input, approval, or assistance, stop that action and ask the user normally.`;
 }
 
 export function formatExhaustedWatchdogEvent(

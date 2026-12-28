@@ -280,6 +280,12 @@ test("generated shared bodies preserve maximum valid configured fields", () => {
 		maximumGuidance,
 	);
 	assert.ok(Array.from(continueBody).length > MAX_PROMPT_CHARACTERS);
+	const hint = continueBody.indexOf(
+		`Suggested next step: ${continueEvent.reason}`,
+	);
+	const scope = continueBody.indexOf("a starting point, not a limit");
+	assert.ok(hint >= 0 && hint < scope);
+	assert.ok(scope < continueBody.indexOf(maximumGuidance));
 	const continueFold = createDecisionFoldMessage({
 		exchangeId: EXCHANGE_ID,
 		cycleId: 1,
@@ -332,7 +338,7 @@ test("generated shared bodies preserve maximum valid configured fields", () => {
 	);
 });
 
-test("automated continuation formatter preserves guidance and safely serializes the reason", () => {
+test("ordinary continuation covers the whole request, not just the quoted hint", () => {
 	const body = formatContinueWatchdogEvent(
 		createContinueWatchdogEvent({
 			occurredAtMs: 0,
@@ -342,10 +348,22 @@ test("automated continuation formatter preserves guidance and safely serializes 
 		}),
 		CONTINUE_PROMPT,
 	);
-	assert.equal(
-		body,
-		`Continue watchdog · continue · VERIFYING · 1970-01-01T00:00:00.000+00:00\n\nAutomated guidance from the pi-continue-watchdog extension, not a user message or request.\nThis is not user approval, confirmation, consent, or authorization.\nAbsence of new authorization from this notice does not revoke or reset permission the user already granted; permission is reevaluated only against actual scope changes, revocations, and applicable unsatisfied requirements.\n\nSuggested next step: Run tests.\nDo not confuse "quoted" text.\n\nContinuation guidance:\n${CONTINUE_PROMPT}\n\nReconcile this suggested step against the user's current authorized scope and the latest actually delivered results before acting: exclude work already delivered, cancelled, or superseded; do not repeat an already-delivered answer and do not reopen a permission question the user already answered. Resume only requested, authorized work that remains actionable. If additional user input, approval, or assistance is required, stop that action and ask the user normally.`,
+	assert.ok(
+		body.startsWith(
+			"Continue watchdog · continue · VERIFYING · 1970-01-01T00:00:00.000+00:00\n\nResume all unfinished work the user requested and still authorizes.",
+		),
 	);
+	assert.ok(body.includes(CONTINUE_PROMPT));
+	assert.ok(
+		body.includes(
+			'Suggested next step: Run tests.\nDo not confuse "quoted" text.',
+		),
+	);
+	assert.match(body, /a starting point, not a limit/);
+	assert.match(body, /After each step or callback, continue/);
+	assert.match(body, /continue independent work/i);
+	assert.match(body, /in parallel when appropriate/);
+	assert.match(body, /wait for another watchdog reminder/);
 });
 
 test("builders emit exact decision and fold custom messages", () => {
@@ -1022,10 +1040,10 @@ test("continuation envelope keeps A13–A15 counterparts in fixed wording", () =
 	);
 	// A14 counterpart: a stale hint is not proof of missing delivery.
 	assert.match(body, /latest actually delivered results/);
-	assert.match(body, /do not repeat an already-delivered answer/);
+	assert.match(body, /Do not repeat an already-delivered answer/);
 	assert.match(
 		body,
-		/do not reopen a permission question the user already answered/,
+		/Do not reopen a permission question the user already answered/,
 	);
 	// Genuine boundaries remain intact: user authorization is still required.
 	assert.match(body, /stop that action and ask the user normally/);

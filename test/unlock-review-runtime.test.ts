@@ -1499,7 +1499,9 @@ test("reconsideration keeps the task contract without exposing configured reason
 			/CUSTOM_JOB_DONE_X7|CUSTOM_WORK_REMAINS_X7|WAIT_CALLBACK|reason_type/,
 		);
 		assert.match(prompt, /DONE: Which requested results/);
-		assert.match(prompt, /CONTINUE: Name one concrete authorized action/);
+		assert.match(prompt, /CONTINUE: Identify actionable unfinished work/);
+		assert.match(prompt, /concrete authorized starting point/);
+		assert.match(prompt, /For ordinary work, do not limit the main agent/);
 		assert.match(prompt, /BLOCKED: What prerequisite prevents progress/);
 		assert.match(
 			prompt,

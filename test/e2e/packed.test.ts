@@ -34,7 +34,8 @@ import { classified, spyOnAdvice } from "../fixtures/stop-advice.js";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const continuePrompt = "Continue until user assistance is required.";
+const continuePrompt =
+	"Continue until you deliver all requested results or no authorized work can proceed.";
 const TOOL_NAME = "cw";
 
 interface RequestRecord {
@@ -3670,6 +3671,8 @@ function assertContinuationEnvelope(request: RequestRecord): void {
 	);
 	assert.ok(envelope, "continuation envelope present in the ordinary request");
 	const body = contentText(envelope);
+	assert.match(body, /a starting point, not a limit/);
+	assert.match(body, /After each step or callback, continue/);
 	assert.match(body, /Suggested next step: /);
 	assert.match(body, /does not revoke or reset permission/);
 	assert.doesNotMatch(body, /"reasonType"/);
