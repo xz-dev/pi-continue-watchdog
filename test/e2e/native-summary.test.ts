@@ -281,7 +281,7 @@ async function makePackedFixture(t: TestContext): Promise<PackedFixture> {
 			"--ignore-scripts",
 			"--no-audit",
 			"--no-fund",
-			"--allow-git=all",
+			"--allow-remote=all",
 			tarball,
 			// The tarball peers `@earendil-works/*` on `*`; pin the same host
 			// versions the repo devDependencies use so npm does not resolve the

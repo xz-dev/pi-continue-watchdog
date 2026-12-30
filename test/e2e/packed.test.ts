@@ -180,11 +180,9 @@ async function makePackedFixture(
 			"--ignore-scripts",
 			"--no-audit",
 			"--no-fund",
-			// This fixture intentionally installs the watchdog as a tarball dependency,
-			// so its reviewed Git dependency is transitive to the temporary root.
-			// Production distribution uses a Pi Git clone, where `.npmrc` applies the
-			// narrower `allow-git=root` policy verified separately in CI.
-			"--allow-git=all",
+			// The packed fixture makes the watchdog's HTTPS archives transitive.
+			// Production Git checkouts use the narrower allow-remote=root.
+			"--allow-remote=all",
 			tarball,
 			// Use the declared exact SDK baseline for the isolated fixture host.
 			...["@earendil-works/pi-coding-agent", "@earendil-works/pi-tui"].map(
@@ -2395,7 +2393,7 @@ test("packed independent public pi-subagents keeps its surface and cannot select
 			"--prefer-offline",
 			"--no-audit",
 			"--no-fund",
-			"--allow-git=all",
+			"--allow-remote=all",
 			"--save-exact",
 			`pi-subagents@${publicVersion}`,
 		],

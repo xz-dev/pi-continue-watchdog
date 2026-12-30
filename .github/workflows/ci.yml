@@ -54,10 +54,8 @@ jobs:
           install_root="$(mktemp -d)"
           git clone --local . "$install_root/pi-continue-watchdog"
           cd "$install_root/pi-continue-watchdog"
-          # Exercise npm 12's nested-preparation failure mode with the
-          # package-owned allowScripts policy and a clean cache. A
-          # preparation-free Git dependency must not turn that project policy
-          # into a forbidden child-install CLI policy.
+          # Test npm 12's default restrictions with a clean cache. The project
+          # permits only root archives and the pinned utils preparation script.
           NPM_CONFIG_CACHE="$install_root/npm-cache" npx --yes npm@12.2.3 install --omit=dev --no-audit --no-fund
           node --input-type=module -e 'import("pi-extension-utils/process-domain").then((module) => { if (typeof module.openProcessDomain !== "function") process.exit(1); })'
           # The private runtime must be prepared by the utils postinstall.
