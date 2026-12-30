@@ -53,8 +53,8 @@
     "typebox": "*"
   },
   "dependencies": {
-    "pi-extension-utils": "git+https://github.com/xz-dev/pi-extension-utils.git#d279d85d8c8282723a0f9f9cbab6b8c94320f7b6",
-    "private-inquiry-subagents-runtime": "git+https://github.com/nicobailon/pi-subagents.git#ada4dc147625ea31552940842c69357b9e1c5483"
+    "pi-extension-utils": "https://github.com/xz-dev/pi-extension-utils/archive/d279d85d8c8282723a0f9f9cbab6b8c94320f7b6.tar.gz",
+    "private-inquiry-subagents-runtime": "https://github.com/nicobailon/pi-subagents/archive/ada4dc147625ea31552940842c69357b9e1c5483.tar.gz"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.12",
@@ -67,7 +67,7 @@
     "typescript": "^7.1.2"
   },
   "allowScripts": {
-    "github:xz-dev/pi-extension-utils#d279d85d8c8282723a0f9f9cbab6b8c94320f7b6": true
+    "https://github.com/xz-dev/pi-extension-utils/archive/d279d85d8c8282723a0f9f9cbab6b8c94320f7b6.tar.gz": true
   },
   "trustedDependencies": [
     "pi-extension-utils"

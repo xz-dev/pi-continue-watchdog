@@ -9,17 +9,15 @@ test("both package managers Pi uses may run the utils runtime preparation", asyn
 	const pkg = JSON.parse(
 		await readFile(new URL("../package.json", import.meta.url), "utf8"),
 	);
-	const sha =
-		/^git\+https:\/\/github\.com\/xz-dev\/pi-extension-utils\.git#([0-9a-f]{40})$/.exec(
-			pkg.dependencies["pi-extension-utils"],
-		)?.[1];
-	assert.ok(sha, "pi-extension-utils must be pinned to a full commit");
-	assert.deepEqual(pkg.allowScripts, {
-		[`github:xz-dev/pi-extension-utils#${sha}`]: true,
-	});
+	const utils = pkg.dependencies["pi-extension-utils"];
+	assert.match(
+		utils,
+		/^https:\/\/github\.com\/xz-dev\/pi-extension-utils\/archive\/[0-9a-f]{40}\.tar\.gz$/,
+	);
+	assert.deepEqual(pkg.allowScripts, { [utils]: true });
 	assert.deepEqual(pkg.trustedDependencies, ["pi-extension-utils"]);
 	assert.match(
 		pkg.dependencies["private-inquiry-subagents-runtime"],
-		/#[0-9a-f]{40}$/,
+		/^https:\/\/github\.com\/nicobailon\/pi-subagents\/archive\/[0-9a-f]{40}\.tar\.gz$/,
 	);
 });
