@@ -14,8 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 22.x
           cache: npm
@@ -44,7 +44,7 @@ jobs:
             assert.equal(JSON.parse(fs.readFileSync("package.json")).private, true);
             console.log(pack.filename, pack.integrity, pack.files.length);
           '
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: git-source-package
           path: ${{ runner.temp }}/pi-continue-watchdog-*.tgz

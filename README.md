@@ -2,7 +2,7 @@
 
 Keep Pi working until work is complete or a real boundary requires stopping. After a locked cycle settles and remains idle for ten seconds, the watchdog asks the current model for a decision in a private full-fork session. Ordinary continuation work still runs in the main session.
 
-Requires Pi **1.3.0 or later** and Node.js **22.19.0 or later**. Development and automated SDK tests target Pi `1.7.0`; CI also exercises installation on the standalone Pi `1.3.0` minimum. Pi `0.85.1` is not supported.
+Requires Pi **1.3.0 or later** and Node.js **22.19.0 or later**. Development and automated SDK tests target Pi `1.12.0`; CI also exercises installation on the standalone Pi `1.3.0` minimum. Pi `0.85.1` is not supported.
 
 ## Private decision transport
 
@@ -155,7 +155,7 @@ Other APIs stay capped unless excluded. Known gap: OpenAI ChatGPT sign-in reject
 
 ## Packaging and verification
 
-The private fork runtime comes from the shared `pi-extension-utils/private-inquiry` entry (pinned to `d279d85d8c8282723a0f9f9cbab6b8c94320f7b6`). That package owns the patch for pi-subagents `0.91.0` (`ada4dc147625ea31552940842c69357b9e1c5483`, private name `private-inquiry-subagents-runtime`); its install script verifies the version and source hashes, refuses a linked/shared runtime target and atomically replaces individual package-local files rather than modifying shared hardlink inodes. Watchdog pins the runtime directly so Git installs under `allow-git=root` fetch it as a root dependency. The shared preparation script patches that copy. The private export omits public extension registration. It does not patch a globally installed plugin. Rollback means a deliberate package-version rollback, never resuming old private files or switching transports at runtime.
+The private fork runtime comes from the shared `pi-extension-utils/private-inquiry` entry (pinned to `4340181388cd184de116989ecdd74824be2898bc`). That package owns the patch for pi-subagents `0.91.0` (`ada4dc147625ea31552940842c69357b9e1c5483`, private name `private-inquiry-subagents-runtime`); its install script verifies the version and source hashes, refuses a linked/shared runtime target and atomically replaces individual package-local files rather than modifying shared hardlink inodes. Watchdog pins the runtime directly so Git installs under `allow-git=root` fetch it as a root dependency. The shared preparation script patches that copy. The private export omits public extension registration. It does not patch a globally installed plugin. Rollback means a deliberate package-version rollback, never resuming old private files or switching transports at runtime.
 
 For development in a writable checkout:
 

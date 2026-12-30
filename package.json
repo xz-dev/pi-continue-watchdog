@@ -53,7 +53,7 @@
     "typebox": "*"
   },
   "dependencies": {
-    "pi-extension-utils": "https://github.com/xz-dev/pi-extension-utils/archive/d279d85d8c8282723a0f9f9cbab6b8c94320f7b6.tar.gz",
+    "pi-extension-utils": "https://github.com/xz-dev/pi-extension-utils/archive/4340181388cd184de116989ecdd74824be2898bc.tar.gz",
     "private-inquiry-subagents-runtime": "https://github.com/nicobailon/pi-subagents/archive/ada4dc147625ea31552940842c69357b9e1c5483.tar.gz"
   },
   "devDependencies": {
@@ -62,12 +62,15 @@
     "@earendil-works/pi-coding-agent": "1.12.0",
     "@earendil-works/pi-tui": "1.12.0",
     "@types/node": "^26.6.12",
-    "tsx": "^4.23.16",
+    "tsx": "^4.23.18",
     "typebox": "1.4.13",
     "typescript": "^7.1.2"
   },
+  "overrides": {
+    "minimatch@11.0.13": "11.0.31"
+  },
   "allowScripts": {
-    "https://github.com/xz-dev/pi-extension-utils/archive/d279d85d8c8282723a0f9f9cbab6b8c94320f7b6.tar.gz": true
+    "https://github.com/xz-dev/pi-extension-utils/archive/4340181388cd184de116989ecdd74824be2898bc.tar.gz": true
   },
   "trustedDependencies": [
     "pi-extension-utils"
